@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
-import { noTagMessage, omronLiveTags, tagOf, toggleBitDecision } from "./liveActions";
+import { noTagMessage, omronLiveTags, omronProgramFrame, omronProgramMatches, tagOf, toggleBitDecision } from "./liveActions";
 
 test("tagOf: a hover link's name, a Live Values item, a diagram element's right-click context", () => {
   assert.equal(tagOf("StartPB"), "StartPB");
@@ -77,4 +77,24 @@ test("Omron Live Values keeps task scopes and publishes only good samples", () =
     Ready: false, "TK0.Ready": true, "TK1.Speed": 0,
   });
   assert.deepEqual(omronLiveTags(rows, false, values, quality), {});
+});
+
+test("Omron IEC editor frames use only fresh values for the task's exact URI", () => {
+  const task = "file:///workspace/sample/main.ld";
+  const outside = "file:///workspace/other/main.ld";
+  const files = new Set([task, "file:///workspace/sample/diag.fbd"]);
+  const values = { ready: false, speed: 0 };
+  assert.equal(omronProgramMatches(files, task), true);
+  assert.equal(omronProgramMatches(files, outside), false);
+  assert.equal(omronProgramMatches(undefined, task), false);
+  assert.deepEqual(omronProgramFrame(files, task, true, true, values), {
+    resource: task, readOnly: true, enabled: true, fresh: true, values,
+  });
+  assert.deepEqual(omronProgramFrame(files, outside, true, true, values), {
+    resource: outside, readOnly: true, enabled: false, fresh: false, values: {},
+  });
+  assert.deepEqual(omronProgramFrame(files, task, true, false, values), {
+    resource: task, readOnly: true, enabled: true, fresh: false, values: {},
+  });
+  assert.deepEqual(omronProgramFrame(files, task, false, true, values).values, {});
 });

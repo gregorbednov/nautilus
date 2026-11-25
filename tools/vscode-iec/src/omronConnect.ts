@@ -43,7 +43,13 @@ export async function connectOmronController(values: Pick<LiveValues, "omronEndp
       validateInput: endpointError,
     }))?.trim();
     if (!endpoint || endpointError(endpoint)) return;
-    values.followOmron(endpoint, omron, sourceKey);
+    if (sourceKey) {
+      values.followOmron(endpoint, omron, sourceKey);
+    } else {
+      const root = vscode.Uri.joinPath(source, "..");
+      const programs = new Set((omron.programs ?? []).map(file => vscode.Uri.joinPath(root, ...file.split("/")).toString()));
+      values.followOmron(endpoint, omron, undefined, programs);
+    }
     if (!values.snapshot().enabled) values.toggle();
     await vscode.commands.executeCommand("nautilusLiveValues.focus");
   } catch (error) {

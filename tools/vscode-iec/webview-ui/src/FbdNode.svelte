@@ -171,7 +171,7 @@
 		data-id={n.id}
 		data-kind="chip"
 		data-xref={xref} data-xref-line={n.line}
-		data-vscode-context={tagContext(data.liveTag)}
+		data-vscode-context={live.readOnly ? undefined : tagContext(data.liveTag)}
 		class:ghost={n.ghost}
 		class:editable={editableConst || retargetable}
 		class:missing={missingTag}

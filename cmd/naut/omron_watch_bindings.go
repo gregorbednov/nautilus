@@ -19,6 +19,7 @@ type omronWatchRow struct {
 }
 
 type omronWatchModel struct {
+	Programs []string          `json:"programs,omitempty"`
 	Endpoint string            `json:"endpoint,omitempty"`
 	Rows     []omronWatchRow   `json:"rows"`
 	Bindings []monitor.Binding `json:"bindings"`

@@ -103,7 +103,7 @@
 	$effect(() => () => onFbTypes?.([]));
 
 	const writableTag = (r: { scope?: unknown; pou?: string }, el: { kind: string; ref?: string }) =>
-		ldElementTag(r, el, (pou, name) => (live.fbExternals[pou.toLowerCase()] ?? []).includes(name.toLowerCase()));
+		live.readOnly ? undefined : ldElementTag(r, el, (pou, name) => (live.fbExternals[pou.toLowerCase()] ?? []).includes(name.toLowerCase()));
 
 	/** The controller address an operand names (liveAddress): inside a
 	 * FUNCTION_BLOCK body, a member of the monitored instance; undefined
@@ -998,7 +998,7 @@
 			acted = true;
 		} else if (!ctrl && (ev.key === 'o' || ev.key === 'O')) {
 			acted = doOr();
-		} else if (isToggleKey(ev) && lastSelTag && onToggleBit) {
+		} else if (!live.readOnly && isToggleKey(ev) && lastSelTag && onToggleBit) {
 			// Toggle Bit on the selection (Ctrl+T in the workbench too).
 			onToggleBit(lastSelTag);
 			acted = true;

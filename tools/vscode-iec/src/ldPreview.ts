@@ -256,6 +256,7 @@ async function postLdModel(webview: vscode.Webview, doc: vscode.TextDocument, wa
   } else {
     void webview.postMessage({
       type: "ldModel",
+      resource: doc.uri.toString(),
       model: res.model,
       title: docTitle(doc),
       readOnly: isL5XDoc(doc) || (omron && (!canEditOmron || !(res.model as { cxt?: unknown })?.cxt)),
@@ -360,7 +361,7 @@ export class LdEditorProvider implements vscode.CustomTextEditorProvider {
       diagSub.dispose();
       syncSub?.dispose();
     });
-    if (!omron) attachLiveValues(this.live, panel);
+    if (!omron) attachLiveValues(this.live, panel, () => document.uri);
 
     await postLdModel(panel.webview, document, watch);
   }
@@ -595,7 +596,7 @@ export class LdPreview implements vscode.Disposable {
       this.panel.webview.onDidReceiveMessage(onMessage);
       // The same keys when they reach the workbench instead (diagramKeys.ts).
       registerPreviewKeys(this.panel, (action) => onMessage({ type: "diagramKey", action } as { type?: string }));
-      attachLiveValues(this.live, this.panel);
+      attachLiveValues(this.live, this.panel, () => this.docUri);
       const sync = addSyncTarget(this.panel.webview, () => this.docUri);
       const panel = this.panel;
       this.panel.onDidDispose(() => {

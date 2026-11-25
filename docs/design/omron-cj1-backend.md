@@ -94,8 +94,9 @@ offline builds.
 
 Run **Connect to Controller…**, select **Omron CJ1 (FINS/TCP)** and choose the
 saved `nautilus.yaml` or CXT. The **Live Values** view reads the saved IEC
-project's bound BOOL and WORD tags over FINS/TCP. Reconnect after changing
-bindings to load the updated addresses.
+project's bound BOOL and WORD tags over FINS/TCP. The same samples appear
+beside variables in the task's text editor and in its LD and FBD diagrams.
+Reconnect after changing bindings to load the updated addresses.
 
 ## Importing a copy
 

@@ -322,7 +322,7 @@ async function postModel(webview: vscode.Webview, doc: vscode.TextDocument): Pro
   } else {
     // `source` rides along for the clipboard: a copy snapshots the text its
     // node ids resolve against, so a cut (or another file) can still paste.
-    void webview.postMessage({ type: "model", model: res.model, title: docTitle(doc), source });
+    void webview.postMessage({ type: "model", model: res.model, title: docTitle(doc), source, resource: doc.uri.toString() });
     postDiagnostics(webview, doc);
     void postDescriptions(webview, doc);
   }
@@ -331,11 +331,11 @@ async function postModel(webview: vscode.Webview, doc: vscode.TextDocument): Pro
 /** Feed live controller values into the diagram for the webview's lifetime.
  * The same stream that drives text-editor pills fans out here, so the
  * diagram obeys the identical enable toggle and freshness window. */
-export function attachLiveValues(live: LiveValues | undefined, panel: vscode.WebviewPanel): void {
+export function attachLiveValues(live: LiveValues | undefined, panel: vscode.WebviewPanel, resource: () => vscode.Uri | undefined = () => undefined): void {
   if (!live) return;
   const sub = live.addConsumer((frame) => {
     void panel.webview.postMessage({ type: "liveValues", ...frame });
-  });
+  }, resource);
   panel.onDidDispose(() => sub.dispose());
 }
 
@@ -567,7 +567,7 @@ export class FbdPreview implements vscode.Disposable {
     if ("error" in res) {
       this.post({ type: "error", message: res.error, title: docTitle(doc) });
     } else {
-      this.post({ type: "model", model: res.model, title: docTitle(doc), source });
+      this.post({ type: "model", model: res.model, title: docTitle(doc), source, resource: doc.uri.toString() });
       postDiagnostics(this.panel.webview, doc);
       void postDescriptions(this.panel.webview, doc);
     }
@@ -622,7 +622,7 @@ export class FbdPreview implements vscode.Disposable {
     this.panel.webview.html = buildWebviewHtml(this.panel.webview, this.context.extensionUri, {
       forwardKeys: true,
     });
-    attachLiveValues(this.live, this.panel);
+    attachLiveValues(this.live, this.panel, () => this.docUri);
     const sync = addSyncTarget(this.panel.webview, () => this.docUri);
     this.panel.onDidDispose(() => sync.dispose());
   }
@@ -695,7 +695,7 @@ export class FbdEditorProvider implements vscode.CustomTextEditorProvider {
       diagSub.dispose();
       syncSub.dispose();
     });
-    attachLiveValues(this.live, panel);
+    attachLiveValues(this.live, panel, () => document.uri);
 
     await postModel(panel.webview, document);
   }

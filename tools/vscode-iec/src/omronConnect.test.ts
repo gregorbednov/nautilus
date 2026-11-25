@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import * as path from "node:path";
 import Module from "node:module";
 import { test } from "node:test";
 
@@ -8,6 +9,7 @@ const endpoint = "192.0.2.10:9600";
 const configured = "192.0.2.11:9600";
 const previous = "192.0.2.12:9600";
 let yamlEndpoint: string | undefined;
+const programs = new Set(["file:///workspace/sample/main.ld"]);
 const model = {
   rows: [{ name: "InputBit", scope: "", key: "v0" }],
   bindings: [{ name: "v0", address: "W0.00", type: "BOOL" }],
@@ -19,6 +21,12 @@ const loader = Module as unknown as { _load: (...args: unknown[]) => unknown };
 const original = loader._load;
 const modules: Record<string, unknown> = {
   vscode: {
+    Uri: {
+      joinPath: (uri: { path: string }, ...parts: string[]) => {
+        const joined = path.posix.join(uri.path, ...parts);
+        return { path: joined, toString: () => "file://" + joined };
+      },
+    },
     workspace: {
       isTrusted: true,
       fs: { readFile: async () => Buffer.from("saved source") },
@@ -51,7 +59,7 @@ const modules: Record<string, unknown> = {
   "node:child_process": {
     execFile: (cli: string, args: string[], _options: unknown, done: (err: null, value: { stdout: string }) => void) => {
       calls.push([cli, ...args]);
-      done(null, { stdout: JSON.stringify({ ...model, endpoint: yamlEndpoint }) });
+      done(null, { stdout: JSON.stringify({ ...model, endpoint: yamlEndpoint, programs: ["main.ld"] }) });
     },
   },
 };
@@ -71,7 +79,7 @@ test("Connect to Controller opens a saved IEC manifest or CXT for read-only Live
   await connectOmronController(values);
   assert.deepEqual(calls.splice(0), [
     ["naut", "omron", "watch-bindings", manifest.fsPath],
-    ["followOmron", endpoint, model, undefined],
+    ["followOmron", endpoint, { ...model, programs: ["main.ld"] }, undefined, programs],
     ["toggle"],
     ["nautilusLiveValues.focus"],
   ]);
@@ -80,7 +88,7 @@ test("Connect to Controller opens a saved IEC manifest or CXT for read-only Live
   await connectOmronController(values);
   assert.deepEqual(calls.splice(0), [
     ["naut", "omron", "watch-bindings", manifest.fsPath],
-    ["followOmron", endpoint, { ...model, endpoint: configured }, undefined],
+    ["followOmron", endpoint, { ...model, endpoint: configured, programs: ["main.ld"] }, undefined, programs],
     ["toggle"],
     ["nautilusLiveValues.focus"],
   ]);

@@ -65,6 +65,7 @@ func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, e
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", task.Program, err)
 		}
+		model.Programs = append(model.Programs, task.Program)
 		for _, block := range p.VarBlocks {
 			for _, v := range block.Variables {
 				key := strings.ToUpper(v.Name)

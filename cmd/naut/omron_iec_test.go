@@ -349,6 +349,9 @@ func TestOmronIECWatchBindingsFromManifest(t *testing.T) {
 	if err := json.Unmarshal(result, &model); err != nil {
 		t.Fatal(err)
 	}
+	if len(model.Programs) != 1 || model.Programs[0] != "main.ld" {
+		t.Fatalf("watch model does not identify the task sources: %v", model.Programs)
+	}
 	if len(model.Rows) != 6 || len(model.Bindings) != 6 {
 		t.Fatalf("unexpected watch model: %+v", model)
 	}

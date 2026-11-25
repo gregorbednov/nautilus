@@ -67,3 +67,17 @@ export function omronLiveTags(
     return [[scope ? `${scope}.${name}` : name, values[key]]];
   }) : []);
 }
+
+// The manifest's task files are the only editor resources that can show
+// IEC Omron values. Legacy CXT watching uses its own source snapshot.
+export function omronProgramMatches(programs: ReadonlySet<string> | undefined, resource: string | undefined): boolean {
+  return resource !== undefined && programs?.has(resource) === true;
+}
+
+export function omronProgramFrame(
+  programs: ReadonlySet<string> | undefined, resource: string | undefined,
+  enabled: boolean, fresh: boolean, values: Record<string, unknown>,
+) {
+  const visible = enabled && omronProgramMatches(programs, resource);
+  return { resource, readOnly: true, enabled: visible, fresh: visible && fresh, values: visible && fresh ? values : {} };
+}

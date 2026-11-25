@@ -12,7 +12,7 @@
 // check 23-toggle-bit. Real CDP input throughout.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { recordClips, withPage, deliver, posted, reset, center, key, clickAt, byId, ldOps, sleep } from './diagram-helpers.mjs';
+import { recordClips, withPage, deliver, posted, reset, center, key, clickAt, byId, ldOps, sleep, waitUntil } from './diagram-helpers.mjs';
 
 recordClips('ld-live');
 
@@ -139,4 +139,45 @@ test('Ladder live: T with nothing selected posts nothing', async () => {
 		await sleep(100);
 		assert.deepEqual(await toggles(b), []);
 	});
+});
+
+test('Omron IEC ladder shows sampled contacts and a blinking coil, scoped to its open task', async () => {
+  await withPage(async (b) => {
+    const resource = 'file:///workspace/sample/main.ld';
+    const coil = el('r1', 'Motor');
+    const contact = el('r1', 'StartPB');
+    const value = (selector) => b.eval(`document.querySelector(${JSON.stringify(selector + ' .liveval')})?.textContent ?? ''`);
+    const model = {
+      name: 'Main', omronTarget: '/workspace/sample',
+      rungs: [{ name: 'r1', line: 5, elements: [{ kind: 'contact', ref: 'StartPB' },
+        { kind: 'fb', inst: 'delay1', type: 'TON', powerOut: 'Q' }], coils: [{ kind: 'coil', ref: 'Motor' }] }]
+    };
+    const view = uri => deliver(b, { type: 'ldModel', model, title: 'main.ld', resource: uri });
+    const sample = (motor, fresh = true) => deliver(b, {
+      type: 'liveValues', resource, readOnly: true, enabled: true, fresh,
+      values: fresh ? { startpb: true, motor } : {},
+    });
+    await view(resource);
+    await sample(false);
+    await waitUntil(async () => await value(coil) === 'FALSE');
+    assert.equal(await value(contact), 'TRUE');
+    await sample(true);
+    await waitUntil(async () => await value(coil) === 'TRUE');
+    assert.equal(await b.eval(`document.querySelector(${JSON.stringify(coil)}).classList.contains('on')`), true);
+    assert.equal(await ctxOf(b, coil), null);
+    await clickAt(b, await center(b, coil));
+    await reset(b);
+    await T(b);
+    assert.deepEqual(await toggles(b), []);
+
+    await view('file:///workspace/other/main.ld');
+    await waitUntil(async () => await value(coil) === '');
+    await sample(true);
+    assert.equal(await value(coil), '');
+
+    await view(resource);
+    await waitUntil(async () => await value(coil) === 'TRUE');
+    await sample(false, false);
+    await waitUntil(async () => await value(coil) === '');
+  });
 });

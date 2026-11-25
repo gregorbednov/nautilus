@@ -481,9 +481,9 @@
 	}
 
 	type Msg =
-		| { type: 'model'; model: FbdModel; title?: string; source?: string }
+		| { type: 'model'; model: FbdModel; title?: string; source?: string; resource?: string }
 		| { type: 'diff'; base: FbdModel; head: FbdModel; title?: string }
-		| { type: 'ldModel'; model: LdModel; title?: string; readOnly?: boolean; readOnlyLabel?: string; version?: number }
+		| { type: 'ldModel'; model: LdModel; title?: string; readOnly?: boolean; readOnlyLabel?: string; version?: number; resource?: string }
 		| { type: 'ldDiff'; base: LdModel; head: LdModel; title?: string }
 		| { type: 'sfcModel'; model: SfcModel; title?: string }
 		| { type: 'sfcDiff'; base: SfcModel; head: SfcModel; title?: string }
@@ -496,7 +496,22 @@
 		setSeedPou(blank ? seedName : undefined);
 	}
 
+	type DiagramLiveFrame = Parameters<typeof setLive>[0] & { resource?: string };
+	let diagramResource: string | undefined;
+	let diagramLiveFrame: DiagramLiveFrame | undefined;
+
+	function refreshDiagramLive() {
+		if (!diagramLiveFrame) return;
+		// A reusable preview can render a new document before the next FINS
+		// sample arrives. Keep the old document's values out of the new one.
+		setLive(diagramLiveFrame.readOnly && diagramLiveFrame.resource !== diagramResource
+			? { ...diagramLiveFrame, enabled: false, fresh: false, values: {} }
+			: diagramLiveFrame);
+	}
+
 	function show(msg: Msg) {
+		diagramResource = 'resource' in msg ? msg.resource : undefined;
+		refreshDiagramLive();
 		if (msg.title !== undefined) file = msg.title;
 		if (msg.type === 'model') {
 			mode = 'fbd';
@@ -629,7 +644,7 @@
 		const msg = ev.data as
 			| Msg
 			| { type: 'diagnostics'; diags?: Diag[] }
-			| { type: 'liveValues'; enabled?: boolean; fresh?: boolean; starting?: boolean; values?: Record<string, unknown>; forced?: Record<string, unknown>; types?: FlatTypes; monitors?: Record<string, string>; fbCandidates?: Record<string, string[]> }
+			| { type: 'liveValues'; enabled?: boolean; fresh?: boolean; starting?: boolean; readOnly?: boolean; resource?: string; values?: Record<string, unknown>; forced?: Record<string, unknown>; types?: FlatTypes; monitors?: Record<string, string>; fbCandidates?: Record<string, string[]> }
 			| OmronWatchMessage
 			| { type: 'syncState'; state?: string };
 		if (!msg?.type) return;
@@ -643,7 +658,10 @@
 		}
 		if (msg.type === 'liveValues') {
 			// Store-only update: FbdNode pills react directly, no node rebuild.
-			setLive({ enabled: !!msg.enabled, fresh: !!msg.fresh, starting: !!msg.starting, values: msg.values ?? {}, forced: msg.forced ?? {}, types: msg.types ?? {}, monitors: msg.monitors, fbCandidates: msg.fbCandidates });
+			diagramLiveFrame = { enabled: !!msg.enabled, fresh: !!msg.fresh, starting: !!msg.starting,
+				readOnly: msg.readOnly, resource: msg.resource, values: msg.values ?? {}, forced: msg.forced,
+				types: msg.types, monitors: msg.monitors, fbCandidates: msg.fbCandidates };
+			refreshDiagramLive();
 			return;
 		}
 		if (msg.type === 'diagnostics') {
@@ -857,7 +875,7 @@
 		// One variable chip selected: tell the host its tag (Set Live Value /
 		// Force act on it while the diagram has focus; T toggles it). A diff
 		// is a review, so nothing there.
-		const tag = !diffing && sel.length === 1 ? ((sel[0].data as { liveTag?: string } | undefined)?.liveTag ?? undefined) : undefined;
+		const tag = !diffing && !live.readOnly && sel.length === 1 ? ((sel[0].data as { liveTag?: string } | undefined)?.liveTag ?? undefined) : undefined;
 		if (tag !== fbdSelTag) {
 			fbdSelTag = tag;
 			vscode.postMessage({ type: 'diagramSelection', tag: tag ?? null });
@@ -909,7 +927,7 @@
 		if (typingTarget(ev)) return;
 		// T: Toggle Bit on the selected chip's tag (Ctrl+T is the workbench
 		// keybinding's; a live action, never an edit).
-		if (isToggleKey(ev) && fbdSelTag) {
+		if (!live.readOnly && isToggleKey(ev) && fbdSelTag) {
 			vscode.postMessage({ type: 'toggleBit', tag: fbdSelTag });
 			ev.preventDefault();
 			return;
