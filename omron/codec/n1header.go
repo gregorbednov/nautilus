@@ -37,7 +37,10 @@ func EncodeN1Header(profile Profile, options N1TaskOptions, layout N1HeaderLayou
 			return nil, ErrN1Header
 		}
 	}
-	if layout.TaskBlockWords < 288+38 || (layout.DefinitionWords != 0 && layout.DefinitionWords < 32) || (layout.InstanceWords != 0 && (layout.InstanceWords < 62 || layout.DefinitionWords == 0)) {
+	// The shortest qualified scalar instance has a 10-word record
+	// header and 38 words of frame code, after the 8-word section header.
+	const minScalarInstance = 8 + 10 + 38
+	if layout.TaskBlockWords < 288+38 || (layout.DefinitionWords != 0 && layout.DefinitionWords < 32) || (layout.InstanceWords != 0 && (layout.InstanceWords < minScalarInstance || layout.DefinitionWords == 0)) {
 		return nil, ErrN1Header
 	}
 	total := 330 + int64(layout.DefinitionWords) + int64(layout.InstanceWords) + int64(layout.TaskBlockWords)

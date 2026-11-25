@@ -73,3 +73,44 @@ test('Omron FB palette inserts a typed graphical call and double-click rebinds i
 		assert.equal(await b.eval(`document.querySelector('${picker}') !== null`), false);
 	});
 });
+
+test('Omron native instruction palette targets the mnemonic rung and document version', async () => {
+	await withPage(async b => {
+		const native = {
+			...model,
+			cxt: {
+				...model.cxt,
+				20: { ...model.cxt[20], mnemonics: ['LD W0.00', 'MOV D0 D1', 'END'] }
+			}
+		};
+		await deliver(b, { type: 'ldModel', model: native, version: 12, title: 'p.cxt' });
+		await clickAt(b, await center(b, '[title="Omron CJ1 native instructions"]'));
+		assert.deepEqual(await opsPosted(b, edits, 1), [{
+			type: 'omronEditRung',
+			path: path + '.R[1]',
+			version: 12,
+			op: { type: 'pickMnemonics', rung: 'END', cxtLine: 20, mnemonics: native.cxt[20].mnemonics }
+		}]);
+	});
+});
+
+test('regular LD and FBD expose the CJ1 instruction palette for an Omron project', async () => {
+	await withPage(async b => {
+		const projectDir = '/workspace/cj1';
+		const nativeButton = '[title="Omron CJ1 native instructions"]';
+		await deliver(b, { type: 'ldModel', version: 1, title: 'main.ld', model: {
+			name: 'Main', omronTarget: projectDir,
+			rungs: [{ name: 'copy', line: 10, elements: [{ kind: 'contact', ref: 'Gate' }], coils: [{ kind: 'coil', ref: 'Lamp' }] }]
+		} });
+		await clickAt(b, await center(b, nativeButton));
+		const ld = async b => (await posted(b)).filter(message => message.type === 'ldEdit');
+		assert.deepEqual(await opsPosted(b, ld, 1), [{
+			type: 'ldEdit', op: { type: 'omronInstructions', rung: 'copy', projectDir }
+		}]);
+		await reset(b);
+		await deliver(b, { type: 'model', title: 'main.fbd', model: { name: 'Main', omronTarget: projectDir, nodes: [], edges: [] } });
+		await clickAt(b, await center(b, nativeButton));
+		const fbd = async b => (await posted(b)).filter(message => message.type === 'omronInstructions');
+		assert.deepEqual(await opsPosted(b, fbd, 1), [{ type: 'omronInstructions', projectDir }]);
+	});
+});

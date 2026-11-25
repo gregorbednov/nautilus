@@ -101,9 +101,11 @@ const omronUsage = `naut omron — independent CJ1 source tools, rung compilatio
   naut omron compile-task-block -model MODEL -resource PATH -timer-mode bcd FILE
       Generate the task directory and records sorted by TaskID.
       No task configuration, global header or complete N1 image.
-  naut omron new-project -model MODEL -timer-mode bcd|binary [-check-unit-version 3.0|4.0] [-source FILE -settings SETTINGS.json] NEW_DIRECTORY
+  naut omron new-project -model MODEL -timer-mode bcd|binary [-check-unit-version 3.0|4.0] [-iec st|ld|fbd | -source FILE -settings SETTINGS.json] NEW_DIRECTORY
       Create an editable CJ1 project from a starter or an existing CXP/CXT.
   naut omron build-project DIRECTORY
+  naut omron import-iec -model MODEL -timer-mode bcd|binary -settings SETTINGS.json FILE NEW_DIRECTORY
+  naut omron catalog [-model MODEL] [-timer-mode bcd|binary] [DIRECTORY]
       Compile the saved CJ1 project into build/<SHA256>.n1 and print its build report.
   naut omron compile-image -model MODEL -resource PATH -timer-mode bcd|binary -settings SETTINGS.json -o NEW.n1 FILE
       Link the qualified FB/task scope into a complete offline N1 file. Binary requires no FB.
@@ -234,6 +236,10 @@ func runOmron(args []string) int {
 		err = omronSetMode(args[1:])
 	case "new-project":
 		err = omronNewProject(args[1:])
+	case "catalog":
+		err = omronCatalog(args[1:])
+	case "import-iec":
+		err = omronImportIEC(args[1:])
 	case "build-project":
 		err = omronBuildProject(args[1:])
 	case "compile-task-configuration":

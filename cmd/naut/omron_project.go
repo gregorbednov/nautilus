@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/joyautomation/nautilus/internal/project"
 	"github.com/joyautomation/nautilus/omron/codec"
 	"github.com/joyautomation/nautilus/omron/cxp"
 )
@@ -55,6 +56,7 @@ func omronNewProject(args []string) error {
 	f.StringVar(&p.CheckVersion, "check-unit-version", "", "CJ1 source compatibility check (3.0 or 4.0)")
 	f.StringVar(&p.TimerMode, "timer-mode", "", "bcd or binary")
 	f.StringVar(&p.Resource, "resource", "Resource[0]", "resource to compile")
+	iec := f.String("iec", "", "use standard IEC project format with st, ld or fbd starter")
 	source := f.String("source", "", "existing CXP or CXT project")
 	settings := f.String("settings", "", "explicit image settings for imported source")
 	if err := f.Parse(args); err != nil {
@@ -65,6 +67,12 @@ func omronNewProject(args []string) error {
 	}
 	if err := p.validate(); err != nil {
 		return err
+	}
+	if *iec != "" {
+		if *source != "" || p.CheckVersion != "" || p.Resource != "Resource[0]" {
+			return errors.New("use import-iec for CXP/CXT; the IEC starter uses Resource[0] and inferred check version")
+		}
+		return newOmronIECProject(f.Arg(0), p.Model, p.TimerMode, *iec)
 	}
 	program, options := omronStarterSource, omronStarterSettings
 	if *source != "" {
@@ -124,6 +132,16 @@ func omronBuildProject(args []string) error {
 		return errors.New("build-project requires a project directory")
 	}
 	dir := args[0]
+	if _, err := os.Stat(filepath.Join(dir, project.ManifestName)); err == nil {
+		build, err := loadOmronIEC(dir, "")
+		if err != nil {
+			return err
+		}
+		return publishOmronImage(build.image, build.sourceHash, build.settingsData, build.settings, build.profile.Model,
+			string(build.profile.TimerCounterMode), "Resource[0]", "", filepath.Join(dir, "build"), "")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	p, err := readOmronProject(dir)
 	if err != nil {
 		return err

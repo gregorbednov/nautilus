@@ -1,0 +1,181 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/joyautomation/nautilus/internal/lsp"
+	"github.com/joyautomation/nautilus/internal/project"
+	"github.com/joyautomation/nautilus/internal/stproject"
+	"github.com/joyautomation/nautilus/lang/fbd"
+	"github.com/joyautomation/nautilus/lang/ld"
+	"github.com/joyautomation/nautilus/lang/st"
+	"github.com/joyautomation/nautilus/omron/codec"
+	"github.com/joyautomation/nautilus/omron/compiler"
+)
+
+type omronIECBuild struct {
+	image        *compiler.N1Image
+	profile      codec.Profile
+	settings     compiler.N1ImageSettings
+	settingsData []byte
+	sourceHash   string
+}
+
+func loadOmronIEC(dir, manifest string) (*omronIECBuild, error) {
+	root := os.DirFS(dir)
+	m, err := project.ReadManifest(root, manifest)
+	if err != nil {
+		return nil, err
+	}
+	if m.Target == nil || m.Target.Omron == nil || !strings.EqualFold(m.Dialect, "omron") {
+		return nil, errors.New("CJ1 IEC compilation requires dialect omron and target.omron")
+	}
+	for _, problem := range m.Target.Problems() {
+		return nil, fmt.Errorf("%s: %s", problem.Path, problem.Message)
+	}
+	target := m.Target.Omron
+	if target.ImportReport != "" {
+		data, err := fs.ReadFile(root, target.ImportReport)
+		if err != nil {
+			return nil, err
+		}
+		var report omronIECImportReport
+		if err := json.Unmarshal(data, &report); err != nil {
+			return nil, err
+		}
+		if report.SchemaVersion != 1 || len(report.Blocking) != 0 {
+			return nil, fmt.Errorf("%s: import requires review: %s", target.ImportReport, strings.Join(report.Blocking, "; "))
+		}
+	}
+	settingsData, err := fs.ReadFile(root, target.Settings)
+	if err != nil {
+		return nil, err
+	}
+	settings, err := parseOmronImageSettings(settingsData)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", target.Settings, err)
+	}
+	if len(m.Tasks) == 0 || len(m.Tasks) > 32 {
+		return nil, errors.New("CJ1 requires one to 32 tasks in the manifest")
+	}
+	profile := codec.Profile{Model: target.Model, TimerCounterMode: codec.TimerCounterMode(target.TimerCounterMode)}
+	hash := sha256.New()
+	for _, key := range sortedNames(target.Bindings) {
+		fmt.Fprintf(hash, "%q=%q\n", key, target.Bindings[key])
+	}
+	libs, err := stproject.Libraries(root, nil)
+	if err != nil {
+		return nil, err
+	}
+	var declarations []*st.FunctionBlockDecl
+	var libraries []string
+	for _, library := range libs {
+		p, err := st.Parse(library.ST)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", library.Path, err)
+		}
+		if len(p.TypeDecls)+len(p.FuncDecls)+len(p.GlobalConsts)+len(p.VarBlocks)+len(p.Statements) != 0 {
+			return nil, fmt.Errorf("%s: CJ1 libraries currently support FUNCTION_BLOCK declarations", library.Path)
+		}
+		declarations = append(declarations, p.FBDecls...)
+		libraries = append(libraries, library.ST)
+		fmt.Fprintf(hash, "%q=%q\n", library.Path, library.ST)
+	}
+	var tasks []compiler.IECTask
+	for _, t := range m.Tasks {
+		if t.DtTag != "" {
+			return nil, fmt.Errorf("%s: dt-tag is unavailable for CJ1 cyclic tasks", t.Program)
+		}
+		file := t.Program
+		data, err := fs.ReadFile(root, file)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(hash, "%q=%q\n", file, data)
+		src, mapLine, err := transpileOmronIEC(file, string(data), libraries)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		program, err := st.Parse(src)
+		if err != nil {
+			if pos, ok := st.ParseErrorPos(err); ok {
+				return nil, fmt.Errorf("%s:%d:%d: %v", file, mapLine(pos.Line), pos.Col, err)
+			}
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		tasks = append(tasks, compiler.IECTask{Path: file, Program: program, SourceLine: mapLine})
+	}
+	image, err := compiler.CompileIECImage(profile, tasks, declarations, target.Bindings, settings)
+	if err != nil {
+		return nil, err
+	}
+	return &omronIECBuild{image: image, profile: profile, settings: settings, settingsData: settingsData, sourceHash: fmt.Sprintf("%x", hash.Sum(nil))}, nil
+}
+
+func transpileOmronIEC(file, src string, libraries []string) (string, func(int) int, error) {
+	line := func(n int) int { return n }
+	compose := func(lines []int) {
+		previous := line
+		line = func(n int) int {
+			if n < 1 || n > len(lines) {
+				return previous(n)
+			}
+			return previous(lines[n-1])
+		}
+	}
+	var err error
+	var lines []int
+	switch strings.ToLower(filepath.Ext(file)) {
+	case ".ld":
+		src, lines, err = ld.TranspileWithLines(src, libraries...)
+		if err != nil {
+			return "", nil, err
+		}
+		compose(lines)
+		fallthrough
+	case ".fbd":
+		src, lines, err = fbd.TranspileWithLines(src)
+		if err != nil {
+			return "", nil, err
+		}
+		compose(lines)
+	case ".st":
+	default:
+		return "", nil, errors.New("CJ1 tasks must use LD, FBD or ST")
+	}
+	return src, line, nil
+}
+
+func checkOmronIEC(paths []string, manifest string) int {
+	dir, ok := manifestDir(paths, manifest)
+	if !ok && manifest == "" {
+		for _, file := range paths {
+			if dir = lsp.OmronProject(file); dir != "" {
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok {
+		fmt.Fprintln(os.Stderr, "naut check: target omron requires a project directory")
+		return 2
+	}
+	_, err := loadOmronIEC(dir, manifest)
+	if err == nil {
+		return 0
+	}
+	var diagnostic *compiler.Error
+	if errors.As(err, &diagnostic) {
+		fmt.Fprintf(os.Stderr, "%s:%d:1: %s\n", filepath.Join(dir, diagnostic.Rung), diagnostic.Line, diagnostic.Message)
+	} else {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", dir, err)
+	}
+	return 1
+}

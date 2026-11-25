@@ -135,6 +135,11 @@ func rules(u universe) []rule {
 			why:  "drivers sit behind io.Driver and the tag file; the protocol side of the map never reaches back into the runtime side, nor knows the device library or the IO-Link layer above it",
 		},
 		{
+			from: []string{"omron/compiler", "omron/codec", "omron/cxp", "omron/il", "omron/um"},
+			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "cmd", "omron/fins", "omron/commission"},
+			why:  "the Omron target consumes language input and emits offline controller artifacts; transport and project composition live above the compiler",
+		},
+		{
 			from: []string{"siemens/station", "siemens/tiad", "siemens/webapi", "siemens/writer", "siemens/importer"},
 			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "cmd"},
 			why:  "the Siemens target's agent client, Web API client, writer and importer are an anti-corruption layer; only siemens/facade, an application layer, composes the runtime side",

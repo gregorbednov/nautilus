@@ -242,14 +242,19 @@ async function pickCJ1Options(): Promise<CJ1Options | undefined> {
   if (!model) return;
   const timerMode = await vscode.window.showQuickPick(["bcd", "binary"], {title: "Timer/counter mode (use BCD for function blocks)"});
   if (!timerMode) return;
-  const start = await vscode.window.showQuickPick(["Empty project", "Import CXP or CXT"], {title: "CJ1 project source"});
+  const choices = ["New Nautilus IEC project", "Import CXP or CXT as IEC", "Empty project", "Import CXP or CXT"];
+  const start = await vscode.window.showQuickPick(choices, {title: "CJ1 project source"});
+  if (start === choices[0]) {
+    const lang = await vscode.window.showQuickPick(NEW_PROJECT_LANGUAGES.filter(l => l.language !== "sfc"), {title: "CJ1 program language"});
+    return lang && {model, timerMode, iec: lang.language};
+  }
   if (!start) return;
   if (start === "Empty project") return {model, timerMode};
   const source = await vscode.window.showOpenDialog({title: "Choose CJ1 source", filters: {"Omron projects": ["cxp", "cxt"]}, canSelectMany: false});
   if (!source?.length) return;
   const settings = await vscode.window.showOpenDialog({title: "Choose N1 image settings", filters: {"Image settings": ["json"]}, canSelectMany: false});
   if (!settings?.length) return;
-  return {model, timerMode, imported: {source: source[0].fsPath, settings: settings[0].fsPath}};
+  return {model, timerMode, iec: start === choices[1] ? "st" : undefined, imported: {source: source[0].fsPath, settings: settings[0].fsPath}};
 }
 
 async function createProject(parent: vscode.Uri, name: string, args: string[]): Promise<void> {

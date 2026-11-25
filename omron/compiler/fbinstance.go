@@ -28,7 +28,11 @@ func CompileCXPFBInstance(profile codec.Profile, doc *cxp.Document, path string)
 	if err != nil {
 		return nil, err
 	}
-	allocation := definition.Allocation
+	return makeFBInstance(profile, source, instance, definition.Allocation)
+}
+
+func makeFBInstance(profile codec.Profile, source *cxp.FBDefinitionSource, instance *cxp.FBInstanceSource, allocation *FBAllocation) (*FBInstance, error) {
+	path := instance.Path
 	var inputs, outputs, indirect []FBAllocatedVariable
 	for _, variable := range allocation.Variables {
 		if variable.Implicit {

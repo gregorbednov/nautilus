@@ -29,6 +29,11 @@ func compileCXPTaskRecord(profile codec.Profile, doc *cxp.Document, program stri
 	if err != nil {
 		return nil, err
 	}
+	return makeTaskRecord(source, code)
+}
+
+func makeTaskRecord(source *cxp.TaskSource, code *Body) (*TaskRecord, error) {
+	program := source.Path
 	if len(code.Words) > MaxInstructions-37 {
 		return nil, ErrSourceLimit
 	}

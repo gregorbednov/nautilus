@@ -55,6 +55,7 @@ export type VarDecl = {
 };
 export type FbdModel = {
   name: string;
+  omronTarget?: string;
   nodes: FbdNode[];
   edges: FbdEdge[];
   vars?: VarDecl[];

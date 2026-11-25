@@ -84,9 +84,10 @@ export type OmronFBInventory = {
 	definitions: { name: string; ports: OmronFBPort[]; instances: string[] }[];
 	issue?: string;
 };
-export type OmronRungEdit = { path: string; editable: boolean; deletable: boolean; fb?: OmronFBCall };
+export type OmronRungEdit = { path: string; editable: boolean; deletable: boolean; mnemonics?: string[]; fb?: OmronFBCall };
 export type LdModel = {
 	name: string;
+	omronTarget?: string;
 	vars?: LdVar[];
 	rungs: LdRung[];
 	comments?: LdComment[];

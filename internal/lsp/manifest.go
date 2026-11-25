@@ -61,6 +61,7 @@ type manifestEntry struct {
 	// programs are checked against the Logix writer's rules as they are
 	// typed, the same rules `naut check` runs for such a project.
 	logix bool
+	omron bool
 	// structure is the manifest's check: settings for the diagram
 	// structure warnings (lang/lint), the ones naut check uses.
 	structure *lint.Config // nil: the defaults (no good read yet)
@@ -141,6 +142,18 @@ func findManifest(path string) (string, bool) {
 // graph` hands the manifest's tags to the ladder editor, so a retag to a
 // tag the file doesn't declare can offer the declaration.
 func ProjectTags(path string) []ProjectTag { return projectTags(path) }
+
+// OmronProject returns the manifest directory for an Omron IEC source.
+func OmronProject(file string) string {
+	if file == "" {
+		return ""
+	}
+	mpath, ok := findManifest(file)
+	if ok && manifestAt(mpath).omron {
+		return filepath.Dir(mpath)
+	}
+	return ""
+}
 
 // projectTags returns the tags declared by the manifest governing path, or
 // nil when there is no manifest (a bare .st file outside a project, which
@@ -465,7 +478,9 @@ func manifestAt(mpath string) *manifestEntry {
 	delete(manifests.failed, mpath)
 	structure, _ := m.Check.Structure() // ReadManifest refused a bad one
 	e := &manifestEntry{mod: modOf(mpath, files), files: files, tags: tags, defs: defs, badTags: bad,
-		logix: m.Target != nil && m.Target.Logix != nil, structure: &structure}
+		logix:     m.Target != nil && m.Target.Logix != nil,
+		omron:     m.Target != nil && m.Target.Omron != nil && strings.EqualFold(m.Dialect, "omron"),
+		structure: &structure}
 	e.unread = unreadOf(decls, defs)
 	e.diags = manifestDiagnostics(mpath, e, decls, files)
 	manifests.entries[mpath] = e

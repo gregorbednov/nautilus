@@ -54,22 +54,33 @@ func CompileCXPImage(profile codec.Profile, doc *cxp.Document, resource string, 
 	if doc == nil {
 		return nil, ErrStructure
 	}
-	if settings.Options != (codec.N1TaskOptions{}) {
-		return nil, fmt.Errorf("%w: nonzero full-image options require separate qualification", ErrStructure)
-	}
-	if settings.Memory.Stack != (codec.N1MemoryStack{Address: "AC0", FirstSize: 64, TotalSize: 1536}) {
-		return nil, fmt.Errorf("%w: full-image stack requires explicit AC0/64/1536", ErrStructure)
-	}
-	if _, err := codec.EncodeN1TaskFlags(profile, settings.Options); err != nil {
-		return nil, err
-	}
-	if err := codec.ValidateN1FBMemorySettings(settings.Memory); err != nil {
+	if err := validateImageSettings(profile, settings); err != nil {
 		return nil, err
 	}
 	body, err := compileCXPResourceBody(profile, doc, resource, settings.DefinitionNumbers, settings.NextEnable, !settings.OmitSectionMarkers)
 	if err != nil {
 		return nil, err
 	}
+	return linkImage(profile, body, settings)
+}
+
+func validateImageSettings(profile codec.Profile, settings N1ImageSettings) error {
+	if settings.Options != (codec.N1TaskOptions{}) {
+		return fmt.Errorf("%w: nonzero full-image options require separate qualification", ErrStructure)
+	}
+	if settings.Memory.Stack != (codec.N1MemoryStack{Address: "AC0", FirstSize: 64, TotalSize: 1536}) {
+		return fmt.Errorf("%w: full-image stack requires explicit AC0/64/1536", ErrStructure)
+	}
+	if _, err := codec.EncodeN1TaskFlags(profile, settings.Options); err != nil {
+		return err
+	}
+	if err := codec.ValidateN1FBMemorySettings(settings.Memory); err != nil {
+		return err
+	}
+	return nil
+}
+
+func linkImage(profile codec.Profile, body *ResourceBody, settings N1ImageSettings) (*N1Image, error) {
 	// Existing instance checks cover pairwise overlap. Also require every
 	// occupied region to lie inside its explicitly configured header bank.
 	for _, region := range body.FBPrefix.Instances.Instances.Regions {

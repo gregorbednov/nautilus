@@ -1,0 +1,323 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/joyautomation/nautilus/lang/ld"
+	"github.com/joyautomation/nautilus/omron/codec"
+	"github.com/joyautomation/nautilus/omron/compiler"
+	"github.com/joyautomation/nautilus/omron/cxp"
+)
+
+const omronTestDecls = `PROGRAM Main
+VAR
+    Gate : BOOL;
+    Stop : BOOL;
+    Lamp : BOOL;
+    Fan : BOOL;
+    SourceWord : WORD;
+    DestinationWord : WORD;
+END_VAR
+`
+
+const omronTestLib = `FUNCTION_BLOCK Inverter
+VAR_INPUT
+    IN : BOOL;
+END_VAR
+VAR_OUTPUT
+    Q : BOOL;
+END_VAR
+Q := NOT IN;
+END_FUNCTION_BLOCK
+`
+
+func makeOmronIECProject(t *testing.T, model, timer, ext, src string, library bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	manifest := "name: Offline\ndialect: omron\ntarget:\n  omron:\n    model: " + model + "\n    timer-counter-mode: " + timer + `
+    settings: settings.json
+    bindings:
+      Gate: W0.00
+      Stop: W0.01
+      Lamp: W0.02
+      Fan: W0.03
+      SourceWord: D0
+      DestinationWord: D1
+tasks:
+  - name: Main
+    program: main.` + ext + "\n    scan: 10ms\n"
+	for filename, data := range map[string]string{
+		"nautilus.yaml": manifest, "settings.json": string(omronStarterSettings), "main." + ext: src,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, filename), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if library {
+		if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		definition := omronTestLib
+		switch ext {
+		case "ld":
+			definition = strings.Replace(definition, "Q := NOT IN;", "LD\nRUNG invert\n    /IN ( Q )\nEND_LD", 1)
+		case "fbd":
+			definition = strings.Replace(definition, "Q := NOT IN;", "FBD\nQ := NOT IN\nEND_FBD", 1)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "lib", "inverter."+ext), []byte(definition), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestOmronIECProjectLanguageParity(t *testing.T) {
+	for _, model := range []string{codec.CJ1MCPU21, codec.CJ1HCPU65} {
+		t.Run(model, func(t *testing.T) {
+			var baseline []byte
+			for _, item := range []struct{ ext, source string }{
+				{"st", "VAR\n    inv : Inverter;\nEND_VAR\nLamp := Gate AND NOT Stop;\nIF Gate THEN DestinationWord := SourceWord; END_IF;\ninv(IN := Gate, Q => Fan);\n"},
+				{"fbd", "FBD\nLamp := AND(Gate, NOT Stop)\nDestinationWord := MOVE(SourceWord, EN := Gate)\ninv : Inverter(IN := Gate, Q => Fan)\nEND_FBD\n"},
+				{"ld", "LD\nRUNG logic\n    Gate /Stop ( Lamp )\nRUNG move\n    Gate { DestinationWord := SourceWord }\nRUNG block\n    Gate inv:Inverter() ( Fan )\nEND_LD\n"},
+			} {
+				dir := makeOmronIECProject(t, model, "bcd", item.ext, omronTestDecls+item.source+"END_PROGRAM\n", true)
+				build, err := loadOmronIEC(dir, "")
+				if err != nil {
+					t.Fatalf("%s: %v", item.ext, err)
+				}
+				body := build.image.ResourceBody
+				if len(body.Calls) != 1 || len(body.FBPrefix.Instances.Instances.Regions) != 1 ||
+					body.FBPrefix.Instances.Instances.Regions[0].StartWord != 512 ||
+					len(body.TaskBlock.Tasks[0].Code.Words) < 10 {
+					t.Fatalf("%s: missing native call, task or placement", item.ext)
+				}
+				if baseline == nil {
+					baseline = build.image.Bytes()
+				}
+				if !bytes.Equal(build.image.Bytes(), baseline) {
+					t.Fatalf("%s generated a different N1 image", item.ext)
+				}
+			}
+		})
+	}
+}
+
+func TestOmronIECTimerProfiles(t *testing.T) {
+	for _, sample := range []struct {
+		mode     codec.TimerCounterMode
+		mnemonic string
+	}{
+		{codec.TimerModeBCD, "TIM 3 #0017"},
+		{codec.TimerModeBinary, "TIMX 3 &17"},
+	} {
+		t.Run(string(sample.mode), func(t *testing.T) {
+			dir := makeOmronIECProject(t, codec.CJ1MCPU21, string(sample.mode), "st",
+				omronTestDecls+"OMRON_TIM(Gate, 3, 17);\nEND_PROGRAM\n", false)
+			build, err := loadOmronIEC(dir, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := compiler.CompileRungs(codec.Profile{Model: codec.CJ1MCPU21, TimerCounterMode: sample.mode}, []compiler.Rung{
+				{Lines: []compiler.Line{{Text: "LD W0.00"}, {Text: sample.mnemonic}}},
+				{Lines: []compiler.Line{{Text: "END"}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := build.image.ResourceBody.TaskBlock.Tasks[0].Code.Bytes()
+			if !bytes.Equal(want.Bytes(), got) {
+				t.Fatalf("native timer got %x, want %x", got, want.Bytes())
+			}
+		})
+	}
+}
+
+func TestOmronIECManifestCheck(t *testing.T) {
+	dir := makeOmronIECProject(t, codec.CJ1MCPU21, "bcd", "ld", omronTestDecls+"LD\nRUNG bad\n    Missing ( Lamp )\nEND_LD\nEND_PROGRAM\n", false)
+	if code := runCheck([]string{dir}); code != 1 {
+		t.Fatalf("check returned %d", code)
+	}
+	_, err := loadOmronIEC(dir, "")
+	if err == nil || !strings.Contains(err.Error(), "main.ld line 11") || !strings.Contains(err.Error(), "Missing") {
+		t.Fatalf("line diagnostic: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "build")); !os.IsNotExist(err) {
+		t.Fatal("check wrote build output")
+	}
+}
+
+func TestOmronIECStarterAndCopyImport(t *testing.T) {
+	root := t.TempDir()
+	for _, lang := range []string{"ld", "fbd", "st"} {
+		dir := filepath.Join(root, lang)
+		if err := omronNewProject([]string{"-iec", lang, "-model", codec.CJ1MCPU21, "-timer-mode", "bcd", dir}); err != nil {
+			t.Fatal(err)
+		}
+		if err := omronBuildProject([]string{dir}); err != nil {
+			t.Fatal(err)
+		}
+		if code := runCheck([]string{dir}); code != 0 {
+			t.Fatalf("%s reopened check returned %d", lang, code)
+		}
+	}
+	fixture := bytes.Replace(omronStarterSource, []byte(`SL:="END";`), []byte("SL:=\"LD W0.00\nOUT W0.01\nEND\";"), 1)
+	if bytes.Equal(fixture, omronStarterSource) {
+		t.Fatal("starter has no END rung")
+	}
+	original := filepath.Join(root, "input.cxt")
+	settings := filepath.Join(root, "settings.json")
+	for filename, data := range map[string][]byte{original: fixture, settings: omronStarterSettings} {
+		if err := os.WriteFile(filename, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	imported := filepath.Join(root, "converted")
+	args := []string{"-settings", settings, "-model", codec.CJ1MCPU21, "-timer-mode", "bcd", original, imported}
+	if err := omronImportIEC(args); err != nil {
+		t.Fatal(err)
+	}
+	archived, err := os.ReadFile(filepath.Join(imported, "original.cxt"))
+	if err != nil || !bytes.Equal(archived, fixture) {
+		t.Fatalf("archived source: %v", err)
+	}
+	if _, err := loadOmronIEC(imported, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := omronImportIEC(args); !os.IsExist(err) {
+		t.Fatalf("import overwrote existing project: %v", err)
+	}
+
+	unsupported := bytes.Replace(fixture, []byte("OUT W0.01"), []byte("TIM 0 #0010"), 1)
+	if bytes.Equal(unsupported, fixture) {
+		t.Fatal("test rung was not changed")
+	}
+	if err := os.WriteFile(original, unsupported, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args[len(args)-1] = filepath.Join(root, "blocked")
+	if err := omronImportIEC(args); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOmronIEC(args[len(args)-1], ""); err == nil || !strings.Contains(err.Error(), "import requires review") || !strings.Contains(err.Error(), "line") {
+		t.Fatalf("expected a blocking source diagnostic: %v", err)
+	}
+}
+
+func TestOmronIECInstanceBankExhaustion(t *testing.T) {
+	dir := makeOmronIECProject(t, codec.CJ1MCPU21, "bcd", "st", omronTestDecls+`VAR
+    inv : Inverter;
+    spare : Inverter;
+END_VAR
+inv(IN := Gate, Q => Fan);
+END_PROGRAM
+`, true)
+	build, err := loadOmronIEC(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	regions := build.image.ResourceBody.FBPrefix.Instances.Instances.Regions
+	if len(regions) != 2 || regions[0].StartWord != 512 || regions[1].StartWord != 513 {
+		t.Fatalf("non-deterministic placement: %v", regions)
+	}
+	settings := bytes.Replace(omronStarterSettings, []byte(`"size": 896`), []byte(`"size": 1`), 1)
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), settings, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOmronIEC(dir, ""); err == nil || !strings.Contains(err.Error(), "does not fit configured bank 3") {
+		t.Fatalf("missing bank exhaustion diagnostic: %v", err)
+	}
+}
+
+func TestOmronNativePaletteEdit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "project")
+	if err := omronNewProject([]string{"-model", codec.CJ1MCPU21, "-timer-mode", "bcd", dir}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "program.cxt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := cxp.Read(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := omronLadderModel(doc, "Resource[0]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rung := model.CXT[model.Rungs[0].Line]
+	if rung.Mnemonics == nil || strings.Join(*rung.Mnemonics, " ") != "END" {
+		t.Fatalf("missing native rung: %+v", rung)
+	}
+	request := omronLadderEditRequest{Source: string(raw), Path: rung.Path, Op: &ld.EditOp{Type: "replaceMnemonics"}, ProjectDir: dir,
+		Text: "LD W0.00\nLD W0.01\nCNT 1 #0010\nEND"}
+	edit, err := omronLadderTextEdit(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened := omronSourceWithEdit(strings.Split(request.Source, "\n"), edit.Line, edit.EndLine, edit.NewText)
+	next, err := cxp.Read([]byte(reopened))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := omronLadderModel(next, "Resource[0]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRung := rendered.Rungs[0]
+	if len(newRung.Elements) != 2 || len(newRung.Elements[0].Legs) != 2 ||
+		newRung.Elements[0].Legs[0][1].Fn != "Count" || newRung.Elements[0].Legs[1][1].Fn != "Reset" {
+		t.Fatalf("counter did not retain separate execution inputs: %+v", newRung)
+	}
+	request.Text = strings.Replace(request.Text, "CNT 1 #0010", "CNTX 1 &10", 1)
+	if _, err = omronLadderTextEdit(request); err == nil {
+		t.Fatal("native palette accepted a binary instruction for this BCD project")
+	}
+}
+
+func TestOmronIECNativeCounterAndCompare(t *testing.T) {
+	dir := makeOmronIECProject(t, codec.CJ1HCPU65, "binary", "st", omronTestDecls+
+		"OMRON_CMP(Gate, SourceWord, 16#BEAF);\nOMRON_CNT(Gate, Stop, 1, 20);\nEND_PROGRAM\n", false)
+	build, err := loadOmronIEC(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := compiler.CompileRungs(codec.Profile{Model: codec.CJ1HCPU65, TimerCounterMode: codec.TimerModeBinary}, []compiler.Rung{
+		{Lines: []compiler.Line{{Text: "LD W0.00"}, {Text: "CMP D0 #BEAF"}}},
+		{Lines: []compiler.Line{{Text: "LD W0.00"}, {Text: "LD W0.01"}, {Text: "CNTX 1 &20"}}},
+		{Lines: []compiler.Line{{Text: "END"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := build.image.ResourceBody.TaskBlock.Tasks[0].Code.Bytes(); !bytes.Equal(got, want.Bytes()) {
+		t.Fatalf("code %x, want %x", got, want.Bytes())
+	}
+}
+
+func TestOmronStandardGraphsAdvertiseTarget(t *testing.T) {
+	for _, graph := range []struct {
+		lang string
+		run  func([]string) int
+	}{{"ld", runLDGraph}, {"fbd", runFBDGraph}} {
+		dir := filepath.Join(t.TempDir(), "project")
+		if err := newOmronIECProject(dir, codec.CJ1MCPU21, "bcd", graph.lang); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "main."+graph.lang)
+		output, err := captureOmronBodyCommand(t, func(args []string) error {
+			if code := graph.run(args); code != 0 {
+				return fmt.Errorf("graph returned %d", code)
+			}
+			return nil
+		}, []string{path})
+		if err != nil || !bytes.Contains(output, []byte(`"omronTarget":`)) {
+			t.Fatalf("%s graph lacks CJ1 profile discovery", graph.lang)
+		}
+	}
+}

@@ -294,6 +294,20 @@
 		omronPicking = { model, rung: target?.name, cxtLine: target?.line };
 	}
 
+	function pickOmronMnemonics() {
+		if (!isCxt && model.omronTarget) {
+			const rung = selected?.rung ?? model.rungs.at(-1)?.name;
+			if (rung) post({ type: 'omronInstructions', rung, projectDir: model.omronTarget });
+			return;
+		}
+		const current = model.rungs.find(r => r.name === selected?.rung);
+		const target = current ?? model.rungs.find(r => model.cxt?.[r.line]?.mnemonics);
+		const source = target && model.cxt?.[target.line];
+		if (target && source?.mnemonics) {
+			post({ type: 'pickMnemonics', rung: target.name, cxtLine: target.line, mnemonics: source.mnemonics });
+		}
+	}
+
 	function commitOmronFB(fb: OmronFBCall, rebind: boolean) {
 		const target = omronPicking;
 		omronPicking = null;
@@ -1223,6 +1237,7 @@
 					onpointerdown={(e) => beginPaletteDrag(e, item)}
 				>{item.label}</button>
 			{/each}
+			{#if isCxt || model.omronTarget}<button title="Omron CJ1 native instructions" onclick={pickOmronMnemonics}>Instructions…</button>{/if}
 			{#if isCxt && model.omronFBs}
 				<button title="Omron Function Blocks" aria-expanded={!!omronPicking} onclick={toggleOmronFBPicker}>FB…</button>
 			{/if}

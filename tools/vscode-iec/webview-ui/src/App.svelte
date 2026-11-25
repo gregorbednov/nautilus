@@ -112,6 +112,7 @@
 	let problemCount = $state(0);
 	let problemTip = $state('');
 	let lastModel: FbdModel | null = null;
+	let omronProject = $state<string | undefined>();
 	// Everything show()/render() touches MUST be declared above the
 	// saved-state restore below (`if (saved) show(saved)`), which runs
 	// during mount: a `let` further down is still in its TDZ then, the
@@ -311,7 +312,10 @@
 	}
 
 	function render(model: FbdModel, isDiff: boolean) {
-		if (!isDiff) lastModel = model;
+		if (!isDiff) {
+			lastModel = model;
+			omronProject = model.omronTarget;
+		}
 		if (!isDiff && activeNet && !model.networks?.some((nw) => 'n:' + nw.number === activeNet)) activeNet = undefined;
 		const { placed, edges: modelEdges, laneIdx, frames } = layout(isDiff ? model : withOpenEno(model));
 		if (!isDiff) {
@@ -1004,6 +1008,9 @@
 			<ShortcutHelp groups={shortcutGroups} />
 			<button title={omron ? 'Show Omron variable addresses and sampled values' : "All header declarations, including ones the logic doesn't reference yet, and the project tags the logic uses without declaring them"} onclick={(e) => { e.stopPropagation(); varsOpen = !varsOpen; paletteOpen = false; }}>{omron ? 'Variables' : 'vars'}</button>
 			{#if mode === 'fbd'}
+				{#if omronProject}
+					<button title="Omron CJ1 native instructions" onclick={() => vscode.postMessage({ type: 'omronInstructions', projectDir: omronProject, network: activeNet })}>Instructions…</button>
+				{/if}
 				<button title="Insert an instruction — it lands beside the selected element; double-click empty canvas to insert right there" onclick={(e) => { e.stopPropagation(); if (paletteOpen) paletteOpen = false; else openPalette(); }}>+ add</button>
 			{/if}
 		{/if}

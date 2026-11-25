@@ -14,6 +14,7 @@ import { followActiveDoc } from "./previewFollow";
 import { cliCommand, cliExecOptions, cliMissingMessage, isMissing } from "./cli";
 import { graphArgs, isL5X } from "./l5xRouting";
 import { LiveValues } from "./liveValues";
+import { editOmronMnemonicRung, pickOmronMove } from "./omronCatalog";
 import { OmronWatch, omronSourceKey } from "./omronWatch";
 import {
   addSyncTarget,
@@ -113,6 +114,18 @@ function handleLdMessage(doc: vscode.TextDocument, msg: { type?: string; op?: un
     return;
   }
   if (isXrefMessage(msg)) return void findReferencesFromDiagram(doc, msg);
+  if (msg?.type === "ldEdit" && msg.op && typeof msg.op === "object") {
+    const op = msg.op as { type?: string; rung?: string; projectDir?: string };
+    if (op.type === "omronInstructions" && op.rung && op.projectDir) {
+      const version = doc.version;
+      void pickOmronMove(op.projectDir, "ld").then(move => {
+        if (!move || doc.version !== version || doc.isClosed) return;
+        handleLdMessage(doc, {type: "ldEdit", op: {type: "insert", rung: op.rung, kind: "assign", index: 999,
+          args: `${move.destination} := ${move.source}`}});
+      }).catch((error: Error & { stderr?: string }) => void vscode.window.showWarningMessage(error.stderr?.trim() || error.message));
+      return;
+    }
+  }
   if (msg?.type !== "ldEdit" || !msg.op) return;
   // An L5X is a vendor export rendered read-only. `naut ld edit` writes
   // nautilus rung text, so letting a gesture through here would rewrite XML
@@ -187,7 +200,10 @@ async function editOmronRung(doc: vscode.TextDocument, msg: OmronRungMessage): P
     const fb = op.type === "insertFBCall" || op.type === "rebindFBCall"
       ? { fb: op.fb, projectDir: dirname(doc.uri.fsPath) }
       : {};
-    child.stdin?.end(JSON.stringify({ source, path: msg.path, op: msg.op, ...fb }));
+    const native = op.type === "replaceMnemonics"
+      ? { text: (msg.op as { text: string }).text, projectDir: dirname(doc.uri.fsPath) }
+      : {};
+    child.stdin?.end(JSON.stringify({ source, path: msg.path, op: msg.op, ...fb, ...native }));
   });
   if (doc.isClosed || doc.version !== msg.version) {
     throw new Error("The CXT changed. Wait for the diagram to refresh and try again.");
@@ -305,7 +321,15 @@ export class LdEditorProvider implements vscode.CustomTextEditorProvider {
         }
         if (msg?.type === "omronEditRung" || msg?.type === "omronSaveSource") void editInOrder(async () => {
           try {
-            if (msg.type === "omronEditRung") await editOmronRung(document, msg as OmronRungMessage);
+            if (msg.type === "omronEditRung") {
+              const op = msg.op as { type?: string; mnemonics?: string[] };
+              if (op?.type === "pickMnemonics" && Array.isArray(op.mnemonics)) {
+                const text = await editOmronMnemonicRung(dirname(document.uri.fsPath), op.mnemonics);
+                if (text !== undefined) await editOmronRung(document, { ...msg as OmronRungMessage, op: { type: "replaceMnemonics", text } });
+              } else {
+                await editOmronRung(document, msg as OmronRungMessage);
+              }
+            }
             else if (document.isDirty && !await document.save()) throw new Error("VS Code could not save this CXT file.");
           } catch (error) {
             void vscode.window.showWarningMessage(error instanceof Error ? error.message : String(error));

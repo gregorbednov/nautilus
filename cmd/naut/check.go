@@ -13,6 +13,7 @@ import (
 
 	"github.com/joyautomation/nautilus/alarm"
 	"github.com/joyautomation/nautilus/internal/hmibuild"
+	"github.com/joyautomation/nautilus/internal/lsp"
 	"github.com/joyautomation/nautilus/internal/project"
 	"github.com/joyautomation/nautilus/internal/stproject"
 	nio "github.com/joyautomation/nautilus/io"
@@ -45,15 +46,15 @@ func runCheck(args []string) int {
 	fset := flag.NewFlagSet("check", flag.ContinueOnError)
 	manifest := fset.String("m", "", manifestFlagUsage)
 	render := fset.Bool("render", true, "render the operator screen in the browser on this machine (Chrome, Chromium or Edge; NAUT_BROWSER names one) and report a page that throws or is blank, a pipe that draws nothing, a drawing far outside its box, sideways scroll on a phone")
-	target := fset.String("target", "", "also check the sources against a deploy target (experimental): \"logix\" runs the Allen-Bradley writer's rules and \"siemens\" the S7-1500 SCL writer's, so a construct the target's writer cannot express is a diagnostic here, not a download failure")
+	target := fset.String("target", "", "also check the sources against a deploy target (experimental): \"logix\" runs the Allen-Bradley writer's rules and \"siemens\" the S7-1500 SCL writer's, and \"omron\" the offline CJ1 compiler's")
 	verbose := fset.Bool("v", false, "verbose: list every site behind a summary warning (the Siemens target's REAL → integer conversions)")
 	if err := fset.Parse(args); err != nil {
 		return 2
 	}
 	renderScreens = *render
 	checkVerbose = *verbose
-	if *target != "" && *target != "logix" && *target != "siemens" {
-		fmt.Fprintf(os.Stderr, "naut check: unknown target %q (the targets are: logix, siemens)\n", *target)
+	if *target != "" && *target != "logix" && *target != "siemens" && *target != "omron" {
+		fmt.Fprintf(os.Stderr, "naut check: unknown target %q (the targets are: logix, siemens, omron)\n", *target)
 		return 2
 	}
 	paths0 := fset.Args()
@@ -69,11 +70,24 @@ func runCheck(args []string) int {
 				switch {
 				case m.Target.Logix != nil:
 					*target = "logix"
+				case m.Target.Omron != nil:
+					*target = "omron"
 				case m.Target.Siemens != nil:
 					*target = "siemens"
 				}
 			}
 		}
+	}
+	if *target == "" {
+		for _, filename := range paths0 {
+			if lsp.OmronProject(filename) != "" {
+				*target = "omron"
+				break
+			}
+		}
+	}
+	if *target == "omron" {
+		return checkOmronIEC(paths0, *manifest)
 	}
 	paths := fset.Args()
 	if len(paths) == 0 {

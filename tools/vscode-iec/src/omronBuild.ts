@@ -33,7 +33,7 @@ function parseProjectJSON(name: string, bytes: Uint8Array) {
 
 function pickCJ1Folder() {
   const roots = vscode.workspace.workspaceFolders ?? [];
-  return roots.length === 1 ? roots[0] : vscode.window.showWorkspaceFolderPick({ placeHolder: "Choose the folder containing cj1.json" });
+  return roots.length === 1 ? roots[0] : vscode.window.showWorkspaceFolderPick({ placeHolder: "Choose the Omron CJ1 project folder" });
 }
 
 const programOnly = "Download and leave in PROGRAM";
@@ -287,6 +287,25 @@ function reportCJ1Error(output: vscode.OutputChannel, error: unknown): void {
   void vscode.window.showErrorMessage(message);
 }
 
+async function saveLegacyCJ1BuildInputs(root: vscode.Uri): Promise<void> {
+  await saveProjectInputs(root, ["cj1.json"]);
+  const manifest = await readProjectJSON(root, "cj1.json");
+  if (manifest.sourceFormat === "st-il") {
+    await saveProjectInputs(root, ["program.json", "settings.json"]);
+    const program = await readProjectJSON(root, "program.json");
+    const names: string[] = [];
+    for (const def of program.definitions ?? []) {
+      if (typeof def?.name !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(def.name)) {
+        throw new Error("program.json contains an invalid ST definition name");
+      }
+      names.push(def.name + ".st");
+    }
+    await saveProjectInputs(root, names);
+  } else if (manifest.sourceFormat === undefined) {
+    await saveProjectInputs(root, ["program.cxt", "settings.json"]);
+  }
+}
+
 export function registerCJ1Build(currentEndpoint: () => string | undefined): vscode.Disposable {
   const output = vscode.window.createOutputChannel("Nautilus CJ1");
   const command = vscode.commands.registerCommand("nautilus.omron.buildProject", async () => {
@@ -294,30 +313,24 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
     if (!root) return;
     output.show(true);
     try {
-      await saveProjectInputs(root.uri, ["cj1.json"]);
-      const manifest = await readProjectJSON(root.uri, "cj1.json");
-      if (manifest.sourceFormat === "st-il") {
-        await saveProjectInputs(root.uri, ["program.json", "settings.json"]);
-        const program = await readProjectJSON(root.uri, "program.json");
-        const names: string[] = [];
-        for (const def of program.definitions ?? []) {
-          if (typeof def?.name !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(def.name)) {
-            throw new Error("program.json contains an invalid ST definition name");
-          }
-          names.push(def.name + ".st");
-        }
-        await saveProjectInputs(root.uri, names);
-      } else if (manifest.sourceFormat === undefined) {
-        await saveProjectInputs(root.uri, ["program.cxt", "settings.json"]);
+      const projectFiles = await vscode.workspace.fs.readDirectory(root.uri);
+      if (projectFiles.some(([name, type]) => name === "nautilus.yaml" && type === vscode.FileType.File)) {
+        const inputs = vscode.workspace.textDocuments.flatMap(doc => {
+          if (doc.uri.scheme !== root.uri.scheme || doc.uri.authority !== root.uri.authority) return [];
+          const relative = path.relative(root.uri.fsPath, doc.uri.fsPath);
+          return relative && !path.isAbsolute(relative) && !relative.split(path.sep).includes("..") &&
+            /\.(st|ld|fbd|json|ya?ml)$/i.test(relative) ? [relative] : [];
+        });
+        await saveProjectInputs(root.uri, inputs);
+      } else {
+        await saveLegacyCJ1BuildInputs(root.uri);
       }
-      const {stdout} = await promisify(execFile)(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
+      const {stdout} = await execCLI(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
       output.appendLine(stdout.trim());
       const report = JSON.parse(stdout);
       void vscode.window.showInformationMessage(`Built ${report.model}: ${report.output}`);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      output.appendLine(message);
-      void vscode.window.showErrorMessage(message);
+      reportCJ1Error(output, error);
     }
   });
   let changingController = false;

@@ -359,6 +359,11 @@
         "title": "nautilus: Create Project…"
       },
       {
+        "command": "nautilus.omron.instructions",
+        "title": "nautilus: Omron CJ1 Instructions…",
+        "enablement": "!isWeb"
+      },
+      {
         "command": "nautilus.omron.buildProject",
         "title": "nautilus: Build Omron CJ1 Project"
       },

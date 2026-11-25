@@ -4,7 +4,8 @@
 // semantics (TONR, …), written once in nautilus ST so the runtime runs
 // them, the Logix writer emits the native instruction for them, and the
 // L5X importer folds the native idiom back into them. "siemens" and
-// "codesys" are reserved: accepted, empty until their libraries exist.
+// "codesys" are reserved: accepted, empty until their libraries exist. The
+// "omron" dialect uses the offline CJ1 compiler.
 package dialect
 
 import (
@@ -20,7 +21,7 @@ import (
 var files embed.FS
 
 // Names are the dialects a manifest may name.
-var Names = []string{"nautilus", "logix", "siemens", "codesys"}
+var Names = []string{"nautilus", "logix", "siemens", "codesys", "omron"}
 
 // Known reports whether name is a dialect (the empty name is "nautilus").
 func Known(name string) bool {

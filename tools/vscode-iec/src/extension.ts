@@ -35,6 +35,7 @@ import { registerComponentPreview } from "./componentPreview";
 import { registerPagePreview } from "./pagePreview";
 import { registerCopyKitComponentCommand } from "./copyKitComponent";
 import { registerNewProjectCommand } from "./newProject";
+import { registerOmronCatalog } from "./omronCatalog";
 import { endpointError, registerCJ1Build } from "./omronBuild";
 import { omronSourceKey, type OmronWatchModel } from "./omronWatch";
 import { AcceptanceTests } from "./acceptanceTests";
@@ -205,7 +206,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Title-bar hops between the text and the diagram editor.
   context.subscriptions.push(registerDiagramCommands());
   registerHmiAndProjectTools(context);
-  if (!IS_WEB) context.subscriptions.push(registerCJ1Build(() => live?.omronEndpoint));
+  if (!IS_WEB) context.subscriptions.push(registerOmronCatalog(),
+    registerCJ1Build(() => live?.omronEndpoint));
 
   // Getting Started walkthrough: its own command (also reachable from the
   // Command Palette any time, not just on a fresh install), and the
