@@ -144,14 +144,14 @@ func readOmronIECRecipeWithBuffer(dir, manifest, file, source string) (*omronIEC
 		fmt.Fprintf(hash, "%q=%q\n", path, data)
 		src, mapLine, err := transpileOmronIEC(path, string(data), libraries)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, &omronIECTaskParseError{path, fmt.Errorf("%s: %w", path, err)}
 		}
 		program, err := st.Parse(src)
 		if err != nil {
 			if pos, ok := st.ParseErrorPos(err); ok {
-				return nil, fmt.Errorf("%s:%d:%d: %v", path, mapLine(pos.Line), pos.Col, err)
+				return nil, &omronIECTaskParseError{path, fmt.Errorf("%s:%d:%d: %v", path, mapLine(pos.Line), pos.Col, err)}
 			}
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, &omronIECTaskParseError{path, fmt.Errorf("%s: %w", path, err)}
 		}
 		tasks = append(tasks, compiler.IECTask{Path: path, Program: program, SourceLine: mapLine})
 	}
@@ -161,6 +161,63 @@ func readOmronIECRecipeWithBuffer(dir, manifest, file, source string) (*omronIEC
 	return &omronIECRecipe{endpoint: target.Endpoint, profile: profile, settings: settings, settingsData: settingsData,
 		sourceHash: fmt.Sprintf("%x", hash.Sum(nil)), tasks: tasks, library: declarations, bindings: target.Bindings}, nil
 }
+
+// checkOmronDocument uses the same recipe and compiler as Build for
+// diagnostics on an unsaved cyclic task. The LSP still owns symbols and
+// syntax recovery, and library documents keep their ordinary analysis.
+func checkOmronDocument(file, source string) (*lsp.DocumentFinding, bool) {
+	dir := lsp.OmronProject(file)
+	if dir == "" {
+		return nil, false
+	}
+	rel, err := filepath.Rel(dir, file)
+	if err != nil {
+		return nil, false
+	}
+	rel = filepath.ToSlash(rel)
+	manifest, err := readOmronIECManifest(os.DirFS(dir), "")
+	if err != nil {
+		return nil, false // manifest diagnostics are published separately
+	}
+	cyclic := false
+	for _, task := range manifest.Tasks {
+		if filepath.ToSlash(filepath.Clean(task.Program)) == rel {
+			cyclic = true
+			break
+		}
+	}
+	if !cyclic {
+		return nil, false
+	}
+	recipe, err := readOmronIECRecipeWithBuffer(dir, "", rel, source)
+	var parseError *omronIECTaskParseError
+	if errors.As(err, &parseError) {
+		// The editor already maps syntax errors for its own buffer. Keep a
+		// syntax failure on another task from marking this one.
+		return nil, filepath.ToSlash(filepath.Clean(parseError.file)) != rel
+	}
+	if err == nil {
+		_, err = compiler.CompileIECImage(recipe.profile, recipe.tasks, recipe.library, recipe.bindings, recipe.settings)
+	}
+	if err == nil {
+		return nil, true
+	}
+	var diagnostic *compiler.Error
+	if errors.As(err, &diagnostic) && diagnostic.Rung != "" {
+		if filepath.ToSlash(filepath.Clean(diagnostic.Rung)) != rel {
+			return nil, true
+		}
+		return &lsp.DocumentFinding{Line: max(1, diagnostic.Line), Code: diagnostic.Code, Source: "nautilus-cj1", Message: diagnostic.Message}, true
+	}
+	return &lsp.DocumentFinding{Line: 1, Source: "nautilus-cj1", Message: err.Error()}, true
+}
+
+type omronIECTaskParseError struct {
+	file string
+	error
+}
+
+func (e *omronIECTaskParseError) Unwrap() error { return e.error }
 
 func transpileOmronIEC(file, src string, libraries []string) (string, func(int) int, error) {
 	line := func(n int) int { return n }

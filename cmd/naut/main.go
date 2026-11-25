@@ -196,7 +196,7 @@ func main() {
 	case "omron":
 		os.Exit(runOmron(os.Args[2:]))
 	case "lsp":
-		if err := lsp.Serve(os.Stdin, os.Stdout); err != nil {
+		if err := lsp.ServeWithChecker(os.Stdin, os.Stdout, checkOmronDocument); err != nil {
 			fmt.Fprintln(os.Stderr, "naut lsp:", err)
 			os.Exit(1)
 		}

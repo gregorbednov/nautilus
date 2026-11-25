@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/joyautomation/nautilus/internal/lsp"
 	"github.com/joyautomation/nautilus/lang/ld"
 	"github.com/joyautomation/nautilus/omron/codec"
 	"github.com/joyautomation/nautilus/omron/compiler"
@@ -761,5 +763,65 @@ func TestCJ1NativeDiagramRejectsInvalidEdit(t *testing.T) {
 		if _, err := loadOmronIEC(dir, ""); err == nil || !strings.Contains(err.Error(), wrong+" requires CJ1 timer/counter mode") {
 			t.Fatalf("%s accepted %s instead of %s: %v", mode, wrong, correct, err)
 		}
+	}
+}
+
+func TestOmronTaskLSPDiagnostics(t *testing.T) {
+	for _, example := range []struct {
+		lang, body, anchor string
+	}{
+		{"ld", "LD\nRUNG timer (* Delay the signal *)\n  Gate { CJ1_TIM(1, 10) }\nEND_LD\n", "RUNG timer"},
+		{"fbd", "FBD\n  CALL CJ1_TIM(Gate, 1, 10)\nEND_FBD\n", "CALL CJ1_TIM"},
+		{"st", "CJ1_TIM(Gate, 1, 10);\n", "CJ1_TIM"},
+	} {
+		t.Run(example.lang, func(t *testing.T) {
+			valid := omronTestDecls + example.body + "END_PROGRAM\n"
+			dir := makeOmronIECProject(t, codec.CJ1MCPU21, "bcd", example.lang, valid, false)
+			file := filepath.Join(dir, "main."+example.lang)
+			uri := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(file), "/")}).String()
+			var input, output bytes.Buffer
+			send := func(method string, params any) {
+				data, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintf(&input, "Content-Length: %d\r\n\r\n%s", len(data), data)
+			}
+			send("textDocument/didOpen", map[string]any{"textDocument": map[string]string{"uri": uri, "text": valid}})
+			for i, source := range []string{strings.Replace(valid, "CJ1_TIM", "CJ1_TIMX", 1), valid} {
+				send("textDocument/didChange", map[string]any{
+					"textDocument":   map[string]any{"uri": uri, "version": i + 2},
+					"contentChanges": []map[string]string{{"text": source}},
+				})
+			}
+			if err := lsp.ServeWithChecker(&input, &output, checkOmronDocument); err != nil {
+				t.Fatal(err)
+			}
+			var published [][]lsp.Diagnostic
+			for _, frame := range strings.Split(output.String(), "Content-Length: ") {
+				_, payload, ok := strings.Cut(frame, "\r\n\r\n")
+				if !ok {
+					continue
+				}
+				var message struct {
+					Method string
+					Params lsp.PublishDiagnosticsParams
+				}
+				if err := json.Unmarshal([]byte(payload), &message); err != nil {
+					t.Fatal(err)
+				}
+				if message.Method == "textDocument/publishDiagnostics" && message.Params.URI == uri {
+					published = append(published, message.Params.Diagnostics)
+				}
+			}
+			if len(published) != 3 || len(published[0]) != 0 || len(published[2]) != 0 {
+				t.Fatalf("valid buffer should be clean before and after the invalid edit: %+v", published)
+			}
+			wantLine := strings.Count(valid[:strings.Index(valid, example.anchor)], "\n")
+			if bad := published[1]; len(bad) != 1 || bad[0].Source != "nautilus-cj1" ||
+				bad[0].Range.Start.Line != wantLine || !strings.Contains(bad[0].Message, "TIMX requires CJ1 timer/counter mode binary") {
+				t.Fatalf("expected mode diagnostic on line %d: %+v", wantLine+1, bad)
+			}
+		})
 	}
 }
