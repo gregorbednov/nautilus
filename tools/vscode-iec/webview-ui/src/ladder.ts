@@ -292,6 +292,27 @@ export function evalFn(fn: string, args: string, resolve: Resolve): boolean | un
 	return undefined;
 }
 
+const isNativeTimer = (call: string | undefined) => /^(?:CJ1_)?TIMH?X?(?:\(\d+\))?$/i.test(call ?? '');
+
+/** The slot is a literal in the CJ1 instruction, in IEC or CXT notation. */
+export function nativeTimerSlot(call: string | undefined, operand: string | undefined): number | undefined {
+	if (!isNativeTimer(call)) return undefined;
+	const match = /^(?:(2|8|16)#|T)?([0-9A-F]+)$/i.exec(operand?.trim().replaceAll('_', '') ?? '');
+	if (!match) return undefined;
+	const digits = match[2];
+	const base = Number(match[1] ?? 10);
+	if (![...digits].every(digit => parseInt(digit, 16) < base)) return undefined;
+	const slot = parseInt(digits, base);
+	return slot <= 4095 ? slot : undefined;
+}
+
+export const nativeTimerFlag = (slot: number) => `__cj1_timer_${slot}.Q`;
+
+/** The IEC blocks currently implemented by the CJ1 compiler, plus project FBs. */
+export function cj1BlockTypes<T extends { name: string; user?: boolean }>(types: T[]): T[] {
+	return types.filter(type => type.user || type.name.toUpperCase() === 'TON');
+}
+
 /** and3: three-valued AND (undefined = unknown). */
 function and3(a: boolean | undefined, b: boolean | undefined): boolean | undefined {
 	if (a === false || b === false) return false;
@@ -327,8 +348,9 @@ export function annotate(elems: LdElement[], inPower: boolean | undefined, resol
 				break;
 			}
 			case 'fn': {
-				ann.val = evalFn(el.fn ?? '', el.args ?? '', resolve);
-				ann.out = and3(power, ann.val);
+				const slot = nativeTimerSlot(el.fn, el.ref);
+				ann.val = slot === undefined ? evalFn(el.fn ?? '', el.args ?? '', resolve) : truthy(resolve(el.ref + '.Q'));
+				ann.out = slot === undefined ? and3(power, ann.val) : power;
 				break;
 			}
 			case 'fb': {
@@ -355,7 +377,12 @@ export function annotate(elems: LdElement[], inPower: boolean | undefined, resol
 				ann.out = power;
 				break;
 			}
-			case 'native':
+			case 'native': {
+				const slot = nativeTimerSlot(el.fn, splitArgs(el.args ?? '')[0]);
+				ann.val = !isNativeTimer(el.fn) ? power : slot === undefined ? undefined : truthy(resolve(nativeTimerFlag(slot)));
+				ann.out = power;
+				break;
+			}
 			case 'assign': {
 				// Made when power reaches it; power passes through.
 				ann.val = power;

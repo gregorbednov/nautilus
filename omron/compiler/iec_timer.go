@@ -28,17 +28,8 @@ func planIECTimers(tasks []IECTask, bindings map[string]string, settings N1Image
 	}
 	for _, task := range tasks {
 		for _, statement := range task.Program.Statements {
-			call, ok := statement.(*st.CallStmt)
-			if !ok || len(call.Call.Args) != 3 {
-				continue
-			}
-			switch strings.ToUpper(call.Call.Name) {
-			case "OMRON_TIM", "OMRON_TIMH", "CJ1_TIM", "CJ1_TIMX", "CJ1_TIMH", "CJ1_TIMHX":
-				if n, ok := call.Call.Args[1].(*st.NumberLit); ok {
-					if slot, err := iecTimerNumber(n); err == nil {
-						used[slot] = true
-					}
-				}
+			if slot, ok := NativeIECTimerSlot(statement); ok {
+				used[slot] = true
 			}
 		}
 	}
@@ -75,6 +66,22 @@ func planIECTimers(tasks []IECTask, bindings map[string]string, settings N1Image
 		}
 	}
 	return result, nil
+}
+
+// NativeIECTimerSlot reports the explicit slot of a native timer call.
+func NativeIECTimerSlot(statement st.Statement) (uint64, bool) {
+	call, ok := statement.(*st.CallStmt)
+	if !ok || len(call.Call.Args) != 3 {
+		return 0, false
+	}
+	switch strings.ToUpper(call.Call.Name) {
+	case "OMRON_TIM", "OMRON_TIMH", "CJ1_TIM", "CJ1_TIMX", "CJ1_TIMH", "CJ1_TIMHX":
+		if n, ok := call.Call.Args[1].(*st.NumberLit); ok {
+			slot, err := iecTimerNumber(n)
+			return slot, err == nil
+		}
+	}
+	return 0, false
 }
 
 var iecTimerDuration = regexp.MustCompile(`(?i)^(?:[0-9]{1,7}(?:ms|s|m|h|d))+$`)

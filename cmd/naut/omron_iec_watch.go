@@ -53,7 +53,7 @@ func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, e
 	model := &omronWatchModel{Endpoint: m.Target.Omron.Endpoint}
 	watch := newOmronWatchBindings(model)
 	declared := map[string]string{}
-	var hasTON bool
+	var hasTimer bool
 	for _, task := range m.Tasks {
 		raw, err := fs.ReadFile(root, task.Program)
 		if err != nil {
@@ -68,9 +68,13 @@ func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, e
 			return nil, fmt.Errorf("%s: %w", task.Program, err)
 		}
 		model.Programs = append(model.Programs, task.Program)
+		for _, statement := range p.Statements {
+			_, native := compiler.NativeIECTimerSlot(statement)
+			hasTimer = hasTimer || native
+		}
 		for _, block := range p.VarBlocks {
 			for _, v := range block.Variables {
-				hasTON = hasTON || strings.EqualFold(v.Datatype, "TON")
+				hasTimer = hasTimer || strings.EqualFold(v.Datatype, "TON")
 				key := strings.ToUpper(v.Name)
 				address, bound := bindings[key]
 				if !bound {
@@ -102,15 +106,19 @@ func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, e
 			}
 		}
 	}
-	if hasTON {
+	if hasTimer {
 		// Explicit bindings remain usable when the saved source cannot build.
 		// An uncompiled timer has no reliable slot to read.
 		if recipe, err := readOmronIECRecipeFS(root, manifest, "", ""); err == nil {
 			image, err := compiler.CompileIECImage(recipe.profile, recipe.tasks, recipe.library, recipe.bindings, recipe.settings)
 			if err == nil {
 				for _, timer := range image.IECTimerBindings() {
+					name := timer.Instance
+					if name == "" {
+						name = fmt.Sprintf("__cj1_timer_%d", timer.Slot)
+					}
 					watch.add(omronWatchRow{
-						Name: timer.Instance + ".Q", Program: timer.Program,
+						Name: name + ".Q", Program: timer.Program,
 						Address: fmt.Sprintf("T%d.Q", timer.Slot), Type: "BOOL",
 					}, "BOOL", false)
 				}

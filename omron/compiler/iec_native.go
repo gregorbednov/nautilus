@@ -85,6 +85,9 @@ func (c *iecTaskCompiler) exactNativeCall(form codec.InstructionForm, args []st.
 			preset = "#" + preset[1:]
 		}
 		operands = append(operands, strconv.FormatUint(number, 10), preset)
+		if form.Context == "timer" {
+			c.nativeTimers = append(c.nativeTimers, IECTimerBinding{Program: c.task.Path, Slot: int(number)})
+		}
 	case form.Mnemonic == "MOV" || form.Mnemonic == "CMP":
 		left, err := c.operand(args[1], "WORD", true)
 		if err != nil {

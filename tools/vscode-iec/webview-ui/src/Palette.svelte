@@ -15,7 +15,7 @@
 	import Popover from './Popover.svelte';
 	import Suggest from './Suggest.svelte';
 	import LdBlockPicker from './LdBlockPicker.svelte';
-	import { instructionTypes, type OmronInstruction } from './ladder';
+	import { instructionTypes, cj1BlockTypes, type OmronInstruction } from './ladder';
 	import { TYPES, fbCatalog, functionItems, fbOutputRefs, openArgs, type FbCatalogType, type FbInst, type SuggestItem } from './suggest';
 
 	let {
@@ -177,7 +177,7 @@
 		}
 		return items;
 	});
-	const catalog = $derived(fbCatalog(fbTypes));
+	const catalog = $derived(omronInstructions.length ? cj1BlockTypes(fbCatalog(fbTypes)) : fbCatalog(fbTypes));
 	const fnItems = $derived(functionItems(funcs));
 	// The picker's args field shows exactly what goes in: an older CLI's
 	// catalog (no args) gets the same open-pin rule here.
@@ -287,6 +287,7 @@
 			<LdBlockPicker
 				types={[...pickerTypes, ...instructionTypes(omronInstructions)]}
 				mode="fbd"
+				strict={omronInstructions.length > 0}
 				operandTags={[...vars, ...tags]}
 				{freeInst}
 				embedded

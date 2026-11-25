@@ -14,7 +14,7 @@
 	import { isToggleKey, ldElementTag, tagContext } from './liveTag';
 	import { annotate, argIdents, functionLabel, omronValue, offerType, useTypes, type Ann, type LdElement, type LdFbType, type LdModel, type LdRung, type RungStatus } from './ladder';
 	import LdBlockPicker from './LdBlockPicker.svelte';
-	import { instructionTypes, nativeArgumentNames, splitArgs } from './ladder';
+	import { instructionTypes, nativeArgumentNames, splitArgs, cj1BlockTypes } from './ladder';
 	import OmronFBPicker from './OmronFBPicker.svelte';
 	import type { OmronFBCall } from './ladder';
 	import { FB_TYPES } from './suggest';
@@ -333,7 +333,7 @@
 			: FB_TYPES.map((t) => ({ name: t.name, detail: t.detail, ...(STD_DEFAULTS[t.name] ?? { prefix: t.name.slice(0, 2).toLowerCase() }) }))
 	);
 	const nativeTypes = $derived(instructionTypes(model.omronInstructions));
-	const fbTypes = $derived([...iecFBTypes, ...nativeTypes]);
+	const fbTypes = $derived([...(model.omronTarget ? cj1BlockTypes(iecFBTypes) : iecFBTypes), ...nativeTypes]);
 	const nativeByCall = $derived(new Map((model.omronInstructions ?? []).map(form => [form.call, form])));
 	function nativeLines(el: LdElement) {
 		const form = nativeByCall.get(el.fn);
@@ -1320,7 +1320,7 @@
 				}))]} {freeInst} mode="cxt" operandTags={model.omron?.rows.map(row => ({ name: row.address, type: row.type }))} onInsert={insertCxtBlock} onClose={() => (omronPicking = null)} />
 			{/if}
 			{#if picking}
-				<LdBlockPicker types={fbTypes} {freeInst} operandTags={[...(model.vars ?? []), ...(model.tags ?? [])]} onInsert={insertBlock} onClose={() => (picking = null)} />
+				<LdBlockPicker types={fbTypes} strict={!!model.omronTarget} {freeInst} operandTags={[...(model.vars ?? []), ...(model.tags ?? [])]} onInsert={insertBlock} onClose={() => (picking = null)} />
 			{/if}
 			{#if declaring && undeclared.length}
 				<!-- svelte-ignore a11y_no_static_element_interactions -->

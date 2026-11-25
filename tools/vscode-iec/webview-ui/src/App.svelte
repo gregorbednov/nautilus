@@ -24,16 +24,16 @@
 	import FloatEditor from './FloatEditor.svelte';
 	import InstancePanel from './InstancePanel.svelte';
 	import LadderView from './LadderView.svelte';
-	import { diffLd, normalizeLd, omronPowerAvailable, omronSampleValue, type LdElement, type LdModel, type OmronWatchMessage, type RungStatus } from './ladder';
+	import { diffLd, evalFn, nativeTimerSlot, normalizeLd, omronPowerAvailable, omronSampleValue, type LdElement, type LdModel, type OmronWatchMessage, type RungStatus } from './ladder';
 	import SfcView from './SfcView.svelte';
 	import { diffSfc, normalizeSfc, type SfcModel } from './sfc';
-	import { layout, normalizeFbd, type FbdModel, type FbdNode as ModelNode, type VarDecl } from './layout';
+	import { layout, normalizeFbd, type FbdModel, type FbdEdge as ModelEdge, type FbdNode as ModelNode, type VarDecl } from './layout';
 	import { besideSpot, planPlacement, snapshot, type Snapshot } from './placement';
 	import type { FbCatalogType, FbInst } from './suggest';
 	import { mergeDiff } from './diff';
 	import { vscode, postOp, pouFromFile, setSeedPou, withSeed, type FbdEditOp } from './vscodeApi';
 	import { setRects, updateRect } from './diagState.svelte';
-	import { live, setLive, setVarBounds } from './liveState.svelte';
+	import { live, liveValue, setLive, setVarBounds } from './liveState.svelte';
 	import type { FlatTypes } from '../../src/tagTypes';
 	import { readClip, typingTarget, writeClip } from './clipboard';
 	import { fbdNodeTag, isToggleKey } from './liveTag';
@@ -311,15 +311,37 @@
 		};
 	}
 
+	function fbdInputValue(nodes: ReadonlyMap<string, ModelNode>, sources: ReadonlyMap<string, ModelEdge[]>, edge: ModelEdge, seen = new Set<string>()): unknown {
+		const node = nodes.get(edge.from);
+		if (!node || seen.has(node.id)) return undefined;
+		let value: unknown;
+		if (node.kind === 'fb' && edge.fromPin) {
+			value = liveValue(node.label + '.' + edge.fromPin);
+		} else if (node.kind === 'input') {
+			value = node.src ? /^(TRUE|FALSE)$/i.test(node.label) ? node.label.toUpperCase() === 'TRUE' : undefined : liveValue(node.label);
+		} else if (node.kind === 'block') {
+			const args = (sources.get(node.id) ?? []).map((input, i) => ({
+				name: `arg${i}`, value: fbdInputValue(nodes, sources, input, new Set([...seen, node.id]))
+			}));
+			value = evalFn(node.label, args.map(arg => arg.name).join(', '), name => args.find(arg => arg.name === name)?.value);
+		}
+		return edge.negated && typeof value === 'boolean' ? !value : value;
+	}
+
 	function render(model: FbdModel, isDiff: boolean) {
 		const native = new Map(model.omronInstructions?.map(form => [form.call, form]));
 		if (native.size) {
+			const byId = new Map(model.nodes.map(node => [node.id, node]));
+			const slots = new Map(model.edges.filter(edge => edge.toPin === '2')
+				.map(edge => [edge.to, byId.get(edge.from)]));
 			model = {
 				...model,
 				nodes: model.nodes.map(node => {
 					const form = node.call ? native.get(node.call) : undefined;
+					const source = slots.get(node.id);
+					const slot = source?.src && !isDiff ? nativeTimerSlot(node.call, source.label) : undefined;
 					return form ? { ...node, label: form.mnemonic, operandLabels: form.inputs,
-						outputs: form.outputs ?? [] } : node;
+						timerSlot: slot, outputs: form.outputs ?? [] } : node;
 				})
 			};
 		}
@@ -465,6 +487,13 @@
 						n.id.startsWith('cm:') ||
 						n.id.startsWith('g:'))
 		})));
+		const byId = new Map(placed.map(n => [n.id, n]));
+		const sources = new Map<string, ModelEdge[]>();
+		for (const e of modelEdges) {
+			const incoming = sources.get(e.to) ?? [];
+			incoming.push(e);
+			sources.set(e.to, incoming);
+		}
 		const srcWire = new Map(placed.map((n) => [n.id, !!n.wire]));
 		edges = modelEdges.map((e, i) => ({
 			id: `${e.from}|${e.fromPin ?? ''}|${e.to}|${e.toPin ?? ''}|${i}`,
@@ -477,6 +506,8 @@
 			data: {
 				e,
 				lane: laneIdx.get(e),
+				power: !isDiff && e.toPin === '1' && byId.get(e.to)?.timerSlot !== undefined
+					? () => fbdInputValue(byId, sources, e) === true : undefined,
 				editable,
 				showWireLabel: !!e.wire && !srcWire.get(e.from)
 			}

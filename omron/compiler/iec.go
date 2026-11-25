@@ -20,7 +20,8 @@ type IECTask struct {
 	SourceLine func(int) int
 }
 
-// IECTimerBinding identifies a compiled TON instance's completion flag.
+// IECTimerBinding identifies a compiled timer completion flag. Instance is
+// empty for native instructions with an explicit slot.
 type IECTimerBinding struct {
 	Program  string
 	Instance string
@@ -28,16 +29,17 @@ type IECTimerBinding struct {
 }
 
 type iecTaskCompiler struct {
-	profile     codec.Profile
-	task        IECTask
-	addresses   map[string]string
-	types       map[string]string
-	instances   map[string]*FBInstance
-	definitions map[string]*cxp.FBDefinitionSource
-	timers      map[string]*iecTimer
-	pending     []Rung
-	body        Body
-	calls       []FBCallLink
+	profile      codec.Profile
+	task         IECTask
+	addresses    map[string]string
+	types        map[string]string
+	instances    map[string]*FBInstance
+	definitions  map[string]*cxp.FBDefinitionSource
+	timers       map[string]*iecTimer
+	pending      []Rung
+	body         Body
+	calls        []FBCallLink
+	nativeTimers []IECTimerBinding
 }
 
 var iecTaskName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,23}$`)
@@ -84,6 +86,7 @@ func CompileIECImage(profile codec.Profile, tasks []IECTask, library []*st.Funct
 		return nil, err
 	}
 	body := &ResourceBody{FBPrefix: planner.prefix, TaskConfiguration: makeTaskConfiguration(resource, sources), Calls: []FBCallLink{}}
+	var nativeTimers []IECTimerBinding
 	body.TaskBlock, err = makeTaskBlock(resource, sources, func(source *cxp.TaskSource) (*TaskRecord, error) {
 		task := tasks[byPath[source.Path]]
 		c := iecTaskCompiler{profile: profile, task: task, addresses: bindings, types: map[string]string{},
@@ -92,6 +95,7 @@ func CompileIECImage(profile codec.Profile, tasks []IECTask, library []*st.Funct
 			return nil, err
 		}
 		body.Calls = append(body.Calls, c.calls...)
+		nativeTimers = append(nativeTimers, c.nativeTimers...)
 		return makeTaskRecord(source, &c.body)
 	})
 	if err != nil {
@@ -112,6 +116,7 @@ func CompileIECImage(profile codec.Profile, tasks []IECTask, library []*st.Funct
 		}
 	}
 	sort.Slice(image.iecTimers, func(i, j int) bool { return image.iecTimers[i].Slot < image.iecTimers[j].Slot })
+	image.iecTimers = append(image.iecTimers, nativeTimers...)
 	return image, nil
 }
 

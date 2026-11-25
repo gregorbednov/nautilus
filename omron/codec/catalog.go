@@ -56,7 +56,7 @@ func InstructionForms(profile Profile) ([]InstructionForm, error) {
 			if name == "CNTX" {
 				form.Number = "546"
 			}
-			form.Aliases = []string{"CTD", "counter"}
+			form.Aliases = []string{"counter"}
 			form.Outputs = []string{"Cn Completion Flag", "Cn PV"}
 		case "OUT", "OUTNOT", "SET", "RSET", "@SET", "%SET", "@RSET", "%RSET":
 			form.Outputs = []string{"Bit"}

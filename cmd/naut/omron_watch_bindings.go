@@ -117,6 +117,9 @@ func (w *omronWatchBindings) readOperands(scope string, elements []ld.Element) {
 		}
 		if element.Kind == "fn" {
 			w.add(omronWatchRow{Name: element.Ref + ".PV", Scope: scope, Address: element.Ref, Type: "WORD"}, "WORD", false)
+			if strings.HasPrefix(element.Fn, "TIM") {
+				w.add(omronWatchRow{Name: element.Ref + ".Q", Scope: scope, Address: element.Ref + ".Q", Type: "BOOL"}, "BOOL", false)
+			}
 			continue
 		}
 		if w.names[[3]string{scope, element.Ref, ""}] || w.names[[3]string{"", element.Ref, ""}] {

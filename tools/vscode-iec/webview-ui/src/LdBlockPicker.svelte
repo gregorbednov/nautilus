@@ -20,7 +20,8 @@
 		hint,
 		embedded = false,
 		mode = 'ld',
-		operandTags = []
+		operandTags = [],
+		strict = false
 	}: {
 		types?: LdFbType[];
 		freeInst: (prefix: string) => string;
@@ -32,6 +33,7 @@
 		embedded?: boolean;
 		mode?: 'ld' | 'fbd' | 'cxt';
 		operandTags?: { name: string; type?: string }[];
+		strict?: boolean;
 	} = $props();
 
 	let filter = $state('');
@@ -60,7 +62,7 @@
 	const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
 	const typeName = $derived(chosen?.name ?? filter.trim());
 	const operandNames = $derived(cur?.native ? nativeArgumentNames(cur.native, mode) : []);
-	const canInsert = $derived(cur?.native || cur?.cxtFB || (ident.test(typeName) && ident.test(inst.trim())));
+	const canInsert = $derived(cur?.native || cur?.cxtFB || ((!strict || !!cur) && ident.test(typeName) && ident.test(inst.trim())));
 
 	let root = $state<HTMLDivElement | null>(null);
 	$effect(() => {
@@ -111,6 +113,7 @@
 			const known = types.find((x) => x.name.toLowerCase() === filter.trim().toLowerCase());
 			if (known) choose(known, false);
 			else {
+				if (strict) return;
 				const name = filter.trim();
 				chosen = { name, prefix: prefixOf(name) };
 				if (!instTouched) inst = freeInst(chosen.prefix);
@@ -216,7 +219,7 @@
 				}}
 			><span class="nm">{t.name}</span><span class="dt">{t.detail ?? ''}</span></button>
 		{/each}
-		{#if !ordered.length}<div class="none">no block matches — insert inserts it anyway</div>{/if}
+		{#if !ordered.length}<div class="none">{strict ? 'No supported CJ1 block matches' : 'no block matches — insert inserts it anyway'}</div>{/if}
 	</div>
 	{#if cur?.native}
 		{#each operandNames as label, i (label)}

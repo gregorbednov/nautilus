@@ -10,6 +10,7 @@ export type FbdNode = {
   label: string;
   type?: string;
   call?: string;
+  timerSlot?: number;
   operandLabels?: string[];
   wire?: string;
   inputs?: string[];

@@ -10,6 +10,7 @@
 	import { live, liveValue, liveMissing, liveForced, liveEnum, liveTypeNote, member, formatLive } from './liveState.svelte';
 	import { withDesc } from './xref.svelte';
 	import { tagContext } from './liveTag';
+	import { nativeTimerFlag } from './ladder';
 
 	let {
 		data
@@ -122,6 +123,7 @@
 		data.editable && chip && !n.src ? liveValue(n.label) : undefined
 	);
 	const fbStruct = $derived(data.editable && n.kind === 'fb' ? liveValue(n.label) : undefined);
+	const completion = $derived(n.timerSlot === undefined ? member(fbStruct, 'Q') : liveValue(nativeTimerFlag(n.timerSlot)));
 	// A read of a declared VAR_EXTERNAL that the live controller has no tag
 	// for: this READ will fault the scan (writes create tags, reads don't) —
 	// warn at design time instead. Coils skip it: a write self-creates.
@@ -199,7 +201,7 @@
 		data-xref={xref} data-xref-line={n.line}
 		class:editable={renameable}
 		class:problem={problems.length > 0}
-		class:live-true={live.fresh && member(fbStruct, 'Q') === true}
+		class:live-true={live.fresh && completion === true}
 		style="width: {n.w}px; height: {n.h}px"
 		title={withDesc(title, xref)}
 		use:dblEdit
@@ -213,7 +215,7 @@
 			<span class="pin in" class:ctl={pin === 'EN'} class:open={openPin(pin, 'in')} style="top: {pinOffset(n, pin, 'in') - 7}px">{n.operandLabels?.[Number(pin) - 1] ?? pin}</span>
 		{/each}
 		{#each n.outs as pin (pin)}
-			{@const value = member(fbStruct, pin)}
+			{@const value = n.timerSlot !== undefined && pin === n.outs[0] ? completion : member(fbStruct, pin)}
 			{#if !n.call}
 				<Handle type="source" class={openPin(pin, 'out') ? 'open-pin' : ''} position={Position.Right} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'out')}px" isConnectable={data.editable} />
 			{/if}

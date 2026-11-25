@@ -119,6 +119,21 @@ and layout constraints. A Nautilus project continues to declare IEC
 allocated instance from its FB inventory. An IEC `TON` remains available
 alongside the native timer when supported by the target.
 
+The CJ1 Function Blocks picker lists `TON`, the project libraries, and the
+native instruction catalog. The common runtime's remaining IEC blocks are
+outside the CJ1 compiler's current subset.
+
+| IEC block | CJ1 instructions and differences |
+| --- | --- |
+| `CTU` | `CNT/CNTX` decrement from SV. `CNTR/CNTRX` implement a reversible counter with wraparound. IEC CTU needs count-up, reset to zero, and its own threshold semantics. |
+| `TOF` | `TIM/TIMX` are on-delay timers. An off-delay circuit needs additional logic and state. |
+| `R_TRIG` | `DIFU(013)` writes a one-cycle pulse to a bit, and `UP(521)` transforms the current execution condition. Both offer rising-edge behavior. A reusable IEC instance needs an explicit CLK-to-Q mapping. |
+| `SR` and `RS` | `KEEP(011)` is reset-dominant, matching the RS truth table. SR gives priority to set. KEEP needs an explicit destination bit and is outside the qualified Nautilus codec. |
+
+Native `TIM/TIMX` and `TIMH/TIMHX` indicate completion in the LD and FBD
+editors from the PLC's sampled `Tn.Q`. The wire into a timer indicates the
+execution condition.
+
 Use `naut omron catalog <project>` for the exact active profile. LD uses
 `Gate { CJ1_TIM(3, 17) }`, FBD uses `CALL CJ1_TIM(Gate, 3, 17)`, and
 ST uses `CJ1_TIM(Gate, 3, 17);`. The numeric example is a BCD timer.

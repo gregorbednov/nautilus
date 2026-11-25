@@ -873,8 +873,12 @@ func TestOmronIECWatchUsesCompiledTimerSlots(t *testing.T) {
 					rows = append(rows, row)
 				}
 			}
-			if len(rows) != 2 {
-				t.Fatalf("expected one completion flag per task, got %+v", rows)
+			if len(rows) != 3 {
+				t.Fatalf("expected two TON flags and one native flag, got %+v", rows)
+			}
+			if row := rows[2]; row.Program != "main.ld" || row.Name != "__cj1_timer_0.Q" ||
+				row.Address != "T0.Q" || row.Type != "BOOL" || row.Key == "" {
+				t.Fatalf("wrong native timer completion flag: %+v", row)
 			}
 			for i, task := range []string{"main.ld", "second.fbd"} {
 				row := rows[i]
@@ -895,5 +899,19 @@ func TestOmronIECWatchUsesCompiledTimerSlots(t *testing.T) {
 				t.Fatalf("explicit watches should survive missing image settings: %+v, %v", model, err)
 			}
 		})
+	}
+}
+
+func TestOmronIECWatchNativeTimerWithoutTON(t *testing.T) {
+	dir := makeOmronIECProject(t, codec.CJ1MCPU21, "binary", "fbd",
+		omronTestDecls+"FBD\nCALL CJ1_TIMX(Gate, 16#A, 10)\nEND_FBD\nEND_PROGRAM\n", false)
+	model, err := loadOmronIECWatchBindings(os.DirFS(dir), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(model.Rows, func(row omronWatchRow) bool {
+		return row.Program == "main.fbd" && row.Name == "__cj1_timer_10.Q" && row.Address == "T10.Q" && row.Key != ""
+	}) {
+		t.Fatal("missing native TIMX completion flag in a project without TON")
 	}
 }

@@ -168,8 +168,8 @@ test('Omron IEC ladder shows sampled contacts and a blinking coil, scoped to its
     await waitUntil(async () => await value(coil) === 'FALSE');
     assert.equal(await value(contact), 'TRUE');
     assert.equal(await timerState('off'), true, 'the input is TRUE before the timer completes');
-    assert.equal(await b.eval(`document.querySelector(${JSON.stringify(byId('native', 'CJ1_TIM'))})?.classList.contains('on')`), true,
-      'the native block is lit by input power even with no sampled native completion flag');
+    assert.equal(await b.eval(`document.querySelector(${JSON.stringify(byId('native', 'CJ1_TIM'))})?.classList.contains('on')`), false,
+      'input power alone does not indicate timer completion');
     await sample(true, true, true);
     await waitUntil(() => timerState('on'));
     await waitUntil(async () => await value(coil) === 'TRUE');

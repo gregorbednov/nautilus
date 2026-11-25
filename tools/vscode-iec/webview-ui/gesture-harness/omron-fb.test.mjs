@@ -126,9 +126,12 @@ test('CXT selects a native instruction from Function Blocks', async () => {
 test('LD and FBD insert raw timers through the standard Function Blocks picker', async () => {
 	await withPage(async b => {
 		const rung = { name: 'timer', line: 10, elements: [{ kind: 'contact', ref: 'Gate' }], coils: [{ kind: 'coil', ref: 'Lamp' }] };
-		const ldModel = { name: 'Main', omronInstructions: [timer('TIM')], rungs: [rung] };
+		const fbTypes = ['TON', 'CTU', 'TOF', 'R_TRIG', 'SR', 'RS', 'Custom'].map(name => ({ name, prefix: 'b', user: name === 'Custom' }));
+		const ldModel = { name: 'Main', omronTarget: '/workspace', fbTypes, omronInstructions: [timer('TIM')], rungs: [rung] };
 		await deliver(b, { type: 'ldModel', version: 1, title: 'main.ld', model: ldModel });
 		await clickAt(b, await center(b, '[data-id="FB…"]'));
+		const choices = () => b.eval("[...document.querySelectorAll('.fbpick [data-type]')].map(row => row.dataset.type).sort()");
+		assert.deepEqual(await choices(), ['Custom', 'TIM', 'TON']);
 		await chooseNative(b, 'TIM', ['3', '10'], 'TON');
 		const ld = async b => (await posted(b)).filter(message => message.type === 'ldEdit' && message.op.type === 'insertCJ1');
 		const [ldEdit] = await opsPosted(b, ld, 1);
@@ -144,9 +147,10 @@ test('LD and FBD insert raw timers through the standard Function Blocks picker',
 		assert.ok(labels.includes('T3 Completion Flag'), labels.join(', '));
 
 		await reset(b);
-		await deliver(b, { type: 'model', title: 'main.fbd', model: { name: 'Main', omronInstructions: [timer('TIMX')], nodes: [], edges: [] } });
+		await deliver(b, { type: 'model', title: 'main.fbd', model: { name: 'Main', fbTypes, omronInstructions: [timer('TIMX')], nodes: [], edges: [] } });
 		await clickAt(b, await center(b, 'button[title^="Insert an instruction"]'));
 		await clickAt(b, await center(b, '.item[data-id="function block"]'));
+		assert.deepEqual(await choices(), ['Custom', 'TIMX', 'TON']);
 		await chooseNative(b, 'TIMX', ['Gate', '3', '10'], '550');
 		const fbd = async b => (await posted(b)).filter(message => message.type === 'edit' && message.op.type === 'insertCJ1');
 		const [fbdEdit] = await opsPosted(b, fbd, 1);
@@ -154,3 +158,43 @@ test('LD and FBD insert raw timers through the standard Function Blocks picker',
 		assert.equal(fbdEdit.op.args, 'Gate, 3, 10');
 	});
 });
+
+for (const name of ['TIM', 'TIMX']) {
+	test(`${name}: live completion and input power are independent in LD and FBD`, async () => {
+		await withPage(async b => {
+			const call = 'CJ1_' + name;
+			const instructions = [timer(name)];
+			for (const lang of ['ld', 'fbd']) {
+				const resource = 'file:///workspace/main.' + lang;
+				const sample = (gate, q, fresh = true) => deliver(b, {
+					type: 'liveValues', resource, readOnly: true, enabled: true, fresh,
+					values: fresh ? { gate, __cj1_timer_10: { Q: q } } : {},
+				});
+				const block = lang === 'ld' ? '[data-kind="native"]' : '[data-kind="node"][data-id="b:n.1"]';
+				const inputWire = lang === 'ld' ? '.w.on' : '[data-kind="edge"][data-id="v:Gate->b:n.1:1"].powered';
+				const lit = () => b.eval(`document.querySelector('${block}')?.classList.contains('${lang === 'ld' ? 'on' : 'live-true'}') ?? false`);
+				if (lang === 'ld') {
+					await deliver(b, { type: 'ldModel', resource, model: { name: 'Main', omronInstructions: instructions, rungs: [
+						{ name: 'clock', line: 5, elements: [{ kind: 'contact', ref: 'Gate' }, { kind: 'native', fn: call, args: '16#A, 10' }], coils: [] },
+					] } });
+				} else {
+					await deliver(b, { type: 'model', resource, model: { name: 'Main', omronInstructions: instructions, nodes: [
+						{ id: 'v:Gate', kind: 'input', label: 'Gate', layer: 0 },
+						{ id: 'k:0', kind: 'input', label: '16#A', src: {text: '16#A'}, layer: 0 },
+						{ id: 'b:n.1', kind: 'block', label: name, call, inputs: ['1', '2'], layer: 1 },
+					], edges: [{ from: 'v:Gate', to: 'b:n.1', toPin: '1' }, { from: 'k:0', to: 'b:n.1', toPin: '2' }] } });
+				}
+				await sample(true, false);
+				await waitUntil(() => b.eval(`!!document.querySelector('${inputWire}')`));
+				assert.equal(await lit(), false);
+				await sample(true, true);
+				await waitUntil(lit);
+				await sample(false, true);
+				if (lang === 'fbd') await waitUntil(async () => !await b.eval(`!!document.querySelector('${inputWire}')`));
+				assert.equal(await lit(), true, 'completion flag is read independently of input');
+				await sample(false, true, false);
+				await waitUntil(async () => !await lit());
+			}
+		});
+	});
+}
