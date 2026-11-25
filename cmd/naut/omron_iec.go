@@ -28,17 +28,25 @@ type omronIECBuild struct {
 	sourceHash   string
 }
 
-func loadOmronIEC(dir, manifest string) (*omronIECBuild, error) {
-	root := os.DirFS(dir)
+func readOmronIECManifest(root fs.FS, manifest string) (*project.Manifest, error) {
 	m, err := project.ReadManifest(root, manifest)
 	if err != nil {
 		return nil, err
 	}
 	if m.Target == nil || m.Target.Omron == nil || !strings.EqualFold(m.Dialect, "omron") {
-		return nil, errors.New("CJ1 IEC compilation requires dialect omron and target.omron")
+		return nil, errors.New("CJ1 IEC projects require dialect omron and target.omron")
 	}
 	for _, problem := range m.Target.Problems() {
 		return nil, fmt.Errorf("%s: %s", problem.Path, problem.Message)
+	}
+	return m, nil
+}
+
+func loadOmronIEC(dir, manifest string) (*omronIECBuild, error) {
+	root := os.DirFS(dir)
+	m, err := readOmronIECManifest(root, manifest)
+	if err != nil {
+		return nil, err
 	}
 	target := m.Target.Omron
 	if target.ImportReport != "" {

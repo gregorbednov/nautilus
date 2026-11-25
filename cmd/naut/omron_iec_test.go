@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -318,6 +319,54 @@ func TestOmronStandardGraphsAdvertiseTarget(t *testing.T) {
 		}, []string{path})
 		if err != nil || !bytes.Contains(output, []byte(`"omronTarget":`)) {
 			t.Fatalf("%s graph lacks CJ1 profile discovery", graph.lang)
+		}
+	}
+}
+
+func TestOmronIECWatchBindingsFromManifest(t *testing.T) {
+	dir := makeOmronIECProject(t, codec.CJ1MCPU21, "bcd", "ld",
+		omronTestDecls+"LD\nRUNG run\n    Gate ( Lamp )\nEND_LD\nEND_PROGRAM\n", false)
+	manifest := filepath.Join(dir, "nautilus.yaml")
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both IEC types can use the same T address, but the FINS monitor
+	// must distinguish the BOOL completion flag from the WORD value.
+	data = bytes.Replace(data, []byte("Gate: W0.00"), []byte("gAtE: T3"), 1)
+	data = bytes.Replace(data, []byte("SourceWord: D0"), []byte("SourceWord: T3"), 1)
+	if err := os.WriteFile(manifest, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "settings.json")); err != nil {
+		t.Fatal(err)
+	}
+	result, err := captureOmronBodyCommand(t, omronIECWatchBindings, []string{manifest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var model omronWatchModel
+	if err := json.Unmarshal(result, &model); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.Rows) != 6 || len(model.Bindings) != 6 {
+		t.Fatalf("unexpected watch model: %+v", model)
+	}
+	for _, want := range []struct {
+		name, address, typ string
+	}{{"Gate", "T3.Q", "BOOL"}, {"SourceWord", "T3", "WORD"}} {
+		found := false
+		for _, row := range model.Rows {
+			if row.Name != want.name {
+				continue
+			}
+			found = true
+			if row.Address != want.address || row.Type != want.typ || row.Scope != "" || row.Key == "" {
+				t.Fatalf("wrong row for %s: %+v", want.name, row)
+			}
+		}
+		if !found {
+			t.Fatalf("missing row for %s", want.name)
 		}
 	}
 }

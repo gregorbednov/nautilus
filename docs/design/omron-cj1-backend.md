@@ -64,6 +64,13 @@ count and reset conditions. Timers take an enable condition, slot and preset.
 The profile selects `TIM`/`TIMX`, `TIMH`/`TIMHX` and `CNT`/`CNTX`. An IEC
 decimal preset uses BCD digits in BCD mode and a binary value in binary mode.
 
+## Live Values
+
+Run **Connect to Controller…**, select **Omron CJ1 (FINS/TCP)** and choose the
+saved `nautilus.yaml` or CXT. The **Live Values** view reads the saved IEC
+project's bound BOOL and WORD tags over FINS/TCP. Reconnect after changing
+bindings to load the updated addresses.
+
 ## Importing a copy
 
 ```sh

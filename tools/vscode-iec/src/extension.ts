@@ -22,7 +22,7 @@ import { fireTransition, setActiveStep } from "./sfcCommands";
 import { OnlineEdit } from "./onlineEdit";
 import { LogixDeploy } from "./logixDeploy";
 import { broadcastSyncState, FbdEditorProvider, FbdPreview } from "./fbdPreview";
-import { ldGraph, LdEditorProvider, LdPreview } from "./ldPreview";
+import { LdEditorProvider, LdPreview } from "./ldPreview";
 import { SfcEditorProvider, SfcPreview } from "./sfcPreview";
 import { registerDiagramExport } from "./diagramExport";
 import { registerDiagramCommands } from "./diagramCommands";
@@ -36,8 +36,8 @@ import { registerPagePreview } from "./pagePreview";
 import { registerCopyKitComponentCommand } from "./copyKitComponent";
 import { registerNewProjectCommand } from "./newProject";
 import { registerOmronCatalog } from "./omronCatalog";
-import { endpointError, registerCJ1Build } from "./omronBuild";
-import { omronSourceKey, type OmronWatchModel } from "./omronWatch";
+import { registerCJ1Build } from "./omronBuild";
+import { connectOmronController } from "./omronConnect";
 import { AcceptanceTests } from "./acceptanceTests";
 import {
   addCliToPathCommand,
@@ -101,40 +101,6 @@ function wireTestState(context: vscode.ExtensionContext): void {
     vscode.window.tabGroups.onDidChangeTabs(refresh),
     vscode.workspace.onDidChangeConfiguration(refresh)
   );
-}
-
-async function connectOmronController(values: LiveValues): Promise<void> {
-  if (!vscode.workspace.isTrusted) {
-    void notifyWarning("Omron monitoring requires a trusted workspace.");
-    return;
-  }
-  const [source] = await vscode.window.showOpenDialog({
-    title: "Choose the saved Omron CXT for Live Values",
-    defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri,
-    filters: { "Omron ladder projects": ["cxt", "CXT"] },
-  }) ?? [];
-  if (!source) return;
-  try {
-    const bytes = await vscode.workspace.fs.readFile(source);
-    const { model, error } = await ldGraph(bytes, source.path);
-    const omron = (model as { omron?: OmronWatchModel } | undefined)?.omron;
-    if (error || !omron?.bindings.length || !omron.rows?.length || omron.error) {
-      throw new Error(error ?? omron?.error ?? "The selected project has no readable Omron bindings.");
-    }
-    const endpoint = (await vscode.window.showInputBox({
-      title: "Omron CJ1 Live Values",
-      prompt: "Read-only FINS/TCP IP address and port",
-      placeHolder: "192.0.2.10:9600",
-      value: values.omronEndpoint,
-      validateInput: endpointError,
-    }))?.trim();
-    if (!endpoint || endpointError(endpoint)) return;
-    values.followOmron(endpoint, omron, omronSourceKey(source, bytes));
-    if (!values.snapshot().enabled) values.toggle();
-    await vscode.commands.executeCommand("nautilusLiveValues.focus");
-  } catch (error) {
-    void notifyWarning(error instanceof Error ? error.message : String(error));
-  }
 }
 
 let client: LanguageClient | undefined;

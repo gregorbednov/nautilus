@@ -133,6 +133,7 @@ const omronUsage = `naut omron — independent CJ1 source tools, rung compilatio
   naut omron serve CONNECTION-FLAGS -tags BINDINGS.json [-addr localhost:8080]
       Live read-only dashboard/SSE; BOOL, WORD, INT, DWORD, DINT and REAL.
       Bindings: [{"name":"Start","address":"W0.00","type":"BOOL"}]
+  naut omron watch-bindings NAUTILUS.yaml
   naut omron watch CONNECTION-FLAGS -tags BINDINGS.json|-
       Stream read-only memory samples and CPU status as line-delimited JSON.
   naut omron upload CONNECTION-FLAGS -o NEW-FILE [-limit BYTES]
@@ -178,6 +179,8 @@ func runOmron(args []string) int {
 	switch args[0] {
 	case "inspect", "unpack", "import", "rewrite":
 		err = omronSource(args[0], args[1:])
+	case "watch-bindings":
+		err = omronIECWatchBindings(args[1:])
 	case "graph":
 		err = omronGraph(args[1:])
 	case "edit-ladder":
