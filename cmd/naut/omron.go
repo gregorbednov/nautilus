@@ -112,11 +112,14 @@ const omronUsage = `naut omron — independent CJ1 source tools, rung compilatio
       Explicit options/memory/IDs; saved placement; no storage initialization or hardware qualification.
   naut omron build-fbl [-modified "D M YYYY H M S"] [-programs-only] [-encoding auto] -o NEW.FBL FILE
       Build the offline SRCPRGRM.FBL archive for the captured allocated ladder layout.
+  naut omron prepare-download DIRECTORY
+      Compile an IEC candidate offline and report the SHA-256 for download confirmation.
   naut omron download -model MODEL -timer-mode bcd|binary -settings JSON -target STATUS.json
       -endpoint IP:PORT -journal NEW_DIR -execute [-node NODE] [-resident-reference UM]
       [-run [-check-task-flags COUNT]] [-expected-original UM [-return-original]] FILE
       Build and verify a controlled program transfer over direct FINS/TCP from PROGRAM.
       Use -project and DIRECTORY in place of standalone source/model/timer/settings.
+      IEC projects require -expected-image-sha256 from prepare-download.
   naut omron compile-resource-body -model MODEL -resource PATH -number NAME=N -timer-mode bcd -next-enable 0,0,0,0,0,0,0 FILE
       Compose both FB sections, task directory and task records; check FB call links.
       Also report the separate task configuration table; no global header or full N1.
@@ -233,6 +236,8 @@ func runOmron(args []string) int {
 		err = omronCompileImage(args[1:])
 	case "build-fbl":
 		err = omronBuildFBL(args[1:])
+	case "prepare-download":
+		err = omronPrepareDownload(args[1:])
 	case "download":
 		err = omronDownload(args[1:])
 	case "set-mode":

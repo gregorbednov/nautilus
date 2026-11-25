@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/joyautomation/nautilus/lang/st"
 	"github.com/joyautomation/nautilus/omron/codec"
 	"github.com/joyautomation/nautilus/omron/cxp"
 	"github.com/joyautomation/nautilus/omron/um"
@@ -88,6 +89,24 @@ func BuildCXPImageForDownload(profile codec.Profile, source []byte, encoding, re
 	return proof, image.Bytes(), nil
 }
 
+// BuildIECImageForDownload qualifies the locally compiled image for the
+// existing controlled transfer. User FB records also need source-archive
+// support. Native timer instructions do not produce FB records.
+func BuildIECImageForDownload(profile codec.Profile, tasks []IECTask, library []*st.FunctionBlockDecl, bindings map[string]string, settings N1ImageSettings, sourceHash string) (*VerifiedImageBuild, []byte, error) {
+	image, err := CompileIECImage(profile, tasks, library, bindings, settings)
+	if err != nil {
+		return nil, nil, err
+	}
+	if image.report.UninterpretedPrefixBytes != 0 {
+		return nil, nil, errors.New("IEC download requires a source archive for user function blocks; archive generation is unavailable for IEC")
+	}
+	proof, err := newImageBuildProofWithHash("local-iec-download-build-v1", profile, sourceHash, "iec-project", "Resource[0]", settings, image.data)
+	if err != nil {
+		return nil, nil, err
+	}
+	return proof, image.Bytes(), nil
+}
+
 // VerifyCXPImageBuild re-parses the exact input bytes and recompiles with the
 // supplied recipe. Equal minimal images may reproduce on both CPU profiles;
 // this establishes compatibility with a recipe, never a unique original model.
@@ -118,11 +137,15 @@ func compileProofImage(profile codec.Profile, source []byte, encoding, resource 
 }
 
 func newImageBuildProof(method string, profile codec.Profile, source []byte, encoding, resource string, settings N1ImageSettings, candidate []byte) (*VerifiedImageBuild, error) {
+	return newImageBuildProofWithHash(method, profile, fmt.Sprintf("%x", sha256.Sum256(source)), encoding, resource, settings, candidate)
+}
+
+func newImageBuildProofWithHash(method string, profile codec.Profile, sourceHash, encoding, resource string, settings N1ImageSettings, candidate []byte) (*VerifiedImageBuild, error) {
 	canonical, err := json.Marshal(settings)
 	if err != nil {
 		return nil, err
 	}
 	digest := func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
-	report := ImageBuildVerification{Method: method, Model: profile.Model, UnitVersion: profile.UnitVersion, InOutBOOLVersion: settings.InOutBOOLVersion, TimerCounterMode: string(profile.TimerCounterMode), Resource: resource, SourceEncoding: encoding, SourceSHA256: digest(source), SettingsSHA256: digest(canonical), ImageSHA256: digest(candidate), ImageBytes: len(candidate)}
+	report := ImageBuildVerification{Method: method, Model: profile.Model, UnitVersion: profile.UnitVersion, InOutBOOLVersion: settings.InOutBOOLVersion, TimerCounterMode: string(profile.TimerCounterMode), Resource: resource, SourceEncoding: encoding, SourceSHA256: sourceHash, SettingsSHA256: digest(canonical), ImageSHA256: digest(candidate), ImageBytes: len(candidate)}
 	return &VerifiedImageBuild{report: report, image: bytes.Clone(candidate)}, nil
 }

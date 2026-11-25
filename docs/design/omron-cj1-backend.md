@@ -72,6 +72,15 @@ order, skipping the configured FB timer bank and slots used by explicit timer
 instructions and timer operand bindings. Elapsed time `ET` is outside this
 subset.
 
+## Download
+
+**Download Omron CJ1 Project** compiles an IEC candidate locally and includes
+its SHA-256 in the confirmation dialog. The CLI recompiles and compares that
+checksum before starting the controlled transfer. Projects using native
+instructions, including `TON`, can use this workflow. IEC images with user FB
+records require a source archive. Those images are currently available for
+offline builds.
+
 ## Live Values
 
 Run **Connect to Controller…**, select **Omron CJ1 (FINS/TCP)** and choose the

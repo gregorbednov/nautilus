@@ -20,12 +20,19 @@ import (
 	"github.com/joyautomation/nautilus/omron/compiler"
 )
 
-type omronIECBuild struct {
-	image        *compiler.N1Image
+type omronIECRecipe struct {
 	profile      codec.Profile
 	settings     compiler.N1ImageSettings
 	settingsData []byte
 	sourceHash   string
+	tasks        []compiler.IECTask
+	library      []*st.FunctionBlockDecl
+	bindings     map[string]string
+}
+
+type omronIECBuild struct {
+	*omronIECRecipe
+	image *compiler.N1Image
 }
 
 func readOmronIECManifest(root fs.FS, manifest string) (*project.Manifest, error) {
@@ -43,6 +50,18 @@ func readOmronIECManifest(root fs.FS, manifest string) (*project.Manifest, error
 }
 
 func loadOmronIEC(dir, manifest string) (*omronIECBuild, error) {
+	recipe, err := readOmronIECRecipe(dir, manifest)
+	if err != nil {
+		return nil, err
+	}
+	image, err := compiler.CompileIECImage(recipe.profile, recipe.tasks, recipe.library, recipe.bindings, recipe.settings)
+	if err != nil {
+		return nil, err
+	}
+	return &omronIECBuild{omronIECRecipe: recipe, image: image}, nil
+}
+
+func readOmronIECRecipe(dir, manifest string) (*omronIECRecipe, error) {
 	root := os.DirFS(dir)
 	m, err := readOmronIECManifest(root, manifest)
 	if err != nil {
@@ -120,11 +139,8 @@ func loadOmronIEC(dir, manifest string) (*omronIECBuild, error) {
 		}
 		tasks = append(tasks, compiler.IECTask{Path: file, Program: program, SourceLine: mapLine})
 	}
-	image, err := compiler.CompileIECImage(profile, tasks, declarations, target.Bindings, settings)
-	if err != nil {
-		return nil, err
-	}
-	return &omronIECBuild{image: image, profile: profile, settings: settings, settingsData: settingsData, sourceHash: fmt.Sprintf("%x", hash.Sum(nil))}, nil
+	return &omronIECRecipe{profile: profile, settings: settings, settingsData: settingsData,
+		sourceHash: fmt.Sprintf("%x", hash.Sum(nil)), tasks: tasks, library: declarations, bindings: target.Bindings}, nil
 }
 
 func transpileOmronIEC(file, src string, libraries []string) (string, func(int) int, error) {

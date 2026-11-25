@@ -450,3 +450,65 @@ func TestOmronIECTONReservesNativeSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestOmronIECDownloadPinsPreparedImageBeforeDial(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "project")
+	if err := newOmronIECProject(dir, codec.CJ1MCPU21, "bcd", "ld"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := captureOmronBodyCommand(t, omronPrepareDownload, []string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report compiler.ImageBuildVerification
+	if err := json.Unmarshal(result, &report); err != nil {
+		t.Fatal(err)
+	}
+	offline, err := loadOmronIEC(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Method != "local-iec-download-build-v1" || report.Model != codec.CJ1MCPU21 ||
+		report.ImageSHA256 != offline.image.Summary().SHA256 || report.SourceSHA256 != offline.sourceHash {
+		t.Fatalf("download approval differs from normal build: %+v", report)
+	}
+	target := filepath.Join(dir, "missing-target.json")
+	journal := filepath.Join(dir, "journal")
+	args := []string{"-project", "-endpoint", "192.0.2.10:9600", "-target", target, "-journal", journal, "-execute"}
+	if err := omronDownload(append(args, dir)); err == nil || !strings.Contains(err.Error(), "requires -expected-image-sha256") {
+		t.Fatalf("download without approval: %v", err)
+	}
+	args = append(args, "-expected-image-sha256", report.ImageSHA256, dir)
+	if err := omronDownload(args); !os.IsNotExist(err) || !strings.Contains(err.Error(), target) {
+		t.Fatalf("unchanged project should reach the target snapshot check locally: %v", err)
+	}
+	file := filepath.Join(dir, "main.ld")
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := bytes.Replace(raw, []byte("InputBit ( OutputBit )"), []byte("/InputBit ( OutputBit )"), 1)
+	if bytes.Equal(raw, changed) {
+		t.Fatal("test source replacement missing")
+	}
+	if err := os.WriteFile(file, changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := omronDownload(args); err == nil || !strings.Contains(err.Error(), "differs from the approved SHA-256") {
+		t.Fatalf("changed source reached the target snapshot check: %v", err)
+	}
+	if _, err := os.Stat(journal); !os.IsNotExist(err) {
+		t.Fatalf("local rejection opened a journal: %v", err)
+	}
+}
+
+func TestOmronIECDownloadRequiresUserFBArchive(t *testing.T) {
+	dir := makeOmronIECProject(t, codec.CJ1MCPU21, "bcd", "st", omronTestDecls+
+		"VAR\ninv : Inverter;\nEND_VAR\ninv(IN := Gate, Q => Fan);\nEND_PROGRAM\n", true)
+	if _, err := loadOmronIEC(dir, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureOmronBodyCommand(t, omronPrepareDownload, []string{dir}); err == nil || !strings.Contains(err.Error(), "requires a source archive") {
+		t.Fatalf("IEC user FB candidate was accepted: %v", err)
+	}
+}
