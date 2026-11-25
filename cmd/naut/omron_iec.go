@@ -71,7 +71,10 @@ func readOmronIECRecipe(dir, manifest string) (*omronIECRecipe, error) {
 }
 
 func readOmronIECRecipeWithBuffer(dir, manifest, file, source string) (*omronIECRecipe, error) {
-	root := os.DirFS(dir)
+	return readOmronIECRecipeFS(os.DirFS(dir), manifest, file, source)
+}
+
+func readOmronIECRecipeFS(root fs.FS, manifest, file, source string) (*omronIECRecipe, error) {
 	m, err := readOmronIECManifest(root, manifest)
 	if err != nil {
 		return nil, err

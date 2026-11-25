@@ -47,8 +47,10 @@ export async function connectOmronController(values: Pick<LiveValues, "omronEndp
       values.followOmron(endpoint, omron, sourceKey);
     } else {
       const root = vscode.Uri.joinPath(source, "..");
-      const programs = new Set((omron.programs ?? []).map(file => vscode.Uri.joinPath(root, ...file.split("/")).toString()));
-      values.followOmron(endpoint, omron, undefined, programs);
+      const taskURI = (file: string) => vscode.Uri.joinPath(root, ...file.split("/")).toString();
+      const programs = new Set((omron.programs ?? []).map(taskURI));
+      const rows = omron.rows.map(row => row.program ? { ...row, program: taskURI(row.program) } : row);
+      values.followOmron(endpoint, { ...omron, rows }, undefined, programs);
     }
     if (!values.snapshot().enabled) values.toggle();
     await vscode.commands.executeCommand("nautilusLiveValues.focus");

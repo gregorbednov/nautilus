@@ -149,19 +149,29 @@ test('Omron IEC ladder shows sampled contacts and a blinking coil, scoped to its
     const value = (selector) => b.eval(`document.querySelector(${JSON.stringify(selector + ' .liveval')})?.textContent ?? ''`);
     const model = {
       name: 'Main', omronTarget: '/workspace/sample',
-      rungs: [{ name: 'r1', line: 5, elements: [{ kind: 'contact', ref: 'StartPB' },
-        { kind: 'fb', inst: 'delay1', type: 'TON', powerOut: 'Q' }], coils: [{ kind: 'coil', ref: 'Motor' }] }]
+      rungs: [
+        { name: 'r1', line: 5, elements: [{ kind: 'contact', ref: 'StartPB' },
+          { kind: 'fb', inst: 'delay1', type: 'TON', powerOut: 'Q' }], coils: [{ kind: 'coil', ref: 'Motor' }] },
+        { name: 'native', line: 7, elements: [{ kind: 'contact', ref: 'StartPB' },
+          { kind: 'native', fn: 'CJ1_TIM', args: '1, 10' }], coils: [] },
+      ]
     };
     const view = uri => deliver(b, { type: 'ldModel', model, title: 'main.ld', resource: uri });
-    const sample = (motor, fresh = true) => deliver(b, {
+    const sample = (motor, fresh = true, done = false) => deliver(b, {
       type: 'liveValues', resource, readOnly: true, enabled: true, fresh,
-      values: fresh ? { startpb: true, motor } : {},
+      values: fresh ? { startpb: true, motor, delay1: { Q: done } } : {},
     });
+    const timer = el('r1', 'delay1');
+    const timerState = (state) => b.eval(`document.querySelector(${JSON.stringify(timer)})?.classList.contains(${JSON.stringify(state)}) ?? false`);
     await view(resource);
     await sample(false);
     await waitUntil(async () => await value(coil) === 'FALSE');
     assert.equal(await value(contact), 'TRUE');
-    await sample(true);
+    assert.equal(await timerState('off'), true, 'the input is TRUE before the timer completes');
+    assert.equal(await b.eval(`document.querySelector(${JSON.stringify(byId('native', 'CJ1_TIM'))})?.classList.contains('on')`), true,
+      'the native block is lit by input power even with no sampled native completion flag');
+    await sample(true, true, true);
+    await waitUntil(() => timerState('on'));
     await waitUntil(async () => await value(coil) === 'TRUE');
     assert.equal(await b.eval(`document.querySelector(${JSON.stringify(coil)}).classList.contains('on')`), true);
     assert.equal(await ctxOf(b, coil), null);
@@ -179,5 +189,6 @@ test('Omron IEC ladder shows sampled contacts and a blinking coil, scoped to its
     await waitUntil(async () => await value(coil) === 'TRUE');
     await sample(false, false);
     await waitUntil(async () => await value(coil) === '');
+    assert.equal(await timerState('on'), false, 'a stale completion flag clears');
   });
 });

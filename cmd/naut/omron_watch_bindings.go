@@ -13,6 +13,7 @@ import (
 type omronWatchRow struct {
 	Name    string `json:"name"`
 	Scope   string `json:"scope"`
+	Program string `json:"program,omitempty"`
 	Address string `json:"address"`
 	Type    string `json:"type"`
 	Key     string `json:"key,omitempty"`
@@ -34,17 +35,17 @@ type omronMemoryKey struct {
 type omronWatchBindings struct {
 	model *omronWatchModel
 	keys  map[omronMemoryKey]string
-	names map[[2]string]bool
+	names map[[3]string]bool
 }
 
 func newOmronWatchBindings(model *omronWatchModel) *omronWatchBindings {
 	model.Rows = []omronWatchRow{}
 	model.Bindings = []monitor.Binding{}
-	return &omronWatchBindings{model, make(map[omronMemoryKey]string), make(map[[2]string]bool)}
+	return &omronWatchBindings{model, make(map[omronMemoryKey]string), make(map[[3]string]bool)}
 }
 
 func (w *omronWatchBindings) add(row omronWatchRow, monitorType string, declaration bool) {
-	name := [2]string{row.Scope, row.Name}
+	name := [3]string{row.Scope, row.Name, row.Program}
 	if w.names[name] {
 		return
 	}
@@ -118,7 +119,7 @@ func (w *omronWatchBindings) readOperands(scope string, elements []ld.Element) {
 			w.add(omronWatchRow{Name: element.Ref + ".PV", Scope: scope, Address: element.Ref, Type: "WORD"}, "WORD", false)
 			continue
 		}
-		if w.names[[2]string{scope, element.Ref}] || w.names[[2]string{"", element.Ref}] {
+		if w.names[[3]string{scope, element.Ref, ""}] || w.names[[3]string{"", element.Ref, ""}] {
 			continue
 		}
 		w.add(omronWatchRow{Name: element.Ref, Scope: scope, Address: omronWatchBitAddress(element.Ref), Type: "BOOL"}, "BOOL", false)

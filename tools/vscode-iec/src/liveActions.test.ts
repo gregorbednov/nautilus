@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
-import { noTagMessage, omronLiveTags, omronProgramFrame, omronProgramMatches, tagOf, toggleBitDecision } from "./liveActions";
+import { noTagMessage, omronLiveTags, omronProgramFrame, omronProgramMatches, omronProgramMembers, tagOf, toggleBitDecision } from "./liveActions";
 
 test("tagOf: a hover link's name, a Live Values item, a diagram element's right-click context", () => {
   assert.equal(tagOf("StartPB"), "StartPB");
@@ -97,4 +97,21 @@ test("Omron IEC editor frames use only fresh values for the task's exact URI", (
     resource: task, readOnly: true, enabled: true, fresh: false, values: {},
   });
   assert.deepEqual(omronProgramFrame(files, task, false, true, values).values, {});
+});
+
+test("Omron completion flags are typed, quality-checked and task-local", () => {
+  const ld = "file:///workspace/main.ld";
+  const fbd = "file:///workspace/second.fbd";
+  const rows = [
+    { name: "Delay.Q", scope: "", program: ld, key: "v0" },
+    { name: "Delay.Q", scope: "", program: fbd, key: "v1" },
+    { name: "Stale.Q", scope: "", program: ld, key: "v2" },
+  ];
+  const sample = { cpu: { connected: true }, values: { v0: true, v1: false, v2: true },
+    quality: { v0: "good", v1: "good", v2: "stale" } };
+  assert.deepEqual(omronLiveTags(rows, true, sample.values, sample.quality), {});
+  assert.deepEqual(omronProgramMembers(rows, ld, sample), { delay: { Q: true } });
+  assert.deepEqual(omronProgramMembers(rows, fbd, sample), { delay: { Q: false } });
+  assert.deepEqual(omronProgramMembers(rows, ld, { ...sample, cpu: { connected: false } }), {});
+  assert.deepEqual(omronProgramMembers(rows, "file:///another/main.ld", sample), {});
 });

@@ -199,6 +199,7 @@
 		data-xref={xref} data-xref-line={n.line}
 		class:editable={renameable}
 		class:problem={problems.length > 0}
+		class:live-true={live.fresh && member(fbStruct, 'Q') === true}
 		style="width: {n.w}px; height: {n.h}px"
 		title={withDesc(title, xref)}
 		use:dblEdit
@@ -212,17 +213,18 @@
 			<span class="pin in" class:ctl={pin === 'EN'} class:open={openPin(pin, 'in')} style="top: {pinOffset(n, pin, 'in') - 7}px">{n.operandLabels?.[Number(pin) - 1] ?? pin}</span>
 		{/each}
 		{#each n.outs as pin (pin)}
+			{@const value = member(fbStruct, pin)}
 			{#if !n.call}
 				<Handle type="source" class={openPin(pin, 'out') ? 'open-pin' : ''} position={Position.Right} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'out')}px" isConnectable={data.editable} />
 			{/if}
-			<span class="pin out" class:ctl={pin === 'ENO'} class:open={openPin(pin, 'out')} style="top: {pinOffset(n, pin, 'out') - 7}px">{pin}</span>
-			{#if fbStruct !== undefined && member(fbStruct, pin) !== undefined}
+			<span class="pin out" class:live-true={live.fresh && value === true} class:ctl={pin === 'ENO'} class:open={openPin(pin, 'out')} style="top: {pinOffset(n, pin, 'out') - 7}px">{pin}</span>
+			{#if value !== undefined}
 				<span
 					class="nx-pill val beside"
 					class:off={!live.fresh}
 					style="top: {pinOffset(n, pin, 'out') - 8}px"
-					title="{n.label}.{pin} = {formatLive(member(fbStruct, pin), `${n.label}.${pin}`)}{liveTypeNote(`${n.label}.${pin}`)} (live)"
-				>{formatLive(member(fbStruct, pin), `${n.label}.${pin}`)}</span>
+					title="{n.label}.{pin} = {formatLive(value, `${n.label}.${pin}`)}{liveTypeNote(`${n.label}.${pin}`)} (live)"
+				>{formatLive(value, `${n.label}.${pin}`)}</span>
 			{/if}
 		{/each}
 		{#if plusPin}
@@ -332,6 +334,13 @@
 	}
 	.block {
 		border-radius: 2px;
+	}
+	.block.live-true {
+		border-color: var(--nx-ok);
+	}
+	.pin.live-true {
+		color: var(--nx-ok);
+		opacity: 1;
 	}
 	.title {
 		display: flex;

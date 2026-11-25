@@ -11,6 +11,7 @@ import (
 )
 
 type iecTimer struct {
+	name   string
 	slot   int
 	called bool
 }
@@ -68,7 +69,7 @@ func planIECTimers(tasks []IECTask, bindings map[string]string, settings N1Image
 				if next == limit {
 					return nil, c.problem(v.Pos.Line, "no free CJ1 timer slots below the private FB bank")
 				}
-				result[task.Path][key] = &iecTimer{slot: next}
+				result[task.Path][key] = &iecTimer{name: v.Name, slot: next}
 				next++
 			}
 		}

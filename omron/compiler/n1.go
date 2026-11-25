@@ -31,6 +31,12 @@ type N1Image struct {
 	Tasks        []TaskRecordSpan `json:"tasks"`
 	report       um.N1Report
 	data         []byte
+	iecTimers    []IECTimerBinding
+}
+
+// IECTimerBindings returns the slots assigned by the compiler for this image.
+func (image *N1Image) IECTimerBindings() []IECTimerBinding {
+	return append([]IECTimerBinding(nil), image.iecTimers...)
 }
 
 func (image *N1Image) Bytes() []byte { return bytes.Clone(image.data) }

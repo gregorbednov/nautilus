@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -17,6 +18,13 @@ type IECTask struct {
 	Path       string
 	Program    *st.Program
 	SourceLine func(int) int
+}
+
+// IECTimerBinding identifies a compiled TON instance's completion flag.
+type IECTimerBinding struct {
+	Program  string
+	Instance string
+	Slot     int
 }
 
 type iecTaskCompiler struct {
@@ -92,7 +100,19 @@ func CompileIECImage(profile codec.Profile, tasks []IECTask, library []*st.Funct
 	body.InstanceOffsetWords = planner.prefix.InstanceOffsetWords
 	body.TaskDirectoryOffsetWords = len(planner.prefix.Words)
 	body.Words = append(append([]uint32{}, planner.prefix.Words...), body.TaskBlock.Words...)
-	return linkImage(profile, body, settings)
+	image, err := linkImage(profile, body, settings)
+	if err != nil {
+		return nil, err
+	}
+	for _, task := range tasks {
+		for _, timer := range timers[task.Path] {
+			if timer.called {
+				image.iecTimers = append(image.iecTimers, IECTimerBinding{task.Path, timer.name, timer.slot})
+			}
+		}
+	}
+	sort.Slice(image.iecTimers, func(i, j int) bool { return image.iecTimers[i].Slot < image.iecTimers[j].Slot })
+	return image, nil
 }
 
 func (c *iecTaskCompiler) problem(line int, message string) error {

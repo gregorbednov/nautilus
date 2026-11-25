@@ -12,6 +12,7 @@ import (
 	"github.com/joyautomation/nautilus/internal/stproject"
 	"github.com/joyautomation/nautilus/lang/st"
 	"github.com/joyautomation/nautilus/omron/codec"
+	"github.com/joyautomation/nautilus/omron/compiler"
 )
 
 func omronIECWatchBindings(args []string) error {
@@ -25,8 +26,8 @@ func omronIECWatchBindings(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(model)
 }
 
-// Live reads use the saved tag declarations and bindings. Building an N1
-// or having its image settings available is independent of reading values.
+// Explicit live reads use the saved declarations and bindings. Compiler-
+// allocated instance slots require the image settings and a valid build.
 func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, error) {
 	m, err := readOmronIECManifest(root, manifest)
 	if err != nil {
@@ -52,6 +53,7 @@ func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, e
 	model := &omronWatchModel{Endpoint: m.Target.Omron.Endpoint}
 	watch := newOmronWatchBindings(model)
 	declared := map[string]string{}
+	var hasTON bool
 	for _, task := range m.Tasks {
 		raw, err := fs.ReadFile(root, task.Program)
 		if err != nil {
@@ -68,6 +70,7 @@ func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, e
 		model.Programs = append(model.Programs, task.Program)
 		for _, block := range p.VarBlocks {
 			for _, v := range block.Variables {
+				hasTON = hasTON || strings.EqualFold(v.Datatype, "TON")
 				key := strings.ToUpper(v.Name)
 				address, bound := bindings[key]
 				if !bound {
@@ -96,6 +99,21 @@ func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, e
 					return nil, fmt.Errorf("%s: binding %s has unsupported type %s", task.Program, v.Name, typ)
 				}
 				watch.add(omronWatchRow{Name: v.Name, Address: address, Type: typ}, typ, false)
+			}
+		}
+	}
+	if hasTON {
+		// Explicit bindings remain usable when the saved source cannot build.
+		// An uncompiled timer has no reliable slot to read.
+		if recipe, err := readOmronIECRecipeFS(root, manifest, "", ""); err == nil {
+			image, err := compiler.CompileIECImage(recipe.profile, recipe.tasks, recipe.library, recipe.bindings, recipe.settings)
+			if err == nil {
+				for _, timer := range image.IECTimerBindings() {
+					watch.add(omronWatchRow{
+						Name: timer.Instance + ".Q", Program: timer.Program,
+						Address: fmt.Sprintf("T%d.Q", timer.Slot), Type: "BOOL",
+					}, "BOOL", false)
+				}
 			}
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,6 +16,8 @@ import (
 	"github.com/joyautomation/nautilus/omron/codec"
 	"github.com/joyautomation/nautilus/omron/compiler"
 	"github.com/joyautomation/nautilus/omron/cxp"
+	"github.com/joyautomation/nautilus/omron/il"
+	"github.com/joyautomation/nautilus/omron/monitor"
 )
 
 const omronTestDecls = `PROGRAM Main
@@ -821,6 +824,75 @@ func TestOmronTaskLSPDiagnostics(t *testing.T) {
 			if bad := published[1]; len(bad) != 1 || bad[0].Source != "nautilus-cj1" ||
 				bad[0].Range.Start.Line != wantLine || !strings.Contains(bad[0].Message, "TIMX requires CJ1 timer/counter mode binary") {
 				t.Fatalf("expected mode diagnostic on line %d: %+v", wantLine+1, bad)
+			}
+		})
+	}
+}
+
+func TestOmronIECWatchUsesCompiledTimerSlots(t *testing.T) {
+	for _, mode := range []string{"bcd", "binary"} {
+		t.Run(mode, func(t *testing.T) {
+			raw := "TIM"
+			if mode == "binary" {
+				raw = "TIMX"
+			}
+			ld := omronTestDecls + "LD\nRUNG raw\n    Gate { CJ1_" + raw + "(0, 10) }\nRUNG delay\n    Gate Delay:TON(PT := T#1S) ( Lamp )\nEND_LD\nEND_PROGRAM\n"
+			dir := makeOmronIECProject(t, codec.CJ1MCPU21, mode, "ld", ld, false)
+			fbd := strings.Replace(omronTestDecls, "PROGRAM Main", "PROGRAM Second", 1) +
+				"FBD\nDelay : TON(IN := Gate, PT := T#1S)\nFan := Delay.Q\nEND_FBD\nEND_PROGRAM\n"
+			if err := os.WriteFile(filepath.Join(dir, "second.fbd"), []byte(fbd), 0600); err != nil {
+				t.Fatal(err)
+			}
+			manifest := filepath.Join(dir, "nautilus.yaml")
+			data, err := os.ReadFile(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = append(data, []byte("  - name: Second\n    program: second.fbd\n    scan: 20ms\n")...)
+			if err := os.WriteFile(manifest, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			build, err := loadOmronIEC(dir, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, task := range build.image.ResourceBody.TaskBlock.Tasks {
+				want := fmt.Sprintf("LD T%d", i+1)
+				instruction, err := codec.EncodeInstruction(build.profile, il.Instruction{Mnemonic: "LD", Operands: []string{fmt.Sprintf("T%d", i+1)}})
+				if err != nil || !slices.Contains(task.Code.Words, instruction[0]) {
+					t.Fatalf("compiled task %d does not read %s: %v", i, want, err)
+				}
+			}
+			model, err := loadOmronIECWatchBindings(os.DirFS(dir), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []omronWatchRow
+			for _, row := range model.Rows {
+				if row.Program != "" {
+					rows = append(rows, row)
+				}
+			}
+			if len(rows) != 2 {
+				t.Fatalf("expected one completion flag per task, got %+v", rows)
+			}
+			for i, task := range []string{"main.ld", "second.fbd"} {
+				row := rows[i]
+				if row.Program != task || row.Name != "Delay.Q" || row.Address != fmt.Sprintf("T%d.Q", i+1) || row.Type != "BOOL" {
+					t.Fatalf("wrong binding for %s: %+v", task, row)
+				}
+				if !slices.ContainsFunc(model.Bindings, func(b monitor.Binding) bool {
+					return b.Name == row.Key && b.Address == row.Address && b.Type == "BOOL"
+				}) {
+					t.Fatalf("completion flag is absent from FINS requests: %+v", row)
+				}
+			}
+			if err := os.Remove(filepath.Join(dir, "settings.json")); err != nil {
+				t.Fatal(err)
+			}
+			model, err = loadOmronIECWatchBindings(os.DirFS(dir), "")
+			if err != nil || len(model.Rows) != 6 {
+				t.Fatalf("explicit watches should survive missing image settings: %+v, %v", model, err)
 			}
 		})
 	}

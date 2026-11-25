@@ -52,7 +52,7 @@ import {
   type FlatTypes,
 } from "./tagTypes";
 import { activeDiagramTag, diagramHasFocus } from "./diagramSelection";
-import { noTagMessage, omronLiveTags, omronProgramFrame, omronProgramMatches, tagOf, toggleBitDecision, type TagArg } from "./liveActions";
+import { noTagMessage, omronLiveTags, omronProgramFrame, omronProgramMatches, omronProgramMembers, tagOf, toggleBitDecision, type TagArg } from "./liveActions";
 import { apiFetch, apiStreamHeaders, apiToken } from "./apiFetch";
 import { startOmronWatch, type OmronWatchModel, type OmronWatchSample, type SharedOmronFrame } from "./omronWatch";
 
@@ -658,10 +658,15 @@ export class LiveValues implements vscode.Disposable {
       fbCandidates: Object.fromEntries(this.candidates),
     };
     for (const [listener, resource] of this.listeners) {
-      listener(this.omron
-        ? { ...frame, ...omronProgramFrame(this.omron.programs, resource()?.toString(), frame.enabled, frame.fresh, frame.values),
-            monitors: {}, fbCandidates: {} }
-        : frame);
+      const target = this.omron;
+      if (!target) {
+        listener(frame);
+        continue;
+      }
+      const uri = resource()?.toString();
+      const members = omronProgramMembers(target.model.rows, uri, target.sample);
+      listener({ ...frame, ...omronProgramFrame(target.programs, uri, frame.enabled, frame.fresh, { ...frame.values, ...members }),
+        monitors: {}, fbCandidates: {} });
     }
   }
 
