@@ -15,36 +15,57 @@ func (c *iecTaskCompiler) nativeCall(stmt *st.CallStmt) error {
 	if stmt.Call.Callee != nil || len(stmt.Call.NamedArgs)+len(stmt.Call.OutputBindings) != 0 {
 		return c.problem(line, "native CJ1 operations take positional arguments")
 	}
-	switch name {
-	case "OMRON_MOV", "OMRON_CMP":
-		if len(args) != 3 {
-			return c.problem(line, "expected condition and two word operands")
+	// The older OMRON_* timer spellings select BCD/Binary from the profile.
+	// CJ1_* calls always name a specific native instruction.
+	if strings.HasPrefix(name, "OMRON_") {
+		switch name {
+		case "OMRON_MOV", "OMRON_CMP", "OMRON_TIM", "OMRON_TIMH", "OMRON_CNT":
+			name = "CJ1_" + strings.TrimPrefix(name, "OMRON_")
+			if c.profile.TimerCounterMode == codec.TimerModeBinary && name != "CJ1_MOV" && name != "CJ1_CMP" {
+				name += "X"
+			}
 		}
-		lines, err := c.condition(args[0])
+	}
+	form, ok := codec.IECInstructionForm(c.profile, name)
+	if !ok {
+		profile := c.profile
+		profile.TimerCounterMode = ""
+		if known, found := codec.IECInstructionForm(profile, name); found {
+			return c.problem(line, known.Mnemonic+" requires CJ1 timer/counter mode "+string(known.Mode))
+		}
+		return c.problem(line, "unknown or unsupported CJ1 operation "+stmt.Call.Name)
+	}
+	return c.exactNativeCall(form, args, line)
+}
+
+func iecTimerNumber(n *st.NumberLit) (uint64, error) {
+	return strconv.ParseUint(strings.ReplaceAll(n.Value, "_", ""), n.Base, 12)
+}
+
+func (c *iecTaskCompiler) exactNativeCall(form codec.InstructionForm, args []st.Expression, line int) error {
+	if len(args) != len(form.Inputs) {
+		return c.problem(line, form.Mnemonic+" requires "+strings.Join(form.Inputs, ", "))
+	}
+	if form.Context == "standalone" {
+		c.add(line, form.Mnemonic)
+		return nil
+	}
+	var lines []string
+	conditions := 1
+	if form.Context == "counter" {
+		conditions = 2
+	}
+	for _, arg := range args[:conditions] {
+		condition, err := c.condition(arg)
 		if err != nil {
 			return err
 		}
-		a, err := c.operand(args[1], "WORD", true)
-		if err != nil {
-			return err
-		}
-		b, err := c.operand(args[2], "WORD", name == "OMRON_CMP")
-		if err != nil {
-			return err
-		}
-		if name == "OMRON_CMP" && a == "#DEAD" && b == "#DEAD" {
-			return c.problem(line, "CMP #DEAD #DEAD is reserved as a section marker")
-		}
-		c.add(line, append(lines, name[6:]+" "+a+" "+b)...)
-	case "OMRON_TIM", "OMRON_TIMH", "OMRON_CNT":
-		inputs := 1
-		if name == "OMRON_CNT" {
-			inputs = 2
-		}
-		if len(args) != inputs+2 {
-			return c.problem(line, "expected execution conditions, slot and preset")
-		}
-		slot, ok := args[inputs].(*st.NumberLit)
+		lines = append(lines, condition...)
+	}
+	operands := make([]string, 0, len(args)-conditions)
+	switch {
+	case form.Context == "timer" || form.Context == "counter":
+		slot, ok := args[conditions].(*st.NumberLit)
 		if !ok {
 			return c.problem(line, "timer or counter slot must be an integer literal")
 		}
@@ -52,13 +73,9 @@ func (c *iecTaskCompiler) nativeCall(stmt *st.CallStmt) error {
 		if err != nil {
 			return c.problem(line, "timer or counter slot outside 0..4095")
 		}
-		preset, err := c.operand(args[inputs+1], "WORD", true)
+		preset, err := c.operand(args[conditions+1], "WORD", true)
 		if err != nil {
 			return err
-		}
-		instruction := name[6:]
-		if c.profile.TimerCounterMode == codec.TimerModeBinary {
-			instruction += "X"
 		}
 		if c.profile.TimerCounterMode == codec.TimerModeBCD && strings.HasPrefix(preset, "&") {
 			value, _ := strconv.ParseUint(preset[1:], 10, 16)
@@ -67,21 +84,27 @@ func (c *iecTaskCompiler) nativeCall(stmt *st.CallStmt) error {
 			}
 			preset = "#" + preset[1:]
 		}
-		var lines []string
-		for i := 0; i < inputs; i++ {
-			condition, err := c.condition(args[i])
-			if err != nil {
-				return err
-			}
-			lines = append(lines, condition...)
+		operands = append(operands, strconv.FormatUint(number, 10), preset)
+	case form.Mnemonic == "MOV" || form.Mnemonic == "CMP":
+		left, err := c.operand(args[1], "WORD", true)
+		if err != nil {
+			return err
 		}
-		c.add(line, append(lines, instruction+" "+strconv.FormatUint(number, 10)+" "+preset)...)
+		right, err := c.operand(args[2], "WORD", form.Mnemonic == "CMP")
+		if err != nil {
+			return err
+		}
+		if form.Mnemonic == "CMP" && left == "#DEAD" && right == "#DEAD" {
+			return c.problem(line, "CMP #DEAD #DEAD is reserved as a section marker")
+		}
+		operands = append(operands, left, right)
 	default:
-		return c.problem(line, "unknown or unsupported CJ1 operation "+stmt.Call.Name)
+		bit, err := c.operand(args[1], "BOOL", false)
+		if err != nil {
+			return err
+		}
+		operands = append(operands, bit)
 	}
+	c.add(line, append(lines, strings.Join(append([]string{form.Mnemonic}, operands...), " "))...)
 	return nil
-}
-
-func iecTimerNumber(n *st.NumberLit) (uint64, error) {
-	return strconv.ParseUint(strings.ReplaceAll(n.Value, "_", ""), n.Base, 12)
 }

@@ -9,6 +9,8 @@ export type FbdNode = {
   kind: "input" | "block" | "fb" | "coil" | "comment";
   label: string;
   type?: string;
+  call?: string;
+  operandLabels?: string[];
   wire?: string;
   inputs?: string[];
   outputs?: string[];
@@ -41,6 +43,7 @@ export type FbdEdge = {
   feedback?: boolean;
   status?: 'added' | 'removed' | 'changed' | 'same';
 };
+import type { OmronInstruction } from './ladder';
 import type { FbCatalogType } from './suggest';
 
 export type VarDecl = {
@@ -56,6 +59,7 @@ export type VarDecl = {
 export type FbdModel = {
   name: string;
   omronTarget?: string;
+  omronInstructions?: OmronInstruction[];
   nodes: FbdNode[];
   edges: FbdEdge[];
   vars?: VarDecl[];
@@ -151,7 +155,7 @@ export function layout(model: FbdModel): {
     }
     const titleH = n.kind === "fb" ? FB_TITLE_H : TITLE_H;
     const rows = Math.max(ins.length, outs.length, 1);
-    const inW = Math.max(0, ...ins.map((p) => textW(p, 9)));
+    const inW = Math.max(0, ...(n.operandLabels ?? ins).map((p) => textW(p, 9)));
     const outW = Math.max(0, ...outs.map((p) => textW(p, 9)));
     const titleW = Math.max(textW(n.label, 12), n.kind === "fb" ? textW(n.type ?? "", 10) : 0);
     return {

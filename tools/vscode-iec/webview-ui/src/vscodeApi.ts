@@ -42,6 +42,7 @@ export type FbdEditOp = {
 		| 'rename'
 		| 'deleteNode'
 		| 'insertStatement'
+		| 'insertCJ1'
 		| 'setLayout'
 		| 'clearLayout'
 		| 'disconnect'
@@ -66,6 +67,8 @@ export type FbdEditOp = {
 	source?: string;
 	sourcePin?: string;
 	text?: string;
+	mnemonic?: string;
+	args?: string;
 	x?: number;
 	y?: number;
 	entries?: { node: string; x: number; y: number }[];

@@ -616,3 +616,150 @@ func TestOmronResolveProjectRoutesSelectedResource(t *testing.T) {
 		t.Fatalf("invalid routing configuration: %v", err)
 	}
 }
+
+func TestCJ1NativeDiagramInsertion(t *testing.T) {
+	for _, model := range []string{codec.CJ1MCPU21, codec.CJ1HCPU65} {
+		for _, mode := range []codec.TimerCounterMode{codec.TimerModeBCD, codec.TimerModeBinary} {
+			timer, counter, preset := "TIM", "CNT", "#0017"
+			if mode == codec.TimerModeBinary {
+				timer, counter, preset = "TIMX", "CNTX", "&17"
+			}
+			for _, lang := range []string{"ld", "fbd", "st"} {
+				t.Run(model+"/"+string(mode)+"/"+lang, func(t *testing.T) {
+					body := map[string]string{
+						"ld":  "LD\nRUNG move\n    Gate\nRUNG compare\n    Gate\nRUNG timer\n    Gate\nRUNG counter\n    Gate\nEND_LD\n",
+						"fbd": "FBD\nNETWORK 'native'\nEND_FBD\n",
+						"st":  "",
+					}[lang]
+					dir := makeOmronIECProject(t, model, string(mode), lang, omronTestDecls+body+"END_PROGRAM\n", false)
+					file := filepath.Join(dir, "main."+lang)
+					source := omronTestDecls + body + "END_PROGRAM\n"
+					steps := []struct{ rung, mnemonic, args string }{
+						{"move", "MOV", "SourceWord, DestinationWord"},
+						{"compare", "CMP", "SourceWord, DestinationWord"},
+						{"timer", timer, "3, 17"},
+						{"counter", counter, "Stop, 2, 17"},
+					}
+					if lang == "ld" {
+						// A candidate should remain compilable after each edit.
+						source = strings.ReplaceAll(source, "    Gate\n", "    Gate ( Lamp )\n")
+					}
+					for _, step := range steps {
+						args := step.args
+						if lang != "ld" {
+							args = "Gate, " + args
+						}
+						if lang == "st" {
+							source = strings.Replace(source, "END_PROGRAM", "CJ1_"+step.mnemonic+"("+args+");\nEND_PROGRAM", 1)
+							continue
+						}
+						request, err := json.Marshal(map[string]any{"source": source, "file": file, "op": map[string]any{
+							"type": "insertCJ1", "rung": step.rung, "node": "n:1", "index": 999, "mnemonic": step.mnemonic, "args": args,
+						}})
+						if err != nil {
+							t.Fatal(err)
+						}
+						result, code := targetDiagramEdit(lang, request)
+						if code != 0 {
+							t.Fatalf("insert %s: %v", step.mnemonic, result)
+						}
+						encoded, err := json.Marshal(result)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var reply struct{ Edits []ld.TextEdit }
+						if err := json.Unmarshal(encoded, &reply); err != nil || len(reply.Edits) == 0 {
+							t.Fatalf("bad edit reply: %s (%v)", encoded, err)
+						}
+						source = applyCJ1DiagramEdits(source, reply.Edits)
+						reopened, err := targetDiagramGraph(lang, source, file)
+						if err != nil {
+							t.Fatal(err)
+						}
+						data, err := json.Marshal(reopened)
+						if err != nil || !bytes.Contains(data, []byte("CJ1_"+step.mnemonic)) {
+							t.Fatalf("lost %s on reload: %s (%v)", step.mnemonic, data, err)
+						}
+					}
+					if err := os.WriteFile(file, []byte(source), 0600); err != nil {
+						t.Fatal(err)
+					}
+					build, err := loadOmronIEC(dir, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					var rungs []compiler.Rung
+					add := func(lines ...string) {
+						rung := compiler.Rung{}
+						for _, line := range lines {
+							rung.Lines = append(rung.Lines, compiler.Line{Text: line})
+						}
+						rungs = append(rungs, rung)
+					}
+					for _, lines := range [][]string{
+						{"LD W0.00", "MOV D0 D1"},
+						{"LD W0.00", "CMP D0 D1"},
+						{"LD W0.00", timer + " 3 " + preset},
+						{"LD W0.00", "LD W0.01", counter + " 2 " + preset},
+					} {
+						add(lines...)
+						if lang == "ld" {
+							add("LD W0.00", "OUT W0.02")
+						}
+					}
+					add("END")
+					want, err := compiler.CompileRungs(codec.Profile{Model: model, TimerCounterMode: mode}, rungs)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := build.image.ResourceBody.TaskBlock.Tasks[0].Code.Bytes(); !bytes.Equal(got, want.Bytes()) {
+						t.Fatalf("native code got %x, want %x", got, want.Bytes())
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCJ1NativeDiagramRejectsInvalidEdit(t *testing.T) {
+	source := omronTestDecls + "LD\nRUNG timer\n    Gate ( Lamp )\nEND_LD\nEND_PROGRAM\n"
+	dir := makeOmronIECProject(t, codec.CJ1MCPU21, "bcd", "ld", source, false)
+	file := filepath.Join(dir, "main.ld")
+	for _, item := range []struct {
+		mnemonic, args, reason string
+		index                  int
+	}{
+		{"TIMX", "3, 17", "unavailable", 999},
+		{"TIM", "3, 17", "execution condition", 0},
+		{"TIM", "3, Gate", "bound WORD variable", 999},
+		{"ANDLD", "", "standalone block", 999},
+		{"MOV", "SourceWord, 7", "WORD operand", 999},
+	} {
+		t.Run(item.reason, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"source": source, "file": file, "op": map[string]any{
+				"type": "insertCJ1", "rung": "timer", "index": item.index, "mnemonic": item.mnemonic, "args": item.args,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, code := targetDiagramEdit("ld", raw)
+			if code != 1 || !strings.Contains(fmt.Sprint(reply), item.reason) || strings.Contains(fmt.Sprint(reply), "edits:") {
+				t.Fatalf("expected edit rejection mentioning %q, got %v", item.reason, reply)
+			}
+		})
+	}
+
+	// Explicit mnemonics from ST (and hand-edited graphical sources) also
+	// enforce the selected mode at the compiler boundary.
+	for _, mode := range []string{"bcd", "binary"} {
+		correct, wrong := "TIM", "TIMX"
+		if mode == "binary" {
+			correct, wrong = wrong, correct
+		}
+		src := omronTestDecls + "CJ1_" + wrong + "(Gate, 0, 10);\nEND_PROGRAM\n"
+		dir := makeOmronIECProject(t, codec.CJ1MCPU21, mode, "st", src, false)
+		if _, err := loadOmronIEC(dir, ""); err == nil || !strings.Contains(err.Error(), wrong+" requires CJ1 timer/counter mode") {
+			t.Fatalf("%s accepted %s instead of %s: %v", mode, wrong, correct, err)
+		}
+	}
+}

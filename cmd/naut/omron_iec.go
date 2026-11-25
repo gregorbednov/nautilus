@@ -67,6 +67,10 @@ func loadOmronIEC(dir, manifest string) (*omronIECBuild, error) {
 }
 
 func readOmronIECRecipe(dir, manifest string) (*omronIECRecipe, error) {
+	return readOmronIECRecipeWithBuffer(dir, manifest, "", "")
+}
+
+func readOmronIECRecipeWithBuffer(dir, manifest, file, source string) (*omronIECRecipe, error) {
 	root := os.DirFS(dir)
 	m, err := readOmronIECManifest(root, manifest)
 	if err != nil {
@@ -121,28 +125,38 @@ func readOmronIECRecipe(dir, manifest string) (*omronIECRecipe, error) {
 		fmt.Fprintf(hash, "%q=%q\n", library.Path, library.ST)
 	}
 	var tasks []compiler.IECTask
+	var foundBuffer bool
 	for _, t := range m.Tasks {
 		if t.DtTag != "" {
 			return nil, fmt.Errorf("%s: dt-tag is unavailable for CJ1 cyclic tasks", t.Program)
 		}
-		file := t.Program
-		data, err := fs.ReadFile(root, file)
-		if err != nil {
-			return nil, err
+		path := t.Program
+		var data []byte
+		if file != "" && filepath.ToSlash(filepath.Clean(path)) == file {
+			data = []byte(source)
+			foundBuffer = true
+		} else {
+			data, err = fs.ReadFile(root, path)
+			if err != nil {
+				return nil, err
+			}
 		}
-		fmt.Fprintf(hash, "%q=%q\n", file, data)
-		src, mapLine, err := transpileOmronIEC(file, string(data), libraries)
+		fmt.Fprintf(hash, "%q=%q\n", path, data)
+		src, mapLine, err := transpileOmronIEC(path, string(data), libraries)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", file, err)
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		program, err := st.Parse(src)
 		if err != nil {
 			if pos, ok := st.ParseErrorPos(err); ok {
-				return nil, fmt.Errorf("%s:%d:%d: %v", file, mapLine(pos.Line), pos.Col, err)
+				return nil, fmt.Errorf("%s:%d:%d: %v", path, mapLine(pos.Line), pos.Col, err)
 			}
-			return nil, fmt.Errorf("%s: %w", file, err)
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		tasks = append(tasks, compiler.IECTask{Path: file, Program: program, SourceLine: mapLine})
+		tasks = append(tasks, compiler.IECTask{Path: path, Program: program, SourceLine: mapLine})
+	}
+	if file != "" && !foundBuffer {
+		return nil, fmt.Errorf("%s is not a cyclic task in the CJ1 project", file)
 	}
 	return &omronIECRecipe{endpoint: target.Endpoint, profile: profile, settings: settings, settingsData: settingsData,
 		sourceHash: fmt.Sprintf("%x", hash.Sum(nil)), tasks: tasks, library: declarations, bindings: target.Bindings}, nil

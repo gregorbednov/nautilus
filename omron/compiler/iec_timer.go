@@ -32,7 +32,7 @@ func planIECTimers(tasks []IECTask, bindings map[string]string, settings N1Image
 				continue
 			}
 			switch strings.ToUpper(call.Call.Name) {
-			case "OMRON_TIM", "OMRON_TIMH":
+			case "OMRON_TIM", "OMRON_TIMH", "CJ1_TIM", "CJ1_TIMX", "CJ1_TIMH", "CJ1_TIMHX":
 				if n, ok := call.Call.Args[1].(*st.NumberLit); ok {
 					if slot, err := iecTimerNumber(n); err == nil {
 						used[slot] = true

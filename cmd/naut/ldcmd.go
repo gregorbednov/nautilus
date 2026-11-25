@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-
-	"github.com/joyautomation/nautilus/internal/diagram"
 )
 
 const ldUsage = `naut ld — Ladder Diagram tools
@@ -68,7 +66,7 @@ func runLDEdit() int {
 		_ = enc.Encode(map[string]string{"error": "expected {\"source\": ..., \"op\": {...}} on stdin"})
 		return 2
 	}
-	out, code := diagram.Edit("ld", req)
+	out, code := targetDiagramEdit("ld", req)
 	if err := enc.Encode(out); err != nil {
 		fmt.Fprintln(os.Stderr, "naut ld edit:", err)
 		return 2
@@ -101,7 +99,7 @@ func runLDGraph(args []string) int {
 		_ = enc.Encode(map[string]string{"error": err.Error()})
 		return 2
 	}
-	model, gerr := diagram.Graph("ld", string(src), at)
+	model, gerr := targetDiagramGraph("ld", string(src), at)
 	if gerr != nil {
 		// Machine-readable error on stdout so the preview panel can show it,
 		// plus non-zero exit for scripted use.

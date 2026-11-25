@@ -14,16 +14,23 @@ async function main(): Promise<void> {
       execFileSync("go", ["build", "-o", cli, "./cmd/naut"], { cwd: repo });
     }
     const fixtures = path.join(repo, "omron/compiler/testdata");
-    for (const [model, family] of [["CJ1M CPU21", ""], ["CJ1M CPU21", "cj1m"], ["CJ1H-H CPU65", "cj1h"], ["CJ1M CPU21", "st-il"], ["CJ1M CPU21", "download"]]) {
+    const native = [["CJ1M CPU21", "native-bcd"], ["CJ1M CPU21", "native-binary"]];
+    const profiles = process.env.CJ1_E2E_NATIVE_ONLY ? native : [
+      ["CJ1M CPU21", ""], ["CJ1M CPU21", "cj1m"], ["CJ1H-H CPU65", "cj1h"], ["CJ1M CPU21", "st-il"], ["CJ1M CPU21", "download"], ...native,
+    ];
+    for (const [model, family] of profiles) {
       const project = path.join(tmp, model + " " + (family || "starter"));
-      const args = ["omron", "new-project", "-model", model, "-timer-mode", "bcd"];
+      const nativeMode = family.startsWith("native-") ? family.slice("native-".length) : "";
+      const args = ["omron", "new-project", "-model", model, "-timer-mode", nativeMode || "bcd"];
       if (family === "st-il") {
         fs.mkdirSync(project);
         for (const file of ["cj1.json", "settings.json", "program.json", "Temperature.st", "Humidity.st"]) {
           fs.copyFileSync(path.join(repo, "omron/internal/research/cpu21sample", file), path.join(project, file));
         }
       } else {
-        if (family === "download") {
+        if (nativeMode) {
+          args.push("-iec", "st");
+        } else if (family === "download") {
           args.push("-check-unit-version", "3.0", "-source", path.join(repo, "omron/commission/testdata/cj1m-new4/source.cxp"),
             "-settings", path.join(fixtures, "n1-example-settings.json"));
         } else if (family) {
@@ -43,7 +50,7 @@ async function main(): Promise<void> {
           "--user-data-dir=" + path.join(tmp, "profile-" + profile), "--extensions-dir=" + path.join(tmp, "extensions-" + profile)],
         extensionTestsEnv: {NAUTILUS_CLI: "1", NAUTILUS_E2E_BIN: cli,
           CJ1_CONTROL_GOLDEN: family === "cj1m" || family === "cj1h" ? path.join(fixtures, family + "-f7-bool-control-unit30.n1") : "",
-          CJ1_DOWNLOAD_REPO: family === "download" ? repo : ""},
+          CJ1_DOWNLOAD_REPO: family === "download" ? repo : "", CJ1_NATIVE_TIMER_MODE: nativeMode},
       });
     }
   } finally {

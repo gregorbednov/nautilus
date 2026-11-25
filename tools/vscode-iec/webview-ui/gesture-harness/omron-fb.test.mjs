@@ -33,6 +33,8 @@ test('Omron FB palette inserts a typed graphical call and double-click rebinds i
 	await withPage(async b => {
 		await deliverModel(b, 8);
 		await clickAt(b, await center(b, button));
+		await clickAt(b, await center(b, '[data-type="Probe"]'));
+		await clickAt(b, await center(b, '.fbinsert'));
 		await b.eval(`(() => {
 			const select = document.querySelector('${picker} select');
 			select.value = 'Probe1';
@@ -74,43 +76,81 @@ test('Omron FB palette inserts a typed graphical call and double-click rebinds i
 	});
 });
 
-test('Omron native instruction palette targets the mnemonic rung and document version', async () => {
+const timer = (mnemonic) => ({
+	mnemonic, call: 'CJ1_' + mnemonic, context: 'timer', aliases: ['TON'],
+	number: mnemonic === 'TIMX' ? '550' : undefined,
+	timerCounterMode: mnemonic === 'TIMX' ? 'binary' : 'bcd', operands: ['Number', 'Preset'],
+	languages: ['ld', 'fbd', 'st', 'cxt'],
+	inputs: ['Execution condition', 'N (timer number)', 'SV (set value)'],
+	outputs: ['Tn Completion Flag', 'Tn PV'],
+});
+
+async function chooseNative(b, mnemonic, values, query = mnemonic) {
+	await b.eval(`(() => {
+		const input = document.querySelector('.fbfilter');
+		input.value = ${JSON.stringify(query)};
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+	})()`);
+	await clickAt(b, await center(b, `[data-type="${mnemonic}"]`));
+	await waitUntil(() => b.eval(`document.querySelectorAll('.fbpick .fbargs').length === ${values.length}`));
+	await b.eval(`[...document.querySelectorAll('.fbpick .fbargs')].forEach((input, i) => {
+		input.value = ${JSON.stringify(values)}[i];
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+	})`);
+	await clickAt(b, await center(b, '.fbinsert'));
+}
+
+test('CXT selects a native instruction from Function Blocks', async () => {
 	await withPage(async b => {
 		const native = {
 			...model,
+			omronInstructions: [timer('TIM')],
 			cxt: {
 				...model.cxt,
 				20: { ...model.cxt[20], mnemonics: ['LD W0.00', 'MOV D0 D1', 'END'] }
 			}
 		};
 		await deliver(b, { type: 'ldModel', model: native, version: 12, title: 'p.cxt' });
-		await clickAt(b, await center(b, '[title="Omron CJ1 native instructions"]'));
+		await clickAt(b, await center(b, button));
+		await chooseNative(b, 'TIM', ['W0.01', '3', '#0010']);
 		assert.deepEqual(await opsPosted(b, edits, 1), [{
 			type: 'omronEditRung',
 			path: path + '.R[1]',
 			version: 12,
-			op: { type: 'pickMnemonics', rung: 'END', cxtLine: 20, mnemonics: native.cxt[20].mnemonics }
+			op: { type: 'insertCxtInstruction', rung: 'END', cxtLine: 20, mnemonics: native.cxt[20].mnemonics,
+				mnemonic: 'TIM', operands: ['W0.01', '3', '#0010'] }
 		}]);
 	});
 });
 
-test('regular LD and FBD expose the CJ1 instruction palette for an Omron project', async () => {
+test('LD and FBD insert raw timers through the standard Function Blocks picker', async () => {
 	await withPage(async b => {
-		const projectDir = '/workspace/cj1';
-		const nativeButton = '[title="Omron CJ1 native instructions"]';
-		await deliver(b, { type: 'ldModel', version: 1, title: 'main.ld', model: {
-			name: 'Main', omronTarget: projectDir,
-			rungs: [{ name: 'copy', line: 10, elements: [{ kind: 'contact', ref: 'Gate' }], coils: [{ kind: 'coil', ref: 'Lamp' }] }]
-		} });
-		await clickAt(b, await center(b, nativeButton));
-		const ld = async b => (await posted(b)).filter(message => message.type === 'ldEdit');
-		assert.deepEqual(await opsPosted(b, ld, 1), [{
-			type: 'ldEdit', op: { type: 'omronInstructions', rung: 'copy', projectDir }
-		}]);
+		const rung = { name: 'timer', line: 10, elements: [{ kind: 'contact', ref: 'Gate' }], coils: [{ kind: 'coil', ref: 'Lamp' }] };
+		const ldModel = { name: 'Main', omronInstructions: [timer('TIM')], rungs: [rung] };
+		await deliver(b, { type: 'ldModel', version: 1, title: 'main.ld', model: ldModel });
+		await clickAt(b, await center(b, '[data-id="FB…"]'));
+		await chooseNative(b, 'TIM', ['3', '10'], 'TON');
+		const ld = async b => (await posted(b)).filter(message => message.type === 'ldEdit' && message.op.type === 'insertCJ1');
+		const [ldEdit] = await opsPosted(b, ld, 1);
+		assert.equal(ldEdit.op.rung, 'timer');
+		assert.equal(ldEdit.op.mnemonic, 'TIM');
+		assert.equal(ldEdit.op.args, '3, 10');
+
+		await deliver(b, { type: 'ldModel', version: 2, title: 'main.ld', model: { ...ldModel, rungs: [{
+			...rung, elements: [...rung.elements, { kind: 'native', fn: 'CJ1_TIM', args: '3, 10' }]
+		}] } });
+		const labels = await b.eval(`[...document.querySelectorAll('[data-kind="native"] text')].map(n => n.textContent)`);
+		assert.ok(labels.includes('TIM'), labels.join(', '));
+		assert.ok(labels.includes('T3 Completion Flag'), labels.join(', '));
+
 		await reset(b);
-		await deliver(b, { type: 'model', title: 'main.fbd', model: { name: 'Main', omronTarget: projectDir, nodes: [], edges: [] } });
-		await clickAt(b, await center(b, nativeButton));
-		const fbd = async b => (await posted(b)).filter(message => message.type === 'omronInstructions');
-		assert.deepEqual(await opsPosted(b, fbd, 1), [{ type: 'omronInstructions', projectDir }]);
+		await deliver(b, { type: 'model', title: 'main.fbd', model: { name: 'Main', omronInstructions: [timer('TIMX')], nodes: [], edges: [] } });
+		await clickAt(b, await center(b, 'button[title^="Insert an instruction"]'));
+		await clickAt(b, await center(b, '.item[data-id="function block"]'));
+		await chooseNative(b, 'TIMX', ['Gate', '3', '10'], '550');
+		const fbd = async b => (await posted(b)).filter(message => message.type === 'edit' && message.op.type === 'insertCJ1');
+		const [fbdEdit] = await opsPosted(b, fbd, 1);
+		assert.equal(fbdEdit.op.mnemonic, 'TIMX');
+		assert.equal(fbdEdit.op.args, 'Gate, 3, 10');
 	});
 });

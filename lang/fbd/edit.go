@@ -661,6 +661,13 @@ func mergeDeletes(edits []TextEdit) []TextEdit {
 // the layout-id prefixes the deletion orphans.
 func (b *modelBuilder) deleteTargets(id string) ([]TextEdit, []string, error) {
 	switch {
+	case strings.HasPrefix(id, "b:n."):
+		for _, n := range b.nl.nodes {
+			if n.native && nativeNodeID(n) == id {
+				return []TextEdit{b.deleteSpan(n.span)}, []string{id}, nil
+			}
+		}
+		return nil, nil, fmt.Errorf("fbd edit: no such CJ1 instruction %q", id)
 	case strings.HasPrefix(id, "b:w."):
 		name := strings.TrimPrefix(id, "b:w.")
 		span, ok := b.nl.wireSpan[name]

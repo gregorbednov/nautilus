@@ -1,9 +1,10 @@
 <script lang="ts">
 	import type { OmronFBCall, OmronFBInventory, OmronFBPort } from './ladder';
 
-	let { inventory, rung, call, onCommit, onClose }: {
+	let { inventory, rung, definitionName, call, onCommit, onClose }: {
 		inventory?: OmronFBInventory;
 		rung?: string;
+		definitionName?: string;
 		call?: OmronFBCall;
 		onCommit: (call: OmronFBCall, rebind: boolean) => void;
 		onClose: () => void;
@@ -14,7 +15,7 @@
 	let enable = $state('');
 	let inputs = $state<string[]>([]);
 	let outputs = $state<string[]>([]);
-	const definitions = $derived(inventory?.definitions ?? []);
+	const definitions = $derived((inventory?.definitions ?? []).filter(def => !definitionName || def.name === definitionName));
 	const definition = $derived(definitions.find(def => def.instances.includes(instance)));
 	const inputPorts = $derived(definition?.ports.filter(port => port.usage !== 2) ?? []);
 	const outputPorts = $derived(definition?.ports.filter(port => port.usage === 2) ?? []);

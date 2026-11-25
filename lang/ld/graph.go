@@ -298,6 +298,8 @@ func toElements(elems []any, res *resolver, ec *edgeCtx) []Element {
 			out = append(out, b)
 		case coilEl:
 			out = append(out, Element{Kind: "coil", Ref: x.ref, Mode: x.mode})
+		case nativeEl:
+			out = append(out, Element{Kind: "native", Fn: x.call, Args: x.args})
 		case assignEl:
 			out = append(out, Element{Kind: "assign", Text: x.text})
 		}

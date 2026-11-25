@@ -10,7 +10,7 @@
 	// The FBD palette embeds the same picker (`embedded`: inside its popover,
 	// "back" instead of "cancel"), fed the same catalog by `naut fbd graph`,
 	// with its own pin hint (the instance's output references).
-	import type { LdFbType } from './ladder';
+	import { nativeArgumentNames, type LdFbType } from './ladder';
 
 	let {
 		types = [],
@@ -18,22 +18,27 @@
 		onInsert,
 		onClose,
 		hint,
-		embedded = false
+		embedded = false,
+		mode = 'ld',
+		operandTags = []
 	}: {
 		types?: LdFbType[];
 		freeInst: (prefix: string) => string;
-		onInsert: (v: { type: string; inst: string; args: string }) => void;
+		onInsert: (v: { type: string; inst: string; args: string; entry?: LdFbType }) => void;
 		onClose: () => void;
 		/** Replaces the ladder's power-pin hint (the chosen type, the
 		 * instance name as typed). */
 		hint?: (t: LdFbType, inst: string) => string;
 		embedded?: boolean;
+		mode?: 'ld' | 'fbd' | 'cxt';
+		operandTags?: { name: string; type?: string }[];
 	} = $props();
 
 	let filter = $state('');
-	let chosen = $state<string>('');
+	let chosen = $state.raw<LdFbType | undefined>();
 	let inst = $state('');
 	let args = $state('');
+	let operands = $state<string[]>([]);
 	let instTouched = false;
 	let active = $state(-1);
 	let filterEl = $state<HTMLInputElement | null>(null);
@@ -41,18 +46,21 @@
 
 	const shown = $derived.by(() => {
 		const t = filter.trim().toLowerCase();
-		if (!t || t === chosen.toLowerCase()) return types;
-		const pre = types.filter((x) => x.name.toLowerCase().startsWith(t));
-		const sub = types.filter((x) => !x.name.toLowerCase().startsWith(t) && x.name.toLowerCase().includes(t));
+		if (!t || t === chosen?.name.toLowerCase()) return types.filter(x => !x.native?.unavailable || x === chosen);
+		const candidates = types.filter(x => !x.native?.unavailable || x.name.toLowerCase() === t || x.native.number === t);
+		const pre = candidates.filter((x) => x.name.toLowerCase().startsWith(t));
+		const sub = candidates.filter((x) => !x.name.toLowerCase().startsWith(t) &&
+			[x.name, x.native?.number, ...(x.native?.aliases ?? [])].some(name => name?.toLowerCase().includes(t)));
 		return pre.concat(sub);
 	});
 	const std = $derived(shown.filter((t) => !t.user));
 	const user = $derived(shown.filter((t) => t.user));
 	const ordered = $derived(std.concat(user));
-	const cur = $derived(types.find((t) => t.name.toLowerCase() === chosen.toLowerCase()));
+	const cur = $derived(chosen);
 	const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
-	const typeName = $derived(chosen || filter.trim());
-	const canInsert = $derived(ident.test(typeName) && ident.test(inst.trim()));
+	const typeName = $derived(chosen?.name ?? filter.trim());
+	const operandNames = $derived(cur?.native ? nativeArgumentNames(cur.native, mode) : []);
+	const canInsert = $derived(cur?.native || cur?.cxtFB || (ident.test(typeName) && ident.test(inst.trim())));
 
 	let root = $state<HTMLDivElement | null>(null);
 	$effect(() => {
@@ -75,13 +83,21 @@
 		return (/[A-Za-z]/.exec(name)?.[0] ?? 'fb').toLowerCase();
 	}
 
+	function acceptsTag(pin: string, type?: string) {
+		const kind = type?.toUpperCase();
+		if (pin.startsWith('N (')) return false;
+		const bit = pin === 'Execution condition' || pin === 'Count' || pin === 'Reset' || pin === 'Bit';
+		return !kind || kind === (bit ? 'BOOL' : 'WORD');
+	}
+
 	function choose(t: LdFbType, focusInst = true) {
-		chosen = t.name;
+		chosen = t;
 		filter = t.name;
 		args = t.args ?? '';
+		operands = [];
 		if (!instTouched) inst = freeInst(prefixOf(t.name));
 		active = -1;
-		if (focusInst) {
+		if (focusInst && !t.native && !t.cxtFB) {
 			queueMicrotask(() => {
 				instEl?.focus();
 				instEl?.select();
@@ -95,12 +111,13 @@
 			const known = types.find((x) => x.name.toLowerCase() === filter.trim().toLowerCase());
 			if (known) choose(known, false);
 			else {
-				chosen = filter.trim();
-				if (!instTouched) inst = freeInst(prefixOf(chosen));
+				const name = filter.trim();
+				chosen = { name, prefix: prefixOf(name) };
+				if (!instTouched) inst = freeInst(chosen.prefix);
 			}
 		}
 		if (!canInsert) return;
-		onInsert({ type: typeName, inst: inst.trim(), args: args.trim() });
+		onInsert({ type: typeName, inst: inst.trim(), args: cur?.native ? operandNames.map((_, i) => operands[i]?.trim() ?? '').join(', ') : args.trim(), entry: cur });
 	}
 
 	function onFilterKey(ev: KeyboardEvent) {
@@ -115,7 +132,7 @@
 					? ordered[active]
 					: types.find((x) => x.name.toLowerCase() === filter.trim().toLowerCase()) ??
 						(ordered.length === 1 ? ordered[0] : undefined);
-			if (pick && pick.name !== chosen) choose(pick);
+			if (pick && pick !== chosen) choose(pick);
 			else commit();
 		}
 	}
@@ -134,6 +151,12 @@
 
 	const pinHint = $derived.by(() => {
 		if (!cur) return '';
+		if (cur.cxtFB) return '';
+		if (cur.native) {
+			if (cur.native.unavailable) return cur.native.unavailable;
+			if (!cur.native.call && mode !== 'cxt') return 'Requires a compatible instruction position';
+			return cur.native.outputs?.length ? `Outputs: ${cur.native.outputs.join(', ')}` : '';
+		}
 		if (hint) return hint(cur, inst.trim());
 		const parts: string[] = [];
 		parts.push(cur.powerIn ? `power → ${cur.powerIn}` : 'takes no power (first on the rung)');
@@ -157,44 +180,56 @@
 		bind:this={filterEl}
 		bind:value={filter}
 		oninput={() => {
-			chosen = '';
+			chosen = undefined;
 			active = -1;
 		}}
 		onkeydown={onFilterKey}
 	/>
 	<div class="list">
 		{#if std.length}<div class="grp">standard</div>{/if}
-		{#each std as t, i (t.name)}
+		{#each std as t, i ((t.native ? "native:" : "fb:") + t.name)}
 			<button
 				class="fbitem"
-				class:on={t.name === chosen}
+				class:on={t === chosen}
 				class:active={i === active}
 				data-type={t.name}
 				title="{t.name} — {t.detail ?? ''} (double-click inserts)"
 				onclick={() => choose(t)}
 				ondblclick={() => {
 					choose(t, false);
-					commit();
+					if (!t.native || nativeArgumentNames(t.native, mode).length === 0) commit();
 				}}
 			><span class="nm">{t.name}</span><span class="dt">{t.detail ?? ''}</span></button>
 		{/each}
 		{#if user.length}<div class="grp">project</div>{/if}
-		{#each user as t, i (t.name)}
+		{#each user as t, i ((t.native ? "native:" : "fb:") + t.name)}
 			<button
 				class="fbitem"
-				class:on={t.name === chosen}
+				class:on={t === chosen}
 				class:active={std.length + i === active}
 				data-type={t.name}
 				title="{t.name}: power {t.detail ?? ''} (double-click inserts)"
 				onclick={() => choose(t)}
 				ondblclick={() => {
 					choose(t, false);
-					commit();
+					if (!t.native || nativeArgumentNames(t.native, mode).length === 0) commit();
 				}}
 			><span class="nm">{t.name}</span><span class="dt">{t.detail ?? ''}</span></button>
 		{/each}
 		{#if !ordered.length}<div class="none">no block matches — insert inserts it anyway</div>{/if}
 	</div>
+	{#if cur?.native}
+		{#each operandNames as label, i (label)}
+			<label class="field"><span>{label}</span>
+				<input class="nx-input fbargs" spellcheck="false" bind:value={operands[i]} list={`cj1-operands-${i}`} />
+			</label>
+			<datalist id={`cj1-operands-${i}`}>
+				{#each operandTags.filter(tag => acceptsTag(label, tag.type)) as tag}
+					<option value={tag.name}></option>
+				{/each}
+			</datalist>
+		{/each}
+	{:else if !cur?.cxtFB}
 	<label class="field"><span>instance</span>
 		<input
 			class="nx-input fbinst"
@@ -207,6 +242,7 @@
 	<label class="field"><span>args</span>
 		<input class="nx-input fbargs" spellcheck="false" bind:value={args} placeholder="Pin := value, Out => Tag" />
 	</label>
+	{/if}
 	{#if pinHint}<div class="hint">{pinHint}</div>{/if}
 	<div class="actions">
 		<button onclick={onClose}>{embedded ? 'back' : 'cancel'}</button>

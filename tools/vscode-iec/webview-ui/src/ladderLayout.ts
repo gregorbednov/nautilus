@@ -38,7 +38,7 @@ export const L = {
 } as const;
 
 export type LNode = {
-	kind: 'contact' | 'edge' | 'coil' | 'fn' | 'fb' | 'assign';
+	kind: 'contact' | 'edge' | 'coil' | 'fn' | 'fb' | 'assign' | 'native';
 	x: number;
 	y: number;
 	w: number;
@@ -301,6 +301,17 @@ export function layoutSeries(anns: Ann[], x: number, cy: number, path: number[] 
 				nodes.push({ kind: 'fn', x: cursor, y, w, h: L.FN_H, ann: a, path: elPath });
 				descent = reserveWasLabel(a, cy, y, L.FN_H, descent);
 				cursor += w;
+				break;
+			}
+			case 'native': {
+				const extra = 8;
+				const minWidth = Math.max(185, (a.el.args?.length ?? 0) * 5);
+				const h = 24 + extra * Math.max(6, (a.el.args?.split(',').length ?? 0) + 1);
+				const y = cy - h / 2;
+				nodes.push({ kind: 'native', x: cursor, y, w: minWidth, h, ann: a, path: elPath });
+				ascent = Math.max(ascent, h / 2 + L.LABEL_TOP);
+				descent = Math.max(descent, h / 2 + L.LABEL_BOT);
+				cursor += minWidth;
 				break;
 			}
 			case 'assign': {

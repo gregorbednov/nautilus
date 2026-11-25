@@ -22,6 +22,7 @@ func omronGraph(args []string) error {
 	flags := flag.NewFlagSet("omron graph", flag.ContinueOnError)
 	resource := flags.String("resource", "Resource[0]", "CXP/CXT resource path")
 	encoding := flags.String("encoding", "auto", "CXT text encoding")
+	project := flags.String("project", "", "CJ1 project directory for the instruction catalog")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -46,14 +47,20 @@ func omronGraph(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *project != "" {
+		if profile, err := omronCommandProfile(*project); err == nil {
+			model.Instructions, _ = editorOmronForms(profile)
+		}
+	}
 	return json.NewEncoder(os.Stdout).Encode(model)
 }
 
 type omronLadderGraph struct {
 	*ld.Model
-	Omron omronWatchModel      `json:"omron"`
-	CXT   map[int]omronCXTRung `json:"cxt,omitempty"`
-	FBs   *omronFBInventory    `json:"omronFBs,omitempty"`
+	Omron        omronWatchModel         `json:"omron"`
+	CXT          map[int]omronCXTRung    `json:"cxt,omitempty"`
+	FBs          *omronFBInventory       `json:"omronFBs,omitempty"`
+	Instructions []codec.InstructionForm `json:"omronInstructions,omitempty"`
 }
 
 func omronLadderModel(doc *cxp.Document, resource string) (*omronLadderGraph, error) {

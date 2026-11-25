@@ -14,7 +14,7 @@ import { followActiveDoc } from "./previewFollow";
 import { cliCommand, cliExecOptions, cliMissingMessage, isMissing } from "./cli";
 import { graphArgs, isL5X } from "./l5xRouting";
 import { LiveValues } from "./liveValues";
-import { editOmronMnemonicRung, pickOmronMove } from "./omronCatalog";
+import { editOmronMnemonics, insertOmronMnemonic } from "./omronCatalog";
 import { OmronWatch, omronSourceKey } from "./omronWatch";
 import {
   addSyncTarget,
@@ -38,7 +38,7 @@ import { findReferencesFromDiagram, isXrefMessage, onProjectTagsChange, postDesc
 export function ldGraph(source: string | Uint8Array, at?: string): Promise<{ model?: unknown; error?: string }> {
   const cli = cliCommand();
   const omron = isOmronCXT(at);
-  const args = omron ? ["omron", "graph", "-"] : graphArgs(at);
+  const args = omron ? ["omron", "graph", "-project", dirname(at!), "-"] : graphArgs(at);
   return new Promise((resolve) => {
     const child = execFile(cli, args, cliExecOptions(), (err, stdout, stderr) => {
       try {
@@ -114,18 +114,6 @@ function handleLdMessage(doc: vscode.TextDocument, msg: { type?: string; op?: un
     return;
   }
   if (isXrefMessage(msg)) return void findReferencesFromDiagram(doc, msg);
-  if (msg?.type === "ldEdit" && msg.op && typeof msg.op === "object") {
-    const op = msg.op as { type?: string; rung?: string; projectDir?: string };
-    if (op.type === "omronInstructions" && op.rung && op.projectDir) {
-      const version = doc.version;
-      void pickOmronMove(op.projectDir, "ld").then(move => {
-        if (!move || doc.version !== version || doc.isClosed) return;
-        handleLdMessage(doc, {type: "ldEdit", op: {type: "insert", rung: op.rung, kind: "assign", index: 999,
-          args: `${move.destination} := ${move.source}`}});
-      }).catch((error: Error & { stderr?: string }) => void vscode.window.showWarningMessage(error.stderr?.trim() || error.message));
-      return;
-    }
-  }
   if (msg?.type !== "ldEdit" || !msg.op) return;
   // An L5X is a vendor export rendered read-only. `naut ld edit` writes
   // nautilus rung text, so letting a gesture through here would rewrite XML
@@ -323,10 +311,16 @@ export class LdEditorProvider implements vscode.CustomTextEditorProvider {
         if (msg?.type === "omronEditRung" || msg?.type === "omronSaveSource") void editInOrder(async () => {
           try {
             if (msg.type === "omronEditRung") {
-              const op = msg.op as { type?: string; mnemonics?: string[] };
-              if (op?.type === "pickMnemonics" && Array.isArray(op.mnemonics)) {
-                const text = await editOmronMnemonicRung(dirname(document.uri.fsPath), op.mnemonics);
-                if (text !== undefined) await editOmronRung(document, { ...msg as OmronRungMessage, op: { type: "replaceMnemonics", text } });
+              const op = msg.op as { type?: string; mnemonics?: string[]; mnemonic?: string; operands?: string[] };
+              if (op?.type === "insertCxtInstruction") {
+                if (!op.mnemonic || !op.mnemonics) throw new Error("Select a CXT rung with mnemonic source.");
+                const text = await insertOmronMnemonic(dirname(document.uri.fsPath), op.mnemonics, op.mnemonic, op.operands ?? []);
+                await editOmronRung(document, { ...msg as OmronRungMessage, op: { type: "replaceMnemonics", text } });
+              } else if (op?.type === "editCxtMnemonics" && op.mnemonics) {
+                const text = await editOmronMnemonics(op.mnemonics);
+                if (text !== undefined) {
+                  await editOmronRung(document, { ...msg as OmronRungMessage, op: { type: "replaceMnemonics", text } });
+                }
               } else {
                 await editOmronRung(document, msg as OmronRungMessage);
               }

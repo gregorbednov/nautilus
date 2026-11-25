@@ -6,7 +6,7 @@
 // neutral rather than guessing.
 
 export type LdElement = {
-	kind: 'contact' | 'edge' | 'branch' | 'fn' | 'fb' | 'coil' | 'assign';
+	kind: 'contact' | 'edge' | 'branch' | 'fn' | 'fb' | 'coil' | 'assign' | 'native';
 	ref?: string;
 	/** Assignment body or the verbatim label of a native instruction. */
 	text?: string;
@@ -51,7 +51,35 @@ export type LdVar = { name: string; type: string; init?: string; section: string
 export type LdComment = { line: number; endLine: number; text: string };
 /** One insertable block type (lang/ld catalog.go): the standard blocks,
  * then the user FUNCTION_BLOCKs in scope (this file + project libraries). */
+export type OmronInstruction = {
+	mnemonic: string;
+	number?: string;
+	call?: string;
+	context: string;
+	operands: string[] | null;
+	inputs?: string[];
+	outputs?: string[];
+	aliases?: string[];
+	languages: string[];
+	timerCounterMode?: string;
+	unavailable?: string;
+};
+export function instructionTypes(forms: OmronInstruction[] = []): LdFbType[] {
+	return forms.map(native => ({
+		name: native.mnemonic,
+		detail: native.unavailable ?? [native.number, native.context, native.timerCounterMode].filter(Boolean).join(' · '),
+		prefix: '',
+		native
+	}));
+}
+export const nativeArgumentNames = (form: OmronInstruction, mode: 'ld' | 'fbd' | 'cxt') =>
+	mode === 'cxt'
+		? [...(form.context === 'counter' ? ['Count', 'Reset'] : form.call && form.context !== 'standalone' ? ['Execution condition'] : []), ...(form.operands ?? [])]
+		: (form.inputs ?? []).slice(mode === 'ld' ? 1 : 0);
+
 export type LdFbType = {
+	native?: OmronInstruction;
+	cxtFB?: boolean;
 	name: string;
 	detail?: string;
 	user?: boolean;
@@ -88,6 +116,7 @@ export type OmronRungEdit = { path: string; editable: boolean; deletable: boolea
 export type LdModel = {
 	name: string;
 	omronTarget?: string;
+	omronInstructions?: OmronInstruction[];
 	vars?: LdVar[];
 	rungs: LdRung[];
 	comments?: LdComment[];
@@ -326,6 +355,7 @@ export function annotate(elems: LdElement[], inPower: boolean | undefined, resol
 				ann.out = power;
 				break;
 			}
+			case 'native':
 			case 'assign': {
 				// Made when power reaches it; power passes through.
 				ann.val = power;
@@ -356,6 +386,8 @@ function elText(e: LdElement): string {
 			return `${e.fn}(${e.args ?? ''})`;
 		case 'fb':
 			return `${e.inst}:${e.type}(${e.args ?? ''})`;
+		case 'native':
+			return `{ ${e.fn}(${e.args ?? ''}) }`;
 		case 'assign':
 			return `{ ${e.text ?? ''} }`;
 		default:

@@ -52,7 +52,7 @@
 	// EN/ENO (execution control): every block and FB has them, IEC-style,
 	// but they draw only when bound — or after this toggle, as open pins to
 	// drop a wire on (EN) or drag one from (ENO).
-	const enoToggle = $derived(data.editable && (n.kind === 'block' || n.kind === 'fb') && !!data.onToggleEno);
+	const enoToggle = $derived(data.editable && !n.call && (n.kind === 'block' || n.kind === 'fb') && !!data.onToggleEno);
 	const openPin = (pin: string, side: 'in' | 'out') =>
 		(side === 'in' && pin === 'EN' && !!n.openEn) || (side === 'out' && pin === 'ENO' && !!n.openEno);
 
@@ -209,10 +209,12 @@
 		</div>
 		{#each n.ins as pin (pin)}
 			<Handle type="target" class={openPin(pin, 'in') ? 'open-pin' : ''} position={Position.Left} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'in')}px" isConnectable={data.editable} />
-			<span class="pin in" class:ctl={pin === 'EN'} class:open={openPin(pin, 'in')} style="top: {pinOffset(n, pin, 'in') - 7}px">{pin}</span>
+			<span class="pin in" class:ctl={pin === 'EN'} class:open={openPin(pin, 'in')} style="top: {pinOffset(n, pin, 'in') - 7}px">{n.operandLabels?.[Number(pin) - 1] ?? pin}</span>
 		{/each}
 		{#each n.outs as pin (pin)}
-			<Handle type="source" class={openPin(pin, 'out') ? 'open-pin' : ''} position={Position.Right} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'out')}px" isConnectable={data.editable} />
+			{#if !n.call}
+				<Handle type="source" class={openPin(pin, 'out') ? 'open-pin' : ''} position={Position.Right} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'out')}px" isConnectable={data.editable} />
+			{/if}
 			<span class="pin out" class:ctl={pin === 'ENO'} class:open={openPin(pin, 'out')} style="top: {pinOffset(n, pin, 'out') - 7}px">{pin}</span>
 			{#if fbStruct !== undefined && member(fbStruct, pin) !== undefined}
 				<span

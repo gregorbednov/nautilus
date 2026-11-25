@@ -15,7 +15,6 @@ import * as vscode from "vscode";
 import { nautCompose } from "./compose";
 import { followActiveDoc } from "./previewFollow";
 import { cliCommand, cliExecOptions, cliMissingMessage, isMissing } from "./cli";
-import { pickOmronMove } from "./omronCatalog";
 import { execFile } from "child_process";
 import * as path from "path";
 import type { ProgramInfo } from "./onlineEdit";
@@ -63,6 +62,7 @@ export type FbdEditOp = {
     | "rename"
     | "deleteNode"
     | "insertStatement"
+    | "insertCJ1"
     | "setLayout"
     | "clearLayout"
     | "disconnect"
@@ -86,6 +86,8 @@ export type FbdEditOp = {
   source?: string;
   sourcePin?: string;
   text?: string;
+  mnemonic?: string;
+  args?: string;
   x?: number;
   y?: number;
   entries?: { node: string; x: number; y: number }[];
@@ -98,7 +100,6 @@ type FbdTextEdit = { line: number; col: number; endLine: number; endCol: number;
 
 type WebviewMessage =
   | { type: "edit"; op: FbdEditOp }
-  | { type: "omronInstructions"; projectDir: string; network?: string }
   | { type: "toggleLive" }
   | { type: "openPou"; pou: string };
 
@@ -233,16 +234,6 @@ function handleWebviewMessage(doc: vscode.TextDocument, msg: WebviewMessage): vo
   // controller program.
   if ((msg as { type?: string }).type === "diffLive") {
     void vscode.commands.executeCommand("nautilus.fbd.diffController");
-    return;
-  }
-  if (msg.type === "omronInstructions") {
-    const version = doc.version;
-    void pickOmronMove(msg.projectDir, "fbd").then(move => {
-      if (!move || doc.version !== version || doc.isClosed) return;
-      handleWebviewMessage(doc, { type: "edit", op: { type: "insertStatement",
-        node: msg.network,
-        text: `${move.destination} := MOVE(${move.source}, EN := ${move.enable})` } });
-    }).catch((error: Error & { stderr?: string }) => void vscode.window.showWarningMessage(error.stderr?.trim() || error.message));
     return;
   }
   const xref: unknown = msg;

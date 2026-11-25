@@ -15,12 +15,14 @@
 	import Popover from './Popover.svelte';
 	import Suggest from './Suggest.svelte';
 	import LdBlockPicker from './LdBlockPicker.svelte';
+	import { instructionTypes, type OmronInstruction } from './ladder';
 	import { TYPES, fbCatalog, functionItems, fbOutputRefs, openArgs, type FbCatalogType, type FbInst, type SuggestItem } from './suggest';
 
 	let {
 		open = $bindable(false),
 		vars = [],
 		fbTypes = [],
+		omronInstructions = [],
 		funcs = [],
 		insts = [],
 		taken = new Set<string>(),
@@ -36,6 +38,7 @@
 		tags?: { name: string; type?: string }[];
 		/** The block catalog from the model (empty from an older CLI). */
 		fbTypes?: LdFbType[];
+		omronInstructions?: OmronInstruction[];
 		/** The project's FUNCTIONs (the model's `funcs`): the function field
 		 * offers them before the standard functions. */
 		funcs?: FbCatalogType[];
@@ -208,7 +211,7 @@
 	// follows it.
 	function into(op: FbdEditOp): FbdEditOp {
 		if (!net) return op;
-		if (op.type === 'insertStatement' || op.type === 'addNetwork') return { ...op, node: net };
+		if ((op.type === 'insertStatement' || op.type === 'insertCJ1') || op.type === 'addNetwork') return { ...op, node: net };
 		return op;
 	}
 
@@ -218,7 +221,13 @@
 		while (taken.has((prefix + n).toLowerCase())) n++;
 		return prefix + n;
 	}
-	function insertBlock(v: { type: string; inst: string; args: string }) {
+	function insertBlock(v: { type: string; inst: string; args: string; entry?: LdFbType }) {
+		if (v.entry?.native) {
+			post(into({ type: 'insertCJ1', mnemonic: v.type, args: v.args }));
+			open = false;
+			active = null;
+			return;
+		}
 		const known = catalog.find((t) => t.name.toLowerCase() === v.type.toLowerCase());
 		// An emptied args field still gets the open pins — a call needs an
 		// argument list to be a block at all.
@@ -276,7 +285,9 @@
 			{/each}
 		{:else if active.picker}
 			<LdBlockPicker
-				types={pickerTypes}
+				types={[...pickerTypes, ...instructionTypes(omronInstructions)]}
+				mode="fbd"
+				operandTags={[...vars, ...tags]}
 				{freeInst}
 				embedded
 				hint={blockHint}

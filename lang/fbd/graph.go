@@ -93,6 +93,7 @@ type Node struct {
 	ID      string   `json:"id"`
 	Kind    string   `json:"kind"`
 	Label   string   `json:"label"`
+	Call    string   `json:"call,omitempty"` // target instruction call
 	Type    string   `json:"type,omitempty"` // FB type name, kind == "fb" only
 	Wire    string   `json:"wire,omitempty"` // wire name this block drives
 	Inputs  []string `json:"inputs,omitempty"`
@@ -287,9 +288,9 @@ type modelBuilder struct {
 	scope                  *fbcatalog.Scope    // user FB signatures: this file + libraries
 	exprOf                 map[string]callExpr // block node id -> the call that produced it
 	litSeq                 int
-	openSeq                int          // `_` open pins seen so far (openChip)
-	comments               []commentRun // full-line // comment runs in the body
-	curNet                 int          // network of the statement being built (explicit networks only)
+	openSeq                int            // `_` open pins seen so far (openChip)
+	comments               []commentRun   // full-line // comment runs in the body
+	curNet                 int            // network of the statement being built (explicit networks only)
 	stmtNet                map[string]int // statement node id -> network index
 
 }
@@ -319,7 +320,7 @@ func (b *modelBuilder) build() error {
 		b.stmtNet["f:"+d.name] = d.net
 	}
 	for _, n := range b.nl.nodes { // calls of instances declared in the ST header
-		if n.isCall {
+		if n.isCall && !n.native {
 			b.fbNode(n.inst, "", n.line)
 			if _, ok := b.stmtNet["f:"+n.inst]; !ok {
 				b.stmtNet["f:"+n.inst] = n.net
@@ -336,6 +337,11 @@ func (b *modelBuilder) build() error {
 		b.curNet = n.net
 		if n.isCall {
 			fb := b.fbs[n.inst]
+			if n.native {
+				fb = b.add(&Node{ID: nativeNodeID(n), Kind: "block", Call: strings.ToUpper(n.inst),
+					Label: strings.TrimPrefix(strings.ToUpper(n.inst), "CJ1_"), Line: n.line})
+				b.stmtNet[fb.ID] = n.net
+			}
 			for _, a := range n.args {
 				if a.out {
 					// `pin => target` writes outward: show the pin on the
@@ -343,7 +349,11 @@ func (b *modelBuilder) build() error {
 					ensurePin(&fb.Outputs, a.pin)
 					continue
 				}
-				r, err := b.source(a.val, "b:f."+n.inst+"."+a.pin, nil)
+				base := "b:f." + n.inst
+				if n.native {
+					base = fb.ID
+				}
+				r, err := b.source(a.val, base+"."+a.pin, nil)
 				if err != nil {
 					return err
 				}
@@ -1033,4 +1043,8 @@ func parseVarDecls(header string) []VarDecl {
 		out = append(out, VarDecl{Name: d.Name, Type: d.Type, Init: d.Init, Section: d.Section, Line: d.Line})
 	}
 	return out
+}
+
+func nativeNodeID(n node) string {
+	return "b:n." + strconv.Itoa(n.line) + "." + strconv.Itoa(n.lhs.col)
 }

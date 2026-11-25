@@ -112,7 +112,7 @@
 	let problemCount = $state(0);
 	let problemTip = $state('');
 	let lastModel: FbdModel | null = null;
-	let omronProject = $state<string | undefined>();
+	let omronInstructions = $state<FbdModel['omronInstructions']>();
 	// Everything show()/render() touches MUST be declared above the
 	// saved-state restore below (`if (saved) show(saved)`), which runs
 	// during mount: a `let` further down is still in its TDZ then, the
@@ -312,9 +312,20 @@
 	}
 
 	function render(model: FbdModel, isDiff: boolean) {
+		const native = new Map(model.omronInstructions?.map(form => [form.call, form]));
+		if (native.size) {
+			model = {
+				...model,
+				nodes: model.nodes.map(node => {
+					const form = node.call ? native.get(node.call) : undefined;
+					return form ? { ...node, label: form.mnemonic, operandLabels: form.inputs,
+						outputs: form.outputs ?? [] } : node;
+				})
+			};
+		}
 		if (!isDiff) {
 			lastModel = model;
-			omronProject = model.omronTarget;
+			omronInstructions = model.omronInstructions;
 		}
 		if (!isDiff && activeNet && !model.networks?.some((nw) => 'n:' + nw.number === activeNet)) activeNet = undefined;
 		const { placed, edges: modelEdges, laneIdx, frames } = layout(isDiff ? model : withOpenEno(model));
@@ -743,7 +754,7 @@
 	// model will get; a ghost chip (a setLayout of a g: id) lands at the
 	// same spot when there is one.
 	function postPalette(op: FbdEditOp) {
-		if (op.type === 'insertStatement' && lastSnapshot) {
+		if ((op.type === 'insertStatement' || op.type === 'insertCJ1') && lastSnapshot) {
 			pendingPlace = { before: lastSnapshot, spot: placeAt, at: Date.now() };
 		} else if (op.type === 'setLayout' && placeAt && op.entries?.length === 1 && op.entries[0].node.startsWith('g:')) {
 			op = { ...op, entries: [{ node: op.entries[0].node, ...placeAt }] };
@@ -1026,9 +1037,7 @@
 			<ShortcutHelp groups={shortcutGroups} />
 			<button title={omron ? 'Show Omron variable addresses and sampled values' : "All header declarations, including ones the logic doesn't reference yet, and the project tags the logic uses without declaring them"} onclick={(e) => { e.stopPropagation(); varsOpen = !varsOpen; paletteOpen = false; }}>{omron ? 'Variables' : 'vars'}</button>
 			{#if mode === 'fbd'}
-				{#if omronProject}
-					<button title="Omron CJ1 native instructions" onclick={() => vscode.postMessage({ type: 'omronInstructions', projectDir: omronProject, network: activeNet })}>Instructions…</button>
-				{/if}
+
 				<button title="Insert an instruction — it lands beside the selected element; double-click empty canvas to insert right there" onclick={(e) => { e.stopPropagation(); if (paletteOpen) paletteOpen = false; else openPalette(); }}>+ add</button>
 			{/if}
 		{/if}
@@ -1109,7 +1118,7 @@
 		</SvelteFlow>
 	</div>
 	{/if}
-	<Palette bind:open={paletteOpen} vars={varList} tags={projectTags} {fbTypes} funcs={userFuncs} insts={fbInsts} taken={takenNames} {ghostSpot} net={mode === 'fbd' ? activeNet : undefined} post={postPalette} />
+	<Palette bind:open={paletteOpen} vars={varList} tags={projectTags} {fbTypes} {omronInstructions} funcs={userFuncs} insts={fbInsts} taken={takenNames} {ghostSpot} net={mode === 'fbd' ? activeNet : undefined} post={postPalette} />
 	{#if !omron}
 	<VarsPanel
 		bind:open={varsOpen}

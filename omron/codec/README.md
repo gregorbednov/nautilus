@@ -79,6 +79,52 @@ indirect addressing, symbols and modifiers remain unqualified. A0..447 are
 read-only destinations; T/C word operands are present values and may be written
 by this measured MOV form. `WordAddress` and `Literal16` expose these distinctions.
 
+## CJ1 authoring catalog audit
+
+The reference for model applicability is the table on printed pages 23–43 of
+[Omron W474-E1-13](https://assets.omron.eu/downloads/latest/manual/en/w474_cs_cj_nsj-series_plc%2C_sysmac_one_nsj_series_reference_manual_en.pdf?v=9).
+Compare the **CJ1-H/CS1-H** column for CJ1H-H CPU65 and **CJ1M -CPU2@** for
+CJ1M CPU21. The table records model and unit-version applicability. Nautilus
+limits the insertion catalog to forms covered by its codec and compiler.
+
+| Family | Forms in Nautilus | IEC Function Blocks picker |
+| --- | --- | --- |
+| Bit conditions | `LD`, `LDNOT`, `AND`, `ANDNOT`, `OR`, `ORNOT` and the qualified `@` and `%` variants | Searchable. These operations need a logic-stack position. Use contacts and branches for ordinary IEC logic. |
+| Condition transforms and branch control | `NOT(520)`, `UP(521)`, `DOWN(522)`, `ANDLD`, `ORLD`, `IL(002)`, `ILC(003)` | Searchable. These forms need an existing condition, two logic blocks, or a paired interlock. |
+| Bit writes | `OUT`, `OUTNOT`, `SET`, `RSET`, `@SET`, `%SET`, `@RSET`, `%RSET` | Insertable. The operand is the destination bit. |
+| Timers | `TIM`, `TIMH(015)` in BCD. `TIMX(550)`, `TIMHX(551)` in Binary. | Insertable. SV uses 100 ms units for TIM/TIMX and 10 ms units for TIMH/TIMHX. Read the completion flag as a BOOL bound to `Tn` and PV as a WORD bound to `Tn`. |
+| Counters | `CNT` in BCD. `CNTX(546)` in Binary. | Insertable. The count and reset conditions are independent. The flag and PV use `Cn`. |
+| Word operations | `CMP(020)`, `MOV(021)` | Insertable. MOV writes its destination word. CMP updates the shared CPU comparison flags. |
+| Program control | `NOP(000)`, `END(001)` | NOP is insertable as a standalone operation. The IEC task compiler provides the terminal END. |
+
+CXT retains the existing mnemonic compiler and explicit round-trip validation.
+The mnemonic compiler also understands temporary relay operands `TR0`–`TR15`
+at qualified load and save positions. A relay has no independent block form.
+
+W474 also lists forms outside the public insertion catalog. Examples by family:
+
+| W474 table | Examples outside the qualified public catalog |
+| --- | --- |
+| Sequence inputs, outputs, and control | Immediate-refresh `!` forms, `LD TST`/`LD TSTN`, `KEEP`, `DIFU`/`DIFD`, `JMP`/`JME`, `FOR`/`NEXT`, and multi-interlocks |
+| Timers and counters | `TMHH`/`TMHHX`, `TIMU`/`TIMUX`, `TMUH`/`TMUHX`, `TTIM`/`TTIMX`, `TIML`/`TIMLX`, `MTIM`/`MTIMX`, `CNTR`/`CNTRX`, and `CNR`/`CNRX` |
+| Comparisons and data movement | `CMPL`, `CPS`/`CPSL`, inline comparison contacts, `MOVL`, `MVN`, `XFER`, `BSET`, `XCHG` and the differentiated and immediate-refresh variants of MOV |
+| Remaining table families | Public arithmetic, data conversions, shifts, tables, indexed and block operations, subroutines, tasks and SFC control, floating point, strings, I/O units, and model-specific instructions |
+
+Private compiled FB operations, word-result records, and CX-Programmer library
+blocks are separate interfaces. See [Omron W447](https://assets.omron.eu/downloads/manual/en/v2/w447_cx-programmer_fb_st_operation_manual_en.pdf)
+for CX-Programmer's requirements. For example, CJ1M and CJ1-H support FBs from
+unit version 3.0, and features including InOut variables have further version
+and layout constraints. A Nautilus project continues to declare IEC
+`FUNCTION_BLOCK` definitions in its libraries. A CXT project selects an
+allocated instance from its FB inventory. An IEC `TON` remains available
+alongside the native timer when supported by the target.
+
+Use `naut omron catalog <project>` for the exact active profile. LD uses
+`Gate { CJ1_TIM(3, 17) }`, FBD uses `CALL CJ1_TIM(Gate, 3, 17)`, and
+ST uses `CJ1_TIM(Gate, 3, 17);`. The numeric example is a BCD timer.
+Binary projects select `CJ1_TIMX`. Existing `OMRON_TIM` sources retain
+their implicit profile selection.
+
 ## Evidence
 
 The library emits direct DM bit operands even for the CJ1 profiles. W474-E1-13

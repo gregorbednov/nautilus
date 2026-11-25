@@ -10,114 +10,82 @@ type Instruction = {
   context: string;
   languages: string[];
   timerCounterMode?: "bcd" | "binary";
+  call?: string;
+  inputs?: string[];
+  aliases?: string[];
+  number?: string;
 };
 
-const guidance: Record<string, string> = {
-  condition: "Start or extend a bit execution condition",
-  output: "Place after the execution condition",
-  compare: "Compare words and update CJ1 condition flags",
-  transform: "Apply to an existing execution condition",
-  branch: "Combine two loaded execution conditions",
-  interlock: "Pair IL and ILC within the task",
-  timer: "Provide a condition, timer number and preset",
-  counter: "Provide separate count and reset conditions, then a counter number and preset",
-  standalone: "Standalone instruction",
-  "task-end": "Keep END in the terminal rung",
-};
-
-export async function pickOmronInstruction(dir: string | undefined) {
-  const args = ["omron", "catalog", ...(dir ? [dir] : [])];
-  const {stdout} = await promisify(execFile)(cliCommand(), args, cliExecOptions());
-  const forms = JSON.parse(stdout) as Instruction[];
-  return vscode.window.showQuickPick(forms.map(form => ({
-    label: form.mnemonic,
-    description: [...form.operands ?? [], form.timerCounterMode, form.languages?.map(language => language.toUpperCase()).join("/")].filter(Boolean).join(" · "),
-    detail: guidance[form.context],
-    form,
-  })), { title: "Omron CJ1 Instructions", matchOnDescription: true, matchOnDetail: true });
+async function catalog(dir: string): Promise<Instruction[]> {
+  const { stdout } = await execCLI(cliCommand(), ["omron", "catalog", dir], cliExecOptions());
+  return JSON.parse(stdout) as Instruction[];
 }
 
-export async function editOmronMnemonicRung(dir: string, mnemonics: string[]): Promise<string | undefined> {
-  const picked = await pickOmronInstruction(dir);
-  if (!picked) return;
-  const {form} = picked;
-  const preset = form.timerCounterMode === "binary" ? "&10" : "#0010";
-  const defaults: Record<string, string[]> = {
-    timer: ["LD W0.00", `${form.mnemonic} 0 ${preset}`],
-    counter: ["LD W0.00", "LD W0.01", `${form.mnemonic} 0 ${preset}`],
-  };
-  const operands = (form.operands ?? []).map((name, i) => name === "Bit" ? "W0.00" : `D${i}`);
-  const insert = defaults[form.context] ?? [[form.mnemonic, ...operands].join(" ")];
-  const firstEnd = mnemonics.findIndex(text => /^END(?:\(001\))?\s*$/i.test(text));
-  const initial = mnemonics.slice();
-  if (form.context === "interlock") {
-    const boundary = firstEnd < 0 ? initial.length : firstEnd;
-    initial.splice(boundary, 0, "ILC");
-    initial.unshift("LD W0.00", "IL");
-  } else if (form.mnemonic !== "END" || firstEnd < 0) {
-    initial.splice(firstEnd < 0 ? initial.length : firstEnd, 0, ...insert);
+export async function insertOmronMnemonic(dir: string, existing: string[], mnemonic: string, args: string[]): Promise<string> {
+  const form = (await catalog(dir)).find(candidate => candidate.mnemonic === mnemonic);
+  if (!form) throw new Error(`${mnemonic} is unavailable in the configured CJ1 profile.`);
+  const conditions = form.context === "counter" ? 2 : form.call && form.context !== "standalone" ? 1 : 0;
+  const operandCount = (form.operands ?? []).length;
+  if (args.length !== conditions + operandCount || args.some(arg => !arg || /[\s;]/.test(arg))) {
+    throw new Error(`${mnemonic} requires ${conditions + operandCount} CJ1 operands and conditions.`);
   }
+  const result = existing.slice();
+  const end = result.findIndex(line => /^END(?:\(001\))?\s*$/i.test(line));
+  const boundary = end < 0 ? result.length : end;
+  const native = [mnemonic, ...args.slice(conditions)].join(" ");
+  if (form.context === "task-end" && end >= 0) throw new Error("This rung already has END.");
+  if (form.context === "condition" || form.context === "transform" || form.context === "branch") {
+    const last = result[boundary - 1]?.trim().split(/[\s(]/, 1)[0].toUpperCase();
+    const output = /^(?:OUT(?:NOT)?|@?SET|%SET|@?RSET|%RSET|CMP|MOV|TIMH?X?|CNTX?)$/.test(last ?? "");
+    if (!output) throw new Error(`${mnemonic} needs an existing condition and output in this CXT rung.`);
+    result.splice(boundary - 1, 0, native);
+  } else {
+    result.splice(boundary, 0, ...args.slice(0, conditions).map(arg => `LD ${arg}`), native);
+  }
+  return result.join("\n");
+}
+
+export async function editOmronMnemonics(existing: string[]): Promise<string | undefined> {
   const edited = await vscode.window.showInputBox({
-    title: `Edit CJ1 mnemonic rung · ${form.mnemonic}`,
-    prompt: `${picked.detail}. Separate instructions with semicolons.`,
-    value: initial.join("; "),
+    title: "Edit CJ1 mnemonic rung",
+    prompt: "Separate instructions with semicolons",
+    value: existing.join("; "),
   });
-  return edited?.split(";").map(s => s.trim()).filter(Boolean).join("\n");
+  return edited?.split(";").map(line => line.trim()).filter(Boolean).join("\n");
 }
 
-// Diagrams keep using their own edit commands and data models. MOV is the
-// instruction that has a native word-copy representation in both editors.
-export async function pickOmronMove(projectDir: string, language: "ld" | "fbd") {
-  const picked = await pickOmronInstruction(projectDir);
-  if (!picked) return;
-  if (picked.form.mnemonic !== "MOV") {
-    const languages = picked.form.languages?.map(name => name.toUpperCase()).join(", ");
-    void vscode.window.showInformationMessage(`${picked.label} · ${picked.detail} · ${languages}`);
-    return;
+function instructionSnippet(form: Instruction): vscode.SnippetString {
+  const snippet = new vscode.SnippetString().appendText(form.call + "(");
+  for (const [i, pin] of (form.inputs ?? []).entries()) {
+    if (i > 0) snippet.appendText(", ");
+    snippet.appendPlaceholder(pin.startsWith("N (") ? "0" : pin.startsWith("SV") ? "10" : pin.replace(/ /g, "_"));
   }
-  const identifiers = /^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*$/;
-  const expected = language === "ld" ? 2 : 3;
-  const input = await vscode.window.showInputBox({
-    title: "Omron MOV",
-    prompt: language === "ld" ? "Enter the source and destination WORD tags" : "Enter the enable BOOL, source WORD and destination WORD tags",
-    validateInput: value => identifiers.test(value.trim()) && value.trim().split(/\s+/).length === expected
-      ? undefined : "Enter existing IEC tag names separated by spaces",
-  });
-  if (!input) return;
-  const words = input.trim().split(/\s+/);
-  const [source, destination] = words.slice(-2);
-  return { source, destination, enable: language === "fbd" ? words[0] : undefined };
+  return snippet.appendText(");");
 }
 
 export function registerOmronCatalog(): vscode.Disposable {
-  return vscode.commands.registerCommand("nautilus.omron.instructions", async () => {
-    try {
-      const editor = vscode.window.activeTextEditor;
-      const folder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
-      const picked = await pickOmronInstruction(folder?.uri.fsPath);
-      if (!picked || !editor) return;
-      const common: Record<string, string> = {
-        MOV: "OMRON_MOV(${1:Enable}, ${2:SourceWord}, ${3:DestinationWord})",
-        CMP: "OMRON_CMP(${1:Enable}, ${2:LeftWord}, ${3:RightWord})",
-        TIM: "OMRON_TIM(${1:Enable}, ${2:0}, ${3:10})",
-        TIMX: "OMRON_TIM(${1:Enable}, ${2:0}, ${3:10})",
-        TIMH: "OMRON_TIMH(${1:Enable}, ${2:0}, ${3:10})",
-        TIMHX: "OMRON_TIMH(${1:Enable}, ${2:0}, ${3:10})",
-        CNT: "OMRON_CNT(${1:Count}, ${2:Reset}, ${3:0}, ${4:10})",
-        CNTX: "OMRON_CNT(${1:Count}, ${2:Reset}, ${3:0}, ${4:10})",
-      };
-      const ext = editor.document.uri.path.match(/\.(st|ld|fbd)$/i)?.[1].toLowerCase();
-      const mnemonic = picked.form.mnemonic;
-      let snippet = common[mnemonic];
-      if (mnemonic === "MOV" && ext === "ld") snippet = "RUNG ${1:Move}\n    ${2:Enable} { ${3:DestinationWord} := ${4:SourceWord} }";
-      else if (mnemonic === "MOV" && ext === "fbd") snippet = "${1:DestinationWord} := MOVE(${2:SourceWord}, EN := ${3:Enable})";
-      else if (ext === "st" && snippet) snippet += ";";
-      else snippet = "";
-      if (snippet) await editor.insertSnippet(new vscode.SnippetString(snippet));
-      else void vscode.window.showInformationMessage(`${mnemonic} · ${picked.detail}`);
-    } catch (err) {
-      const failure = err as { stderr?: string; message?: string };
-      void vscode.window.showWarningMessage(failure.stderr?.trim() || failure.message || String(err));
+  const completion = vscode.languages.registerCompletionItemProvider({ language: "iec-st", scheme: "file" }, {
+    async provideCompletionItems(doc, position, token) {
+      if (/^\s*\/\//.test(doc.lineAt(position.line).text)) return;
+      if (token.isCancellationRequested) return;
+      try {
+        const { stdout } = await execCLI(cliCommand(), ["omron", "catalog", "-iec-file", doc.uri.fsPath], cliExecOptions());
+        const forms = JSON.parse(stdout) as Instruction[];
+        if (token.isCancellationRequested) return;
+        return forms.filter(form => form.call).map(form => {
+          const item = new vscode.CompletionItem(form.mnemonic, vscode.CompletionItemKind.Function);
+          item.detail = `Omron CJ1 ${form.number ?? ""} · ${(form.inputs ?? []).join(", ")}`;
+          item.filterText = [form.mnemonic, form.call, form.number, ...(form.aliases ?? [])].filter(Boolean).join(" ");
+          item.insertText = instructionSnippet(form);
+          item.range = doc.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z_0-9]*/);
+          return item;
+        });
+      } catch {
+        return;
+      }
     }
   });
+  const command = vscode.commands.registerCommand("nautilus.omron.instructions", () =>
+    vscode.commands.executeCommand("editor.action.triggerSuggest"));
+  return vscode.Disposable.from(completion, command);
 }
