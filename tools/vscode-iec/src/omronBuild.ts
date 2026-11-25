@@ -7,8 +7,6 @@ import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { cliCommand, cliExecOptions } from "./cli";
 
-const execCLI = promisify(execFile);
-
 async function saveProjectInputs(root: vscode.Uri, names: string[]): Promise<void> {
   for (const doc of vscode.workspace.textDocuments) {
     if (!doc.isDirty || doc.uri.scheme !== root.scheme || doc.uri.authority !== root.authority) continue;
@@ -115,7 +113,7 @@ async function saveOmronIECInputs(root: vscode.Uri): Promise<void> {
 async function prepareCJ1Download(cli: string, root: vscode.Uri): Promise<CJ1DownloadCandidate> {
   if (await isOmronIECProject(root)) {
     await saveOmronIECInputs(root);
-    const { stdout } = await execCLI(cli, ["omron", "prepare-download", root.fsPath], cliExecOptions({ timeoutMs: 60_000 }));
+    const { stdout } = await promisify(execFile)(cli, ["omron", "prepare-download", root.fsPath], cliExecOptions({ timeoutMs: 60_000 }));
     const proof = JSON.parse(stdout);
     if (!Object.prototype.hasOwnProperty.call(modelNames, proof.model) ||
         typeof proof.imageSHA256 !== "string" || !/^[a-f0-9]{64}$/.test(proof.imageSHA256)) {
@@ -138,7 +136,7 @@ async function prepareCJ1Download(cli: string, root: vscode.Uri): Promise<CJ1Dow
   return { model: manifest.model, legacy: { manifestBytes, source, settings } };
 }
 
-export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: vscode.OutputChannel, prompts: DownloadPrompts = vscode.window): Promise<void> {
+export async function downloadCJ1Project(root: Pick<vscode.WorkspaceFolder, "uri" | "name">, output: vscode.OutputChannel, prompts: DownloadPrompts = vscode.window): Promise<void> {
   if (!vscode.workspace.isTrusted) throw new Error("Omron downloads require a trusted workspace.");
   const cli = cliCommand();
   const candidate = await prepareCJ1Download(cli, root.uri);
@@ -179,7 +177,7 @@ export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: v
     reference && vscode.workspace.fs.readFile(reference), original && vscode.workspace.fs.readFile(original),
   ]);
 
-  const { stdout: targetJSON } = await execCLI(cli, ["omron", "status", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
+  const { stdout: targetJSON } = await promisify(execFile)(cli, ["omron", "status", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
   const target: CJ1Status = JSON.parse(targetJSON);
   if (target.cpu?.model !== modelNames[candidate.model] || !target.cpu.raw || !target.status?.raw) {
     throw new Error(`CPU at ${endpoint} reports ${target.cpu?.model ?? "unknown"}; project targets ${candidate.model}.`);
@@ -237,7 +235,7 @@ export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: v
     try {
       // The CLI bounds network exchanges and owns trial recovery. A VS Code
       // process timeout could interrupt a restore in progress.
-      ({ stdout } = await execCLI(cli, args, cliExecOptions({ timeoutMs: 0 })));
+      ({ stdout } = await promisify(execFile)(cli, args, cliExecOptions({ timeoutMs: 0 })));
     } catch (error) {
       const failure = error as Error & { stdout?: string; stderr?: string };
       if (failure.stdout) {
@@ -287,7 +285,7 @@ export async function setCJ1Mode(output: vscode.OutputChannel, currentEndpoint?:
   if (!endpoint || endpointError(endpoint)) return;
 
   const cli = cliCommand();
-  const { stdout: snapshot } = await execCLI(cli, ["omron", "status", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
+  const { stdout: snapshot } = await promisify(execFile)(cli, ["omron", "status", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
   const target: CJ1Status = JSON.parse(snapshot);
   const current = modeName(target.status?.mode);
   if (!Object.values(modelNames).includes(target.cpu?.model) || !target.cpu.raw || !target.status?.raw || !current) {
@@ -319,7 +317,7 @@ ${effect}`;
       await fs.writeFile(targetFile, snapshot, { flag: "wx", mode: 0o600 });
       output.show(true);
       output.appendLine(`${target.cpu.model} at ${endpoint}: ${current} → ${mode}`);
-      const { stdout } = await execCLI(cli, ["omron", "set-mode", "-endpoint", endpoint, "-target", targetFile, "-execute", mode], cliExecOptions());
+      const { stdout } = await promisify(execFile)(cli, ["omron", "set-mode", "-endpoint", endpoint, "-target", targetFile, "-execute", mode], cliExecOptions());
       const report: CJ1ModeChange = JSON.parse(stdout);
       if (report.before?.status?.mode !== cpuModes[current] || report.after?.status?.mode !== cpuModes[mode] || report.changed !== true) {
         throw new Error("The CLI did not confirm the requested CPU mode. Read CPU Status before trying again.");
@@ -372,7 +370,7 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
       } else {
         await saveLegacyCJ1BuildInputs(root.uri);
       }
-      const {stdout} = await execCLI(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
+      const {stdout} = await promisify(execFile)(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
       output.appendLine(stdout.trim());
       const report = JSON.parse(stdout);
       void vscode.window.showInformationMessage(`Built ${report.model}: ${report.output}`);
@@ -395,8 +393,11 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
       changingController = false;
     }
   };
-  const download = vscode.commands.registerCommand("nautilus.omron.downloadProject", () => controllerCommand(async () => {
-    const root = await pickCJ1Folder();
+  // Keep the old command ID for keybindings and automation.
+  const download = vscode.commands.registerCommand("nautilus.omron.downloadProject", (projectDir?: vscode.Uri) => controllerCommand(async () => {
+    const root = projectDir instanceof vscode.Uri
+      ? { uri: projectDir, name: path.basename(projectDir.fsPath) }
+      : await pickCJ1Folder();
     if (root) await downloadCJ1Project(root, output);
   }));
   const mode = vscode.commands.registerCommand("nautilus.omron.setMode", () =>

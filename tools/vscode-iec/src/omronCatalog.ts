@@ -27,7 +27,7 @@ const guidance: Record<string, string> = {
 
 export async function pickOmronInstruction(dir: string | undefined) {
   const args = ["omron", "catalog", ...(dir ? [dir] : [])];
-  const {stdout} = await execCLI(cliCommand(), args, cliExecOptions());
+  const {stdout} = await promisify(execFile)(cliCommand(), args, cliExecOptions());
   const forms = JSON.parse(stdout) as Instruction[];
   return vscode.window.showQuickPick(forms.map(form => ({
     label: form.mnemonic,

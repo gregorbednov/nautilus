@@ -82,7 +82,8 @@ to that operation.
 
 ## Download
 
-**Download Omron CJ1 Project** compiles an IEC candidate locally and includes
+**Download Program to Controller** selects the Omron backend for the active
+CJ1 project and compiles an IEC candidate locally and includes
 its SHA-256 in the confirmation dialog. The CLI recompiles and compares that
 checksum before starting the controlled transfer. Projects using native
 instructions, including `TON`, can use this workflow. IEC images with user FB
@@ -111,4 +112,4 @@ blocking entries and complete the conversion before clearing the manifest's
 translated without changing task instructions require manual conversion.
 
 The generated artifact is for offline inspection. Hardware qualification,
-initialization data, and controller transfer are outside this project build.
+initialization data, and controller transfer are separate from this project build.

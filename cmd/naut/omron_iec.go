@@ -41,13 +41,17 @@ func readOmronIECManifest(root fs.FS, manifest string) (*project.Manifest, error
 	if err != nil {
 		return nil, err
 	}
+	return m, validateOmronIECManifest(m)
+}
+
+func validateOmronIECManifest(m *project.Manifest) error {
 	if m.Target == nil || m.Target.Omron == nil || !strings.EqualFold(m.Dialect, "omron") {
-		return nil, errors.New("CJ1 IEC projects require dialect omron and target.omron")
+		return errors.New("CJ1 IEC projects require dialect omron and target.omron")
 	}
 	for _, problem := range m.Target.Problems() {
-		return nil, fmt.Errorf("%s: %s", problem.Path, problem.Message)
+		return fmt.Errorf("%s: %s", problem.Path, problem.Message)
 	}
-	return m, nil
+	return nil
 }
 
 func loadOmronIEC(dir, manifest string) (*omronIECBuild, error) {

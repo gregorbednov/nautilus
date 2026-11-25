@@ -567,3 +567,49 @@ func TestOmronIECEndpointPrefillsWithoutChangingImage(t *testing.T) {
 		}
 	}
 }
+
+func TestOmronResolveProjectRoutesSelectedResource(t *testing.T) {
+	root := t.TempDir()
+	cj1 := filepath.Join(root, "iec")
+	if err := newOmronIECProject(cj1, codec.CJ1MCPU21, "bcd", "ld"); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(root, "legacy")
+	if err := omronNewProject([]string{"-model", codec.CJ1MCPU21, "-timer-mode", "bcd", legacy}); err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := filepath.Join(cj1, "runtime")
+	if err := os.Mkdir(runtimeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const minimal = "name: Runtime\n"
+	if err := os.WriteFile(filepath.Join(runtimeDir, "nautilus.yaml"), []byte(minimal), 0600); err != nil {
+		t.Fatal(err)
+	}
+	library := filepath.Join(cj1, "lib", "switch.st")
+	if err := os.Mkdir(filepath.Dir(library), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(library, []byte("draft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ input, directory string }{
+		{cj1, cj1}, {filepath.Join(cj1, "main.ld"), cj1}, {library, cj1}, {legacy, legacy},
+		{filepath.Join(legacy, "program.cxt"), legacy}, {runtimeDir, ""}, {filepath.Join(runtimeDir, "nautilus.yaml"), ""}, {root, ""},
+	} {
+		got, err := captureOmronBodyCommand(t, omronResolveProject, []string{tc.input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var output struct{ Directory string }
+		if err := json.Unmarshal(got, &output); err != nil || output.Directory != tc.directory {
+			t.Fatalf("%s: decoded %+v, %v, want %q", tc.input, output, err, tc.directory)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(runtimeDir, "nautilus.yaml"), []byte(minimal+"dialect: omron\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureOmronBodyCommand(t, omronResolveProject, []string{runtimeDir}); err == nil || !strings.Contains(err.Error(), "target.omron") {
+		t.Fatalf("invalid routing configuration: %v", err)
+	}
+}

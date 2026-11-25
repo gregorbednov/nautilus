@@ -8,8 +8,6 @@ import { endpointError, omronEndpointHint } from "./omronBuild";
 import { omronSourceKey, type OmronWatchModel } from "./omronWatch";
 import { notifyWarning } from "./testHooks";
 
-const execCLI = promisify(execFile);
-
 export async function connectOmronController(values: Pick<LiveValues, "omronEndpoint" | "followOmron" | "snapshot" | "toggle">): Promise<void> {
   if (!vscode.workspace.isTrusted) {
     void notifyWarning("Omron monitoring requires a trusted workspace.");
@@ -31,7 +29,7 @@ export async function connectOmronController(values: Pick<LiveValues, "omronEndp
       omron = (model as { omron?: OmronWatchModel } | undefined)?.omron;
       sourceKey = omronSourceKey(source, bytes);
     } else {
-      const { stdout } = await execCLI(cliCommand(), ["omron", "watch-bindings", source.fsPath], cliExecOptions());
+      const { stdout } = await promisify(execFile)(cliCommand(), ["omron", "watch-bindings", source.fsPath], cliExecOptions());
       omron = JSON.parse(stdout) as OmronWatchModel;
     }
     if (!omron?.bindings.length || !omron.rows?.length || omron.error) {

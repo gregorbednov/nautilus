@@ -20,6 +20,7 @@ import { FbMonitorLenses, LiveValues } from "./liveValues";
 import { LiveValuesView } from "./liveValuesView";
 import { fireTransition, setActiveStep } from "./sfcCommands";
 import { OnlineEdit } from "./onlineEdit";
+import { downloadProgramToController } from "./programDownload";
 import { LogixDeploy } from "./logixDeploy";
 import { broadcastSyncState, FbdEditorProvider, FbdPreview } from "./fbdPreview";
 import { LdEditorProvider, LdPreview } from "./ldPreview";
@@ -323,11 +324,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("nautilus.forces.show", () => live?.showForces()),
     vscode.commands.registerCommand("nautilus.sfc.setStep", (arg?: string) => live && setActiveStep(live, arg)),
     vscode.commands.registerCommand("nautilus.sfc.fireTransition", (arg?: string) => live && fireTransition(live, arg)),
-    vscode.commands.registerCommand("nautilus.program.download", () => online.download()),
+    vscode.commands.registerCommand("nautilus.program.download", (arg?: unknown) =>
+      IS_WEB ? online.download() : downloadProgramToController(target => online.download(target), arg)),
     vscode.commands.registerCommand("nautilus.program.diff", () => online.diff()),
     vscode.commands.registerCommand("nautilus.program.rollback", () => online.rollback()),
     vscode.commands.registerCommand("nautilus.program.pull", () => online.pull()),
-    vscode.commands.registerCommand("nautilus.logix.onlineEdit", () => logix?.onlineEdit()),
+    vscode.commands.registerCommand("nautilus.logix.onlineEdit", (target?: unknown) =>
+      logix?.onlineEdit(target instanceof vscode.Uri ? target : undefined)),
     vscode.commands.registerCommand("nautilus.logix.download", () => logix?.download()),
     vscode.commands.registerCommand("nautilus.installCli", () => installCliCommand()),
     vscode.commands.registerCommand("nautilus.showCliInfo", () => showCliInfo()),

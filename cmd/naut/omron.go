@@ -112,6 +112,8 @@ const omronUsage = `naut omron — independent CJ1 source tools, rung compilatio
       Explicit options/memory/IDs; saved placement; no storage initialization or hardware qualification.
   naut omron build-fbl [-modified "D M YYYY H M S"] [-programs-only] [-encoding auto] -o NEW.FBL FILE
       Build the offline SRCPRGRM.FBL archive for the captured allocated ladder layout.
+  naut omron resolve-project FILE_OR_DIRECTORY
+      Resolve the selected editor resource to an Omron project directory.
   naut omron prepare-download DIRECTORY
       Compile an IEC candidate offline and report the SHA-256 for download confirmation.
   naut omron download -model MODEL -timer-mode bcd|binary -settings JSON -target STATUS.json
@@ -236,6 +238,8 @@ func runOmron(args []string) int {
 		err = omronCompileImage(args[1:])
 	case "build-fbl":
 		err = omronBuildFBL(args[1:])
+	case "resolve-project":
+		err = omronResolveProject(args[1:])
 	case "prepare-download":
 		err = omronPrepareDownload(args[1:])
 	case "download":

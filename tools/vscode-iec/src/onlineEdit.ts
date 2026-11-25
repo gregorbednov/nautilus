@@ -245,7 +245,7 @@ export class OnlineEdit implements vscode.Disposable {
    * `cached` (also the status poll) reuses the last composition while its
    * inputs are unchanged.
    */
-  private async composeAll(quiet = false, cached = false): Promise<
+  private async composeAll(quiet = false, cached = false, downloadTarget?: vscode.Uri): Promise<
     | {
         dir: vscode.Uri;
         prelude: string;
@@ -256,8 +256,8 @@ export class OnlineEdit implements vscode.Disposable {
     | undefined
   > {
     this.composeError = "";
-    const activeUri = activeIecUri();
-    const target = activeUri ?? vscode.workspace.workspaceFolders?.[0]?.uri;
+    const activeUri = downloadTarget && IEC_FILE.test(downloadTarget.path) ? downloadTarget : activeIecUri();
+    const target = downloadTarget ?? activeUri ?? vscode.workspace.workspaceFolders?.[0]?.uri;
     if (!target || target.scheme !== "file") return undefined;
 
     // The status poll reuses the last composition while nothing it depends
@@ -324,7 +324,7 @@ export class OnlineEdit implements vscode.Disposable {
    * so an ambiguous target is an error here — diff and the status poll use
    * composeAll and handle multi-program projects themselves.
    */
-  private async compose(quiet = false, action = "download"): Promise<
+  private async compose(quiet = false, action = "download", downloadTarget?: vscode.Uri): Promise<
     | {
         source: string;
         prelude: string;
@@ -336,7 +336,7 @@ export class OnlineEdit implements vscode.Disposable {
       }
     | undefined
   > {
-    const ws = await this.composeAll(quiet);
+    const ws = await this.composeAll(quiet, false, downloadTarget);
     if (!ws) return undefined;
     if (ws.programs.length === 0) {
       if (!quiet)
@@ -399,15 +399,16 @@ export class OnlineEdit implements vscode.Disposable {
    * text as written — unsaved edits included — and the project directory.
    * The Logix writer takes the project's libraries itself, so no prelude. */
   async programForLogix(
-    action: string
+    action: string,
+    target?: vscode.Uri,
   ): Promise<{ programFile: string; programBody: string; dir: vscode.Uri } | undefined> {
-    const c = await this.compose(false, action);
+    const c = await this.compose(false, action, target);
     return c && { programFile: c.programFile, programBody: c.programBody, dir: c.dir };
   }
 
   /** Push the composed workspace program to the controller (warm swap). */
-  async download(): Promise<void> {
-    const composed = await this.compose();
+  async download(target?: vscode.Uri): Promise<void> {
+    const composed = await this.compose(false, "download", target);
     if (!composed) return;
     // Target the program the active file names — on a multi-task
     // controller the PUT routes by this POU, and the baseHash must come
@@ -420,7 +421,7 @@ export class OnlineEdit implements vscode.Disposable {
     if (info.target === "logix") {
       // `naut logix serve --project`: Download here is an online edit to a
       // Logix controller, with its own confirmation and progress.
-      await vscode.commands.executeCommand("nautilus.logix.onlineEdit");
+      await vscode.commands.executeCommand("nautilus.logix.onlineEdit", target);
       return;
     }
     if (!info.editable) {
