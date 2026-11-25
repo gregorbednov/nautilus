@@ -925,6 +925,11 @@
           "properties": {
             "model": {"enum": ["CJ1M CPU21", "CJ1H-H CPU65"]},
             "timer-counter-mode": {"enum": ["bcd", "binary"]},
+            "endpoint": {
+              "type": "string",
+              "description": "Default FINS/TCP IPv4 address or bracketed IPv6 address with port. The address is editable at each prompt.",
+              "examples": ["192.0.2.10:9600", "[2001:db8::10]:9600"]
+            },
             "settings": {"type": "string"},
             "import-report": {"type": "string"},
             "bindings": {"type": "object", "additionalProperties": {"type": "string"}}

@@ -22,6 +22,7 @@ target:
   omron:
     model: CJ1M CPU21
     timer-counter-mode: bcd
+    endpoint: "192.0.2.10:9600"
     settings: settings.json
     bindings:
       Enable: W0.00
@@ -71,6 +72,13 @@ called once per scan. The compiler assigns a timer slot in task and declaration
 order, skipping the configured FB timer bank and slots used by explicit timer
 instructions and timer operand bindings. Elapsed time `ET` is outside this
 subset.
+
+## Controller address
+
+`target.omron.endpoint` is an optional FINS/TCP address with a port. Download
+and Connect to Controller always open an editable address field. They prefill
+it from the manifest when present. An address typed into the dialog applies
+to that operation.
 
 ## Download
 

@@ -512,3 +512,58 @@ func TestOmronIECDownloadRequiresUserFBArchive(t *testing.T) {
 		t.Fatalf("IEC user FB candidate was accepted: %v", err)
 	}
 }
+
+func TestOmronIECEndpointPrefillsWithoutChangingImage(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "project")
+	if err := newOmronIECProject(dir, codec.CJ1MCPU21, "bcd", "ld"); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(dir, "nautilus.yaml")
+	original, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare := func() omronDownloadPreparation {
+		t.Helper()
+		result, err := captureOmronBodyCommand(t, omronPrepareDownload, []string{dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r omronDownloadPreparation
+		if err := json.Unmarshal(result, &r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	withEndpoint := func(endpoint string) {
+		t.Helper()
+		data := bytes.Replace(original, []byte("settings: settings.json"), []byte(fmt.Sprintf("endpoint: %q\n        settings: settings.json", endpoint)), 1)
+		if bytes.Equal(data, original) {
+			t.Fatal("starter settings entry missing")
+		}
+		if err := os.WriteFile(manifest, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseline := prepare()
+	if baseline.Endpoint != "" {
+		t.Fatalf("unexpected prefilled address: %q", baseline.Endpoint)
+	}
+	for _, endpoint := range []string{"192.0.2.10:9600", "[2001:db8::10]:9600"} {
+		withEndpoint(endpoint)
+		prepared := prepare()
+		if prepared.Endpoint != endpoint || prepared.ImageBuildVerification != baseline.ImageBuildVerification {
+			t.Fatalf("unexpected preparation: %+v", prepared)
+		}
+		watch, err := loadOmronIECWatchBindings(os.DirFS(dir), "")
+		if err != nil || watch.Endpoint != endpoint {
+			t.Fatalf("unexpected watch preset: %+v, %v", watch, err)
+		}
+	}
+	for _, invalid := range []string{"192.0.2.10", "192.0.2.10:0", "plc.example:9600"} {
+		withEndpoint(invalid)
+		if _, err := loadOmronIEC(dir, ""); err == nil || !strings.Contains(err.Error(), "target.omron.endpoint") {
+			t.Fatalf("invalid address %q: %v", invalid, err)
+		}
+	}
+}

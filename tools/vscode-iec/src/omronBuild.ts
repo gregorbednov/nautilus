@@ -58,6 +58,8 @@ export function endpointError(input: string): string | undefined {
   return "Enter an IPv4 address or bracketed IPv6 address and a port (e.g. 192.0.2.10:9600).";
 }
 
+export const omronEndpointHint = "For IEC projects, set target.omron.endpoint in nautilus.yaml to prefill this field.";
+
 interface CJ1Status {
   cpu: { model: string; version: string; raw: string };
   status: { mode: number; status: number; fatal: number; nonFatal: number; raw: string };
@@ -89,6 +91,7 @@ async function pickUM(prompts: DownloadPrompts, title: string) {
 type CJ1DownloadCandidate = {
   model: string;
   imageSHA256: string;
+  endpoint?: string;
 } | {
   model: string;
   legacy: { manifestBytes: Uint8Array; source: Uint8Array; settings: Uint8Array };
@@ -118,7 +121,7 @@ async function prepareCJ1Download(cli: string, root: vscode.Uri): Promise<CJ1Dow
         typeof proof.imageSHA256 !== "string" || !/^[a-f0-9]{64}$/.test(proof.imageSHA256)) {
       throw new Error("Omron IEC download preparation did not return a supported CPU model and image checksum.");
     }
-    return { model: proof.model, imageSHA256: proof.imageSHA256 };
+    return { model: proof.model, imageSHA256: proof.imageSHA256, endpoint: proof.endpoint };
   }
 
   const manifestURI = vscode.Uri.joinPath(root, "cj1.json");
@@ -143,7 +146,11 @@ export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: v
   const mode = await prompts.showQuickPick([programOnly, testRun], { title: "Omron CJ1 Download" });
   if (!mode) return;
   const endpoint = (await prompts.showInputBox({
-    title: "Omron CJ1 Target", prompt: "Direct FINS/TCP IP address and port", validateInput: endpointError,
+    title: "Omron CJ1 Target",
+    prompt: `Direct FINS/TCP IP address and port. ${omronEndpointHint}`,
+    placeHolder: "192.0.2.10:9600",
+    value: "imageSHA256" in candidate ? candidate.endpoint : undefined,
+    validateInput: endpointError,
   }))?.trim();
   if (!endpoint || endpointError(endpoint)) return;
 

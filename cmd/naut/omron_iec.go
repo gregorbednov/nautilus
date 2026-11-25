@@ -21,6 +21,7 @@ import (
 )
 
 type omronIECRecipe struct {
+	endpoint     string
 	profile      codec.Profile
 	settings     compiler.N1ImageSettings
 	settingsData []byte
@@ -139,7 +140,7 @@ func readOmronIECRecipe(dir, manifest string) (*omronIECRecipe, error) {
 		}
 		tasks = append(tasks, compiler.IECTask{Path: file, Program: program, SourceLine: mapLine})
 	}
-	return &omronIECRecipe{profile: profile, settings: settings, settingsData: settingsData,
+	return &omronIECRecipe{endpoint: target.Endpoint, profile: profile, settings: settings, settingsData: settingsData,
 		sourceHash: fmt.Sprintf("%x", hash.Sum(nil)), tasks: tasks, library: declarations, bindings: target.Bindings}, nil
 }
 

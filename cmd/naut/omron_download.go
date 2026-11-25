@@ -70,7 +70,11 @@ func omronDownload(args []string) (err error) {
 			if *expectedImage == "" {
 				return errors.New("IEC download requires -expected-image-sha256 from prepare-download")
 			}
-			proof, image, err = buildOmronIECDownload(sourcePath)
+			recipe, recipeErr := readOmronIECRecipe(sourcePath, "")
+			if recipeErr != nil {
+				return recipeErr
+			}
+			proof, image, err = recipe.buildDownload()
 			if err != nil {
 				return err
 			}
@@ -194,22 +198,27 @@ func omronDownload(args []string) (err error) {
 	return errors.Join(err, session.FinishProgram(ctx))
 }
 
+type omronDownloadPreparation struct {
+	compiler.ImageBuildVerification
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
 func omronPrepareDownload(args []string) error {
 	if len(args) != 1 {
 		return errors.New("prepare-download requires a Nautilus Omron IEC project directory")
 	}
-	proof, _, err := buildOmronIECDownload(args[0])
+	recipe, err := readOmronIECRecipe(args[0], "")
 	if err != nil {
 		return err
 	}
-	return json.NewEncoder(os.Stdout).Encode(proof.Report())
+	proof, _, err := recipe.buildDownload()
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(omronDownloadPreparation{ImageBuildVerification: proof.Report(), Endpoint: recipe.endpoint})
 }
 
-func buildOmronIECDownload(dir string) (*compiler.VerifiedImageBuild, []byte, error) {
-	r, err := readOmronIECRecipe(dir, "")
-	if err != nil {
-		return nil, nil, err
-	}
+func (r *omronIECRecipe) buildDownload() (*compiler.VerifiedImageBuild, []byte, error) {
 	return compiler.BuildIECImageForDownload(r.profile, r.tasks, r.library, r.bindings, r.settings, r.sourceHash)
 }
 

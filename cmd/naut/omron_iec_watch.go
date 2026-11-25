@@ -49,7 +49,7 @@ func loadOmronIECWatchBindings(root fs.FS, manifest string) (*omronWatchModel, e
 	for _, library := range libraries {
 		prelude = append(prelude, library.ST)
 	}
-	model := &omronWatchModel{}
+	model := &omronWatchModel{Endpoint: m.Target.Omron.Endpoint}
 	watch := newOmronWatchBindings(model)
 	declared := map[string]string{}
 	for _, task := range m.Tasks {

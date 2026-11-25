@@ -4,7 +4,7 @@ import * as vscode from "vscode";
 import { cliCommand, cliExecOptions } from "./cli";
 import { ldGraph } from "./ldPreview";
 import type { LiveValues } from "./liveValues";
-import { endpointError } from "./omronBuild";
+import { endpointError, omronEndpointHint } from "./omronBuild";
 import { omronSourceKey, type OmronWatchModel } from "./omronWatch";
 import { notifyWarning } from "./testHooks";
 
@@ -39,9 +39,9 @@ export async function connectOmronController(values: Pick<LiveValues, "omronEndp
     }
     const endpoint = (await vscode.window.showInputBox({
       title: "Omron CJ1 Live Values",
-      prompt: "Read-only FINS/TCP IP address and port",
+      prompt: `Read-only FINS/TCP IP address and port. ${omronEndpointHint}`,
       placeHolder: "192.0.2.10:9600",
-      value: values.omronEndpoint,
+      value: sourceKey ? values.omronEndpoint : omron.endpoint,
       validateInput: endpointError,
     }))?.trim();
     if (!endpoint || endpointError(endpoint)) return;

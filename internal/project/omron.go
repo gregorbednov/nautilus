@@ -1,12 +1,17 @@
 package project
 
-import "github.com/joyautomation/nautilus/siemens/station"
+import (
+	"net/netip"
 
-// OmronTarget describes an offline CJ1 build. Bindings map IEC names to
+	"github.com/joyautomation/nautilus/siemens/station"
+)
+
+// OmronTarget describes a CJ1 project. Bindings map IEC names to
 // controller memory; settings supplies the separately reviewed memory banks.
 type OmronTarget struct {
 	Model            string            `yaml:"model"`
 	TimerCounterMode string            `yaml:"timer-counter-mode"`
+	Endpoint         string            `yaml:"endpoint,omitempty"`
 	Settings         string            `yaml:"settings"`
 	Bindings         map[string]string `yaml:"bindings"`
 	ImportReport     string            `yaml:"import-report,omitempty"`
@@ -22,6 +27,12 @@ func (o *OmronTarget) problems() []station.Problem {
 	}
 	if o.TimerCounterMode != "bcd" && o.TimerCounterMode != "binary" {
 		add("timer-counter-mode", "select bcd or binary")
+	}
+	if o.Endpoint != "" {
+		addr, err := netip.ParseAddrPort(o.Endpoint)
+		if err != nil || addr.Port() == 0 {
+			add("endpoint", "enter a FINS/TCP IPv4 address or bracketed IPv6 address with a nonzero port")
+		}
 	}
 	if p, err := projectPath(o.Settings); err != nil || p == "." {
 		add("settings", "select a project-relative settings file")

@@ -5,6 +5,9 @@ import { test } from "node:test";
 const manifest = { path: "/workspace/sample/nautilus.yaml", fsPath: "/workspace/sample/nautilus.yaml" };
 const cxt = { path: "/workspace/sample/program.cxt", fsPath: "/workspace/sample/program.cxt" };
 const endpoint = "192.0.2.10:9600";
+const configured = "192.0.2.11:9600";
+const previous = "192.0.2.12:9600";
+let yamlEndpoint: string | undefined;
 const model = {
   rows: [{ name: "InputBit", scope: "", key: "v0" }],
   bindings: [{ name: "v0", address: "W0.00", type: "BOOL" }],
@@ -27,7 +30,11 @@ const modules: Record<string, unknown> = {
         assert.ok(extensions.includes("cxt"));
         return [picked];
       },
-      showInputBox: async () => endpoint,
+      showInputBox: async (options: { prompt: string; value?: string }) => {
+        assert.match(options.prompt, /target\.omron\.endpoint/);
+        assert.equal(options.value, picked === cxt ? previous : yamlEndpoint);
+        return endpoint;
+      },
     },
     commands: { executeCommand: async (command: string) => calls.push([command]) },
   },
@@ -38,13 +45,13 @@ const modules: Record<string, unknown> = {
       return { model: { omron: model } };
     },
   },
-  "./omronBuild": { endpointError: () => undefined },
+  "./omronBuild": { endpointError: () => undefined, omronEndpointHint: "Set target.omron.endpoint in nautilus.yaml." },
   "./omronWatch": { omronSourceKey: () => "saved CXT" },
   "./testHooks": { notifyWarning: (message: string) => assert.fail(message) },
   "node:child_process": {
     execFile: (cli: string, args: string[], _options: unknown, done: (err: null, value: { stdout: string }) => void) => {
       calls.push([cli, ...args]);
-      done(null, { stdout: JSON.stringify(model) });
+      done(null, { stdout: JSON.stringify({ ...model, endpoint: yamlEndpoint }) });
     },
   },
 };
@@ -56,7 +63,7 @@ loader._load = original;
 
 test("Connect to Controller opens a saved IEC manifest or CXT for read-only Live Values", async () => {
   const values: Parameters<typeof connectOmronController>[0] = {
-    omronEndpoint: undefined,
+    omronEndpoint: previous,
     followOmron: (...args) => { calls.push(["followOmron", ...args]); },
     toggle: () => { calls.push(["toggle"]); },
     snapshot: () => ({ enabled: false, fresh: false, readOnly: false, tags: [], locals: [], forces: new Map() }),
@@ -65,6 +72,15 @@ test("Connect to Controller opens a saved IEC manifest or CXT for read-only Live
   assert.deepEqual(calls.splice(0), [
     ["naut", "omron", "watch-bindings", manifest.fsPath],
     ["followOmron", endpoint, model, undefined],
+    ["toggle"],
+    ["nautilusLiveValues.focus"],
+  ]);
+
+  yamlEndpoint = configured;
+  await connectOmronController(values);
+  assert.deepEqual(calls.splice(0), [
+    ["naut", "omron", "watch-bindings", manifest.fsPath],
+    ["followOmron", endpoint, { ...model, endpoint: configured }, undefined],
     ["toggle"],
     ["nautilusLiveValues.focus"],
   ]);

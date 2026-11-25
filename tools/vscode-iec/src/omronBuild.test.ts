@@ -15,6 +15,7 @@ const targetJSON = JSON.stringify(snapshot);
 const calls: string[][] = [];
 const information: string[] = [];
 let iecWorkspace = false;
+let projectEndpoint: string | undefined;
 const approvedImage = "4".repeat(64);
 const workspace = {
   isTrusted: true, textDocuments: [],
@@ -39,7 +40,7 @@ const testModules: Record<string, unknown> = {
     execFile: (_cli: string, args: string[], _options: unknown, done: (err: null, value: { stdout: string }) => void) => {
       calls.push(args);
       if (args[1] === "prepare-download") {
-        done(null, { stdout: JSON.stringify({ model: "CJ1M CPU21", imageSHA256: approvedImage }) });
+        done(null, { stdout: JSON.stringify({ model: "CJ1M CPU21", imageSHA256: approvedImage, endpoint: projectEndpoint }) });
         return;
       }
       if (args[1] === "download") {
@@ -117,7 +118,11 @@ test("IEC Download approves a compiled checksum and downloads the manifest proje
     let confirm = false;
     const prompts: NonNullable<Parameters<typeof downloadCJ1Project>[2]> = {
       showQuickPick: async () => "Download and leave in PROGRAM",
-      showInputBox: async () => endpoint,
+      showInputBox: async options => {
+        assert.match(options.prompt ?? "", /target\.omron\.endpoint/);
+        assert.equal(options.value, projectEndpoint);
+        return endpoint;
+      },
       showOpenDialog: async () => assert.fail("IEC download uses the compiled image for verification"),
       showWarningMessage: async (_message, options, button) => {
         assert.match(options.detail ?? "", new RegExp(approvedImage));
@@ -131,16 +136,19 @@ test("IEC Download approves a compiled checksum and downloads the manifest proje
     assert.ok(!fs.existsSync(path.join(dir, "build")));
 
     confirm = true;
+    projectEndpoint = "192.0.2.11:9600";
     await downloadCJ1Project(root, output, prompts);
     const [actualPrepare, actualStatus, actualDownload] = calls;
     assert.deepEqual(actualPrepare, prepare);
     assert.deepEqual(actualStatus, status);
+    assert.equal(actualDownload[actualDownload.indexOf("-endpoint") + 1], endpoint);
     assert.deepEqual(actualDownload.slice(-3), ["-expected-image-sha256", approvedImage, dir]);
     const snapshotPath = actualDownload[actualDownload.indexOf("-target") + 1];
     assert.ok(fs.existsSync(snapshotPath));
     assert.ok(!fs.existsSync(path.join(path.dirname(snapshotPath), "cj1.json")));
   } finally {
     iecWorkspace = false;
+    projectEndpoint = undefined;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
