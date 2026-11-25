@@ -47,6 +47,7 @@ always-enabled call.
 | BOOL contacts, branches and coils | Rungs | Boolean nets | Boolean expressions | BCD and binary |
 | Guarded WORD copy | Assignment box | `MOVE(word, EN := enable)` | `IF ... THEN` or `OMRON_MOV` | BCD and binary |
 | Project BOOL FB from `lib/` | FB instance | FB instance | Named arguments and output binding | BCD |
+| IEC `TON` | FB instance | FB instance | FB instance | BCD and binary |
 | CJ1 compare, timer and counter | Catalog guidance | Catalog guidance | `OMRON_CMP`, `OMRON_TIM`, `OMRON_TIMH`, `OMRON_CNT` | BCD and binary |
 | Native edge modifiers and interlock regions | CXT editor | | | BCD and binary |
 
@@ -63,6 +64,13 @@ CJ1 condition flags. `OMRON_CNT(Count, Reset, Slot, Preset)` takes independent
 count and reset conditions. Timers take an enable condition, slot and preset.
 The profile selects `TIM`/`TIMX`, `TIMH`/`TIMHX` and `CNT`/`CNTX`. An IEC
 decimal preset uses BCD digits in BCD mode and a binary value in binary mode.
+
+The standard `TON` block lowers to `TIM` or `TIMX`. It takes a positive
+constant `PT` in multiples of 100 ms and exposes `Q`. Each instance can be
+called once per scan. The compiler assigns a timer slot in task and declaration
+order, skipping the configured FB timer bank and slots used by explicit timer
+instructions and timer operand bindings. Elapsed time `ET` is outside this
+subset.
 
 ## Live Values
 

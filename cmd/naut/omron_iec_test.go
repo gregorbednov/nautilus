@@ -370,3 +370,83 @@ func TestOmronIECWatchBindingsFromManifest(t *testing.T) {
 		}
 	}
 }
+
+func TestOmronIECTONLanguageParity(t *testing.T) {
+	sources := map[string]string{
+		"ld":  "LD\nRUNG delay\n    /Gate delay1:TON(PT := T#1S) ( Lamp )\nEND_LD\n",
+		"fbd": "FBD\ndelay1 : TON(IN := NOT Gate, PT := T#1S)\nLamp := delay1.Q\nEND_FBD\n",
+		"st":  "VAR\ndelay1 : TON;\nEND_VAR\ndelay1(IN := NOT Gate, PT := T#1S, Q => Lamp);\n",
+	}
+	for _, mode := range []codec.TimerCounterMode{codec.TimerModeBCD, codec.TimerModeBinary} {
+		profile := codec.Profile{Model: codec.CJ1MCPU21, TimerCounterMode: mode}
+		instruction := "TIM 0 #0010"
+		if mode == codec.TimerModeBinary {
+			instruction = "TIMX 0 &10"
+		}
+		want, err := compiler.CompileRungs(profile, []compiler.Rung{
+			{Lines: []compiler.Line{{Text: "LDNOT W0.00"}, {Text: instruction}}},
+			{Lines: []compiler.Line{{Text: "LD T0"}, {Text: "OUT W0.02"}}},
+			{Lines: []compiler.Line{{Text: "END"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, language := range []string{"ld", "fbd", "st"} {
+			t.Run(string(mode)+"/"+language, func(t *testing.T) {
+				dir := makeOmronIECProject(t, profile.Model, string(mode), language,
+					omronTestDecls+sources[language]+"END_PROGRAM\n", false)
+				build, err := loadOmronIEC(dir, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := build.image.ResourceBody.TaskBlock.Tasks[0].Code.Bytes(); !bytes.Equal(got, want.Bytes()) {
+					t.Fatalf("native TON got %x, want %x", got, want.Bytes())
+				}
+			})
+		}
+	}
+}
+
+func TestOmronIECTONReservesNativeSlots(t *testing.T) {
+	const preset = "T#1S"
+	const src = "VAR\ndelay1 : TON;\nEND_VAR\ndelay1(IN := Gate, PT := " + preset + ");\nLamp := delay1.Q;\nOMRON_TIM(Stop, 1, 10);\nEND_PROGRAM\n"
+	dir := makeOmronIECProject(t, codec.CJ1MCPU21, "bcd", "st", omronTestDecls+src, false)
+	manifest := filepath.Join(dir, "nautilus.yaml")
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Replace(data, []byte("SourceWord: D0"), []byte("SourceWord: T0"), 1)
+	if err := os.WriteFile(manifest, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	build, err := loadOmronIEC(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := compiler.CompileRungs(codec.Profile{Model: codec.CJ1MCPU21, TimerCounterMode: codec.TimerModeBCD}, []compiler.Rung{
+		{Lines: []compiler.Line{{Text: "LD W0.00"}, {Text: "TIM 2 #0010"}}},
+		{Lines: []compiler.Line{{Text: "LD T2"}, {Text: "OUT W0.02"}}},
+		{Lines: []compiler.Line{{Text: "LD W0.01"}, {Text: "TIM 1 #0010"}}},
+		{Lines: []compiler.Line{{Text: "END"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := build.image.ResourceBody.TaskBlock.Tasks[0].Code.Bytes(); !bytes.Equal(got, want.Bytes()) {
+		t.Fatalf("unexpected timer allocation: %x, want %x", got, want.Bytes())
+	}
+	for _, reject := range []struct{ old, replacement, diagnostic string }{
+		{preset, "T#15MS", "positive multiple of 100 ms"},
+		{"Lamp := delay1.Q", "DestinationWord := delay1.ET", "expected a WORD operand"},
+		{"Lamp := delay1.Q;", "delay1(IN := Stop, PT := T#1S);", "one call per instance"},
+	} {
+		source := omronTestDecls + strings.Replace(src, reject.old, reject.replacement, 1)
+		if err := os.WriteFile(filepath.Join(dir, "main.st"), []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadOmronIEC(dir, ""); err == nil || !strings.Contains(err.Error(), reject.diagnostic) {
+			t.Fatalf("%s: got %v, want %q", reject.replacement, err, reject.diagnostic)
+		}
+	}
+}

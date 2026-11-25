@@ -26,6 +26,7 @@ type iecTaskCompiler struct {
 	types       map[string]string
 	instances   map[string]*FBInstance
 	definitions map[string]*cxp.FBDefinitionSource
+	timers      map[string]*iecTimer
 	pending     []Rung
 	body        Body
 	calls       []FBCallLink
@@ -70,11 +71,15 @@ func CompileIECImage(profile codec.Profile, tasks []IECTask, library []*st.Funct
 	if err != nil {
 		return nil, err
 	}
+	timers, err := planIECTimers(tasks, bindings, settings, planner.byTask)
+	if err != nil {
+		return nil, err
+	}
 	body := &ResourceBody{FBPrefix: planner.prefix, TaskConfiguration: makeTaskConfiguration(resource, sources), Calls: []FBCallLink{}}
 	body.TaskBlock, err = makeTaskBlock(resource, sources, func(source *cxp.TaskSource) (*TaskRecord, error) {
 		task := tasks[byPath[source.Path]]
 		c := iecTaskCompiler{profile: profile, task: task, addresses: bindings, types: map[string]string{},
-			instances: planner.byTask[source.Path], definitions: planner.sources}
+			instances: planner.byTask[source.Path], definitions: planner.sources, timers: timers[source.Path]}
 		if err := c.compile(); err != nil {
 			return nil, err
 		}
@@ -124,6 +129,10 @@ func (c *iecTaskCompiler) compile() error {
 			case "BOOL":
 				if _, err := codec.ParseBitAddress(c.addresses[key]); err != nil {
 					return c.problem(v.Pos.Line, "provide a CJ1 bit binding for "+v.Name)
+				}
+			case "TON":
+				if c.timers[key] == nil || block.Kind != "VAR" {
+					return c.problem(v.Pos.Line, "CJ1 TON requires a program-local VAR instance")
 				}
 			case "WORD":
 				if _, err := codec.ParseWordAddress(c.addresses[key]); err != nil {
@@ -206,6 +215,9 @@ func (c *iecTaskCompiler) statement(statement st.Statement) error {
 		if c.instances[strings.ToUpper(statement.Call.Name)] != nil {
 			return c.callFB(statement)
 		}
+		if timer := c.timers[strings.ToUpper(statement.Call.Name)]; timer != nil {
+			return c.callIECTimer(statement, timer)
+		}
 		return c.nativeCall(statement)
 	}
 	return c.problem(iecLine(statement), "statement outside the qualified CJ1 IEC subset")
@@ -238,6 +250,15 @@ func (c *iecTaskCompiler) condition(expr st.Expression) ([]string, error) {
 	case *st.IdentExpr:
 		bit, err := c.operand(e, "BOOL", false)
 		return []string{"LD " + bit}, err
+	case *st.MemberExpr:
+		if id, ok := e.Object.(*st.IdentExpr); ok {
+			if timer := c.timers[strings.ToUpper(id.Name)]; timer != nil {
+				if !strings.EqualFold(e.Member, "Q") {
+					return nil, c.problem(e.Pos.Line, "CJ1 TON exposes Q only")
+				}
+				return []string{fmt.Sprintf("LD T%d", timer.slot)}, nil
+			}
+		}
 	case *st.UnaryExpr:
 		if e.Op == "NOT" {
 			if id, ok := e.Operand.(*st.IdentExpr); ok {

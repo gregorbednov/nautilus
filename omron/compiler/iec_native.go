@@ -48,7 +48,7 @@ func (c *iecTaskCompiler) nativeCall(stmt *st.CallStmt) error {
 		if !ok {
 			return c.problem(line, "timer or counter slot must be an integer literal")
 		}
-		number, err := strconv.ParseUint(strings.ReplaceAll(slot.Value, "_", ""), slot.Base, 12)
+		number, err := iecTimerNumber(slot)
 		if err != nil {
 			return c.problem(line, "timer or counter slot outside 0..4095")
 		}
@@ -80,4 +80,8 @@ func (c *iecTaskCompiler) nativeCall(stmt *st.CallStmt) error {
 		return c.problem(line, "unknown or unsupported CJ1 operation "+stmt.Call.Name)
 	}
 	return nil
+}
+
+func iecTimerNumber(n *st.NumberLit) (uint64, error) {
+	return strconv.ParseUint(strings.ReplaceAll(n.Value, "_", ""), n.Base, 12)
 }
