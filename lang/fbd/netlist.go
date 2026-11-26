@@ -69,8 +69,9 @@ type node struct {
 	lhs    exprPos // the leading name token (target / instance), for rename
 	span   exprPos // the whole statement, for delete
 	// call: inst(pin := expr, ...)
-	inst string
-	args []namedArg
+	inst  string
+	args  []namedArg
+	close exprPos // closing parenthesis of the call
 	// coil: target := expr
 	target string
 	source expr
@@ -386,7 +387,7 @@ func (p *netParser) item(nl *netlist) error {
 				return err
 			}
 			lhs = p.span(lhsAt)
-			nl.nodes = append(nl.nodes, node{isCall: true, inst: text, args: args, line: line, lhs: lhs, net: nl.curNet()})
+			nl.nodes = append(nl.nodes, node{isCall: true, inst: text, args: args, close: p.callClose(), line: line, lhs: lhs, net: nl.curNet()})
 			if p.at(st.TokenSemicolon) {
 				p.next()
 			}
@@ -442,7 +443,7 @@ func (p *netParser) item(nl *netlist) error {
 			if err != nil {
 				return err
 			}
-			nl.nodes = append(nl.nodes, node{isCall: true, inst: name, args: args, line: line, lhs: lhs, net: nl.curNet()})
+			nl.nodes = append(nl.nodes, node{isCall: true, inst: name, args: args, close: p.callClose(), line: line, lhs: lhs, net: nl.curNet()})
 			nodeIdx = len(nl.nodes) - 1
 		}
 	case st.TokenLParen:
@@ -456,7 +457,7 @@ func (p *netParser) item(nl *netlist) error {
 		if err != nil {
 			return err
 		}
-		nl.nodes = append(nl.nodes, node{isCall: true, native: native, inst: name, args: args, line: line, lhs: lhs, net: nl.curNet()})
+		nl.nodes = append(nl.nodes, node{isCall: true, native: native, inst: name, args: args, close: p.callClose(), line: line, lhs: lhs, net: nl.curNet()})
 		nodeIdx = len(nl.nodes) - 1
 	default:
 		return p.posErr(fmt.Sprintf("expected '=', ':=', ':', or '(' after %q", name))
@@ -542,6 +543,10 @@ func (p *netParser) nativeArgs() ([]namedArg, error) {
 	}
 	p.next()
 	return args, nil
+}
+
+func (p *netParser) callClose() exprPos {
+	return exprPos{line: p.lastEndLine, col: p.lastEndCol - 1}
 }
 
 // namedArgs parses "(pin := expr, ...)".

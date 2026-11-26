@@ -57,6 +57,7 @@ export type FbdEdge = {
 export type FbdEditOp = {
   type:
     | "setLiteral"
+    | "setPinLiteral"
     | "toggleNot"
     | "rewire"
     | "rename"

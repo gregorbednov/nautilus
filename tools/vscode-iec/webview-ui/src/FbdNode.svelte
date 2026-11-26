@@ -32,6 +32,7 @@
 				value: string;
 				declareType?: string;
 			}) => void;
+			onPinLiteral?: (pin: string, value: string) => void;
 			onInspect?: (inst: { name: string; type: string; ins: string[]; outs: string[] }) => void;
 			/** The EN/ENO pin gesture: show (or hide) a block's EN and ENO. */
 			onToggleEno?: (id: string) => void;
@@ -64,7 +65,11 @@
 			ev.stopPropagation();
 			const rect = el.getBoundingClientRect();
 			const at = { x: rect.left, y: rect.top, w: rect.width };
-			if (note) {
+			const input = (ev.target as HTMLElement).closest?.<HTMLElement>('[data-fbd-input]');
+			if (data.editable && input && data.onPinLiteral) {
+				const pin = input.dataset.fbdInput ?? '';
+				data.requestInput('', at, value => data.onPinLiteral?.(pin, value));
+			} else if (note) {
 				// Comments edit in a multiline textarea with real newlines.
 				data.requestInput(
 					n.label,
@@ -211,8 +216,8 @@
 			{#if n.kind === 'fb'}<span class="type">{n.type ?? '?'}</span>{/if}
 		</div>
 		{#each n.ins as pin (pin)}
-			<Handle type="target" class={openPin(pin, 'in') ? 'open-pin' : ''} position={Position.Left} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'in')}px" isConnectable={data.editable} />
-			<span class="pin in" class:ctl={pin === 'EN'} class:open={openPin(pin, 'in')} style="top: {pinOffset(n, pin, 'in') - 7}px">{n.operandLabels?.[Number(pin) - 1] ?? pin}</span>
+			<Handle type="target" class={openPin(pin, 'in') ? 'open-pin' : ''} position={Position.Left} id={pin} data-kind="pin" data-pin={pin} data-fbd-input={pin} title={data.editable ? 'Double-click to enter a constant' : undefined} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'in')}px" isConnectable={data.editable} />
+			<span class="pin in" class:pin-edit={data.editable} data-fbd-input={pin} title={data.editable ? 'Double-click to enter a constant' : undefined} class:ctl={pin === 'EN'} class:open={openPin(pin, 'in')} style="top: {pinOffset(n, pin, 'in') - 7}px">{n.operandLabels?.[Number(pin) - 1] ?? pin}</span>
 		{/each}
 		{#each n.outs as pin (pin)}
 			{@const value = n.timerSlot !== undefined && pin === n.outs[0] ? completion : member(fbStruct, pin)}
@@ -363,6 +368,10 @@
 	}
 	.pin.in {
 		left: 4px;
+	}
+	.pin.pin-edit {
+		pointer-events: auto;
+		cursor: text;
 	}
 	.pin.out {
 		right: 4px;

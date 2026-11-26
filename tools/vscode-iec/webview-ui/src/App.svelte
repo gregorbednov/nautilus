@@ -451,6 +451,8 @@
 				requestInput,
 				enoShown: enoOpen.has(n.id),
 				onToggleEno: toggleEno,
+				onPinLiteral: (pin: string, value: string) =>
+					postOp({ type: 'setPinLiteral', to: n.id, toPin: pin, value }),
 				onInspect: (inst: { name: string; type: string; ins: string[]; outs: string[] }) => {
 					inspect = inst;
 					paletteOpen = varsOpen = false;

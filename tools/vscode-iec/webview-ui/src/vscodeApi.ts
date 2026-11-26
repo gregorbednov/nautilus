@@ -37,6 +37,7 @@ export const vscode: VsCodeApi = window.acquireVsCodeApi
 export type FbdEditOp = {
 	type:
 		| 'setLiteral'
+		| 'setPinLiteral'
 		| 'toggleNot'
 		| 'rewire'
 		| 'rename'
