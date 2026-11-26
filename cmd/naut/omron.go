@@ -88,7 +88,7 @@ const omronUsage = `naut omron — independent CJ1 source tools, rung compilatio
       Resolve exact local/global names and audit their typed address bindings.
       Partial code body only; not a complete project, N1 image or PLC payload.
   naut omron compile-program-body -model MODEL [-timer-mode bcd|binary] -program PATH FILE
-      Compile every source rung in the named program, requiring terminal END.
+      Compile every source rung in the named program, adding END if omitted.
       Validate section/rung counts and order; reject graphical or unknown code.
       Default output contains source instructions only.
       Add -section-markers for qualified separators, with generated-word spans.

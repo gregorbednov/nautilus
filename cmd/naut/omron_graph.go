@@ -82,10 +82,14 @@ func omronLadderModel(doc *cxp.Document, resource string) (*omronLadderGraph, er
 		}
 		scope := fmt.Sprintf("TK%d", task.Number-256)
 		watch.readSymbols(doc, task.Path, scope)
+		endRow := -1
 		for _, section := range program.Sections {
 			heading := fmt.Sprintf("TK%d · %s · %s", task.Number-256, task.Name, section.Name)
 			model.Comments = append(model.Comments, ld.Comment{Line: section.Line, EndLine: section.Line, Text: heading})
 			for i, source := range section.Rungs {
+				if len(source.Instructions) != 0 || len(source.Graphic) != 0 {
+					endRow = -1
+				}
 				name := fmt.Sprintf("TK%d · %s · R%d", task.Number-256, section.Name, i)
 				rows, err := omronLadderRung(doc, program.Path, source)
 				if err != nil {
@@ -128,7 +132,13 @@ func omronLadderModel(doc *cxp.Document, resource string) (*omronLadderGraph, er
 					model.CXT[rows[0].Line] = entry
 				}
 				model.Rungs = append(model.Rungs, rows...)
+				if omronRungHasEnd(source.Instructions) {
+					endRow = len(model.Rungs) - 1
+				}
 			}
+		}
+		if endRow >= 0 {
+			model.Rungs[endRow].Terminal = true
 		}
 	}
 	return model, nil
@@ -272,7 +282,7 @@ func omronLadderRung(doc *cxp.Document, program string, source cxp.Rung) ([]ld.R
 			stack = [][]ld.Element{{{Kind: "branch", Legs: [][]ld.Element{count, reset}},
 				{Kind: "fn", Fn: mnemonic, Ref: "C" + strings.TrimPrefix(strings.ToUpper(words[1]), "C"), Text: sourceInstruction.Text}}}
 			afterOutput = true
-		case "END", "END(001)":
+		case "END", "END(001)", "END(1)":
 			if len(words) != 1 || i != len(source.Instructions)-1 || (i > 0 && (!afterOutput || len(stack) != 1)) {
 				return fail()
 			}
@@ -699,7 +709,7 @@ func omronRungHasEnd(instructions []cxp.Instruction) bool {
 		return false
 	}
 	last := strings.ToUpper(instructions[len(instructions)-1].Text)
-	return last == "END" || last == "END(001)"
+	return last == "END" || last == "END(001)" || last == "END(1)"
 }
 
 func omronRungContainsEnd(instructions []cxp.Instruction) bool {

@@ -43,6 +43,7 @@ export type LdRung = {
 	/** Where a Logix rung's operands resolve — "Program:MainProgram" or
 	 * "AOI:Valve". Absent for nautilus source. */
 	scope?: string;
+	terminal?: boolean;
 };
 export type LdPin = { name: string; type: string; dir: 'in' | 'out' };
 /** A FUNCTION_BLOCK POU defined in the file: a group of rungs. */

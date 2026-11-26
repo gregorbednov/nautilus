@@ -79,8 +79,21 @@ func TestOriginalProgramSourceBodyAgainstCapturedTask(t *testing.T) {
 		if err := doc.SetRung(endPath, "NOP"); err != nil {
 			t.Fatal(err)
 		}
-		if partial, err := compiler.CompileCXPProgramBody(p, doc, "Resource[0].Programs.Program[1]"); !errors.Is(err, compiler.ErrStructure) || partial != nil {
-			t.Fatal("program without END emitted", err)
+		const program = "Resource[0].Programs.Program[1]"
+		implicit, err := compiler.CompileCXPSectionedProgramBody(p, doc, program)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := implicit.Generated[len(implicit.Generated)-1]
+		if !implicit.HasEnd || last.Kind != "program-end" || last.OffsetWords != len(implicit.Words)-1 || last.LengthWords != 1 {
+			t.Fatalf("missing generated END at the end of the sectioned body: %+v", last)
+		}
+		if err := doc.SetRung(endPath, "NOP\nEND(001)"); err != nil {
+			t.Fatal(err)
+		}
+		explicit, err := compiler.CompileCXPSectionedProgramBody(p, doc, program)
+		if err != nil || !reflect.DeepEqual(implicit.Words, explicit.Words) {
+			t.Fatalf("implicit and explicit END produce different sectioned bodies: %v", err)
 		}
 	}
 }

@@ -164,8 +164,31 @@ func TestOmronIECStarterAndCopyImport(t *testing.T) {
 		if err := omronNewProject([]string{"-iec", lang, "-model", codec.CJ1MCPU21, "-timer-mode", "bcd", dir}); err != nil {
 			t.Fatal(err)
 		}
+		path := filepath.Join(dir, "main."+lang)
+		source, err := os.ReadFile(path)
+		if err != nil || slices.Contains(strings.Fields(string(source)), "END") {
+			t.Fatalf("%s starter must omit the END rung: %v", lang, err)
+		}
 		if err := omronBuildProject([]string{dir}); err != nil {
 			t.Fatal(err)
+		}
+		build, err := loadOmronIEC(dir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		recipe, err := readOmronIECRecipe(dir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, download, err := recipe.buildDownload()
+		if err != nil || !bytes.Equal(download, build.image.Bytes()) {
+			t.Fatalf("%s download differs from the build: %v", lang, err)
+		}
+		body := build.image.ResourceBody.TaskBlock.Tasks[0].Code
+		assertOmronTerminalEnd(t, body)
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(after, source) {
+			t.Fatalf("%s build or download preparation modified the source: %v", lang, err)
 		}
 		if code := runCheck([]string{dir}); code != 0 {
 			t.Fatalf("%s reopened check returned %d", lang, code)
@@ -211,6 +234,17 @@ func TestOmronIECStarterAndCopyImport(t *testing.T) {
 	}
 	if _, err := loadOmronIEC(args[len(args)-1], ""); err == nil || !strings.Contains(err.Error(), "import requires review") || !strings.Contains(err.Error(), "line") {
 		t.Fatalf("expected a blocking source diagnostic: %v", err)
+	}
+}
+
+func assertOmronTerminalEnd(t *testing.T, body *compiler.Body) {
+	t.Helper()
+	const endOpcode = 0xbb800001
+	if !body.HasEnd || len(body.Words) == 0 || body.Words[len(body.Words)-1] != endOpcode {
+		t.Fatalf("body does not end in END(001): %x", body.Words)
+	}
+	if slices.Contains(body.Words[:len(body.Words)-1], endOpcode) {
+		t.Fatalf("body contains an early or duplicate END(001): %x", body.Words)
 	}
 }
 

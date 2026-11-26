@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/joyautomation/nautilus/omron/codec"
 	"github.com/joyautomation/nautilus/omron/cxp"
 )
 
@@ -162,5 +163,47 @@ func TestOmronProjectBuildAndImport(t *testing.T) {
 				t.Fatal("accepted damaged cached output")
 			}
 		}
+	}
+}
+
+func TestOmronCXTBuildAndDownloadSupplyTerminalEnd(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "project")
+	if err := omronNewProject([]string{"-model", codec.CJ1MCPU21, "-timer-mode", "bcd", dir}); err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Replace(string(omronStarterSource), `SL:="END"`, "SL:=\"LD W0.00\nOUT W0.01\"", 1)
+	path := filepath.Join(dir, "program.cxt")
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := captureOmronBodyCommand(t, omronBuildProject, []string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report struct{ Output string }
+	if err := json.Unmarshal(output, &report); err != nil {
+		t.Fatal(err)
+	}
+	built, err := os.ReadFile(report.Output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := codec.Profile{Model: codec.CJ1MCPU21, TimerCounterMode: codec.TimerModeBCD}
+	settings := filepath.Join(dir, "settings.json")
+	_, download, err := buildOmronCXPDownload(profile, path, settings, "auto", "Resource[0]", "")
+	if err != nil || !bytes.Equal(download, built) {
+		t.Fatalf("CXT download differs from the build: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != source {
+		t.Fatalf("CXT build or download preparation modified the source: %v", err)
+	}
+	explicit := strings.Replace(source, "OUT W0.01\"", "OUT W0.01\nEND\"", 1)
+	if err := os.WriteFile(path, []byte(explicit), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, withEnd, err := buildOmronCXPDownload(profile, path, settings, "auto", "Resource[0]", "")
+	if err != nil || !bytes.Equal(withEnd, download) {
+		t.Fatalf("explicit and generated END produced different download images: %v", err)
 	}
 }

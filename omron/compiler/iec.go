@@ -183,8 +183,10 @@ func (c *iecTaskCompiler) compile() error {
 			return err
 		}
 	}
-	c.add(0, "END")
-	return c.flush()
+	if err := c.flush(); err != nil {
+		return err
+	}
+	return c.body.finishProgram(c.profile, c.task.Path)
 }
 
 func (c *iecTaskCompiler) add(line int, instructions ...string) {

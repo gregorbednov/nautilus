@@ -21,13 +21,32 @@ const model = {
 	rungs: [
 		{ name: 'Call', line: 10, elements: [{ kind: 'contact', ref: feedback.enable },
 			{ kind: 'fb', inst: feedback.instance, type: 'Probe', args: 'Value := W0.01', powerIn: 'EN' }], coils: [] },
-		{ name: 'END', line: 20, elements: [{ kind: 'fn', fn: 'END', text: 'END' }], coils: [] }
+		{ name: 'END', line: 20, terminal: true, elements: [{ kind: 'fn', fn: 'END', text: 'END' }], coils: [] }
 	]
 };
 const deliverModel = (b, version) => deliver(b, { type: 'ldModel', model, version, title: 'p.cxt' });
 const picker = '[aria-label="Omron Function Blocks"]';
 const button = '[title="Omron Function Blocks"]';
 const edits = async b => (await posted(b)).filter(message => message.type === 'omronEditRung');
+
+test('CXT hides the terminal END rung and keeps it as an insertion target', async () => {
+	await withPage(async b => {
+		await deliver(b, { type: 'ldModel', model: { ...model, rungs: model.rungs.slice(1) }, version: 8, title: 'p.cxt' });
+		const terminal = () => b.eval(`!!document.querySelector('[data-kind="rung"][data-id="END"]')`);
+		const toggle = '[aria-label="Show terminal END rung"]';
+		assert.equal(await terminal(), false);
+		await clickAt(b, await center(b, toggle));
+		await waitUntil(terminal);
+		await clickAt(b, await center(b, toggle));
+		await waitUntil(async () => !(await terminal()));
+
+		await reset(b);
+		await clickAt(b, await center(b, '[title="Add a rung at the bottom"]'));
+		const [edit] = await opsPosted(b, edits, 1);
+		assert.equal(edit.path, path + '.R[1]');
+		assert.equal(edit.op.type, 'addRung');
+	});
+});
 
 test('Omron FB palette inserts a typed graphical call and double-click rebinds it', async () => {
 	await withPage(async b => {

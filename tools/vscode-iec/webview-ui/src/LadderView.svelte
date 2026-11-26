@@ -75,6 +75,8 @@
 	} = $props();
 
 	const isCxt = $derived(!!model.omron);
+	const hasTerminalRung = $derived(model.rungs.some(r => r.terminal));
+	let showTerminalRung = $state(false);
 	const editableRungs = $derived(new Set(model.rungs.filter(r => !isCxt || model.cxt?.[r.line]?.editable).map(r => r.name)));
 	const canEditRung = (rung: string) => editable && editableRungs.has(rung);
 
@@ -148,7 +150,7 @@
 	}
 	const rungs = $derived.by(() => {
 		const on = sampleValue ? samplePower : showLive && live.enabled && live.fresh;
-		const annotated = (model.rungs ?? []).map((r) => {
+		const annotated = model.rungs.filter(r => showTerminalRung || !r.terminal).map((r) => {
 			const resolve = (label: string) => on
 				? (sampleValue ? sampleValue(label, r.scope) : lv(r, label)) : undefined;
 			const all = annotate([...r.elements, ...r.coils], on ? true : undefined, resolve);
@@ -1265,8 +1267,9 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events a11y_no_noninteractive_tabindex -->
 <div class="wrap" bind:this={wrapEl} class:dragging={drag?.started} tabindex={editable ? 0 : undefined} use:keyInteract use:measureView>
-	{#if editable}
+	{#if editable || hasTerminalRung}
 		<div class="palette" onclick={(e) => e.stopPropagation()}>
+			{#if editable}
 			{#each PALETTE.filter(item => !isCxt || item.cxt) as item (item.label)}
 				<button
 					data-kind="chip"
@@ -1360,6 +1363,15 @@
 						</div>
 					{/each}
 				</div>
+			{/if}
+			{/if}
+			{#if hasTerminalRung}
+				<button type="button" aria-label="Show terminal END rung" aria-pressed={showTerminalRung}
+					title={showTerminalRung ? 'Hide terminal END rung' : 'Show terminal END rung'}
+					onclick={() => {
+						showTerminalRung = !showTerminalRung;
+						if (!showTerminalRung && model.rungs.some(r => r.terminal && r.name === selected?.rung)) selected = null;
+					}}>END</button>
 			{/if}
 		</div>
 	{/if}
