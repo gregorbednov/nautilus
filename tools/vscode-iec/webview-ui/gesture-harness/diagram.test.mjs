@@ -878,3 +878,25 @@ test('FBD: double-clicking an FB header renames the instance; the body inspects 
 		assert.deepEqual(await opsPosted(b, fbdOps, 1), [{ type: 'rename', node: 'f:pid1', newName: 'lic' }]);
 	});
 });
+
+test('FBD clipboard sends standalone constants and native instructions for duplication', async () => {
+	await withPage(async (b) => {
+		const source = 'PROGRAM Main\nFBD\n  CALL CJ1_TIM(Gate, 0, 10)\nEND_FBD\nEND_PROGRAM\n';
+		const model = { name: 'Main', nodes: [
+			{ id: 'v:Gate', kind: 'input', label: 'Gate', layer: 0 },
+			{ id: 'k:0', kind: 'input', label: '0', layer: 0, src: {text: '0'} },
+			{ id: 'b:n.3.8', kind: 'block', label: 'TIM', call: 'CJ1_TIM', layer: 1, inputs: ['1', '2'] },
+		], edges: [
+			{ from: 'v:Gate', to: 'b:n.3.8', toPin: '1' },
+			{ from: 'k:0', to: 'b:n.3.8', toPin: '2' },
+		] };
+		await deliver(b, { type: 'model', model, title: 'main.fbd', source });
+		for (const id of ['k:0', 'b:n.3.8']) {
+			await clickAt(b, await center(b, node(id)));
+			await reset(b);
+			await ctrlKey(b, 'c');
+			await ctrlKey(b, 'v');
+			assert.deepEqual(await opsPosted(b, fbdOps, 1), [{ type: 'duplicate', nodes: [id] }]);
+		}
+	});
+});

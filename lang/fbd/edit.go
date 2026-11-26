@@ -330,7 +330,12 @@ func (b *modelBuilder) refText(nodeID, pin string) (string, error) {
 		return "", fmt.Errorf("fbd edit: unknown source %q", nodeID)
 	}
 	switch n.Kind {
-	case "input", "coil":
+	case "input":
+		if n.Wire != "" {
+			return n.Wire, nil
+		}
+		return n.Label, nil
+	case "coil":
 		return n.Label, nil
 	case "fb":
 		if pin == "" {

@@ -484,6 +484,7 @@
 			deletable:
 					editable &&
 					(n.id.startsWith('b:w.') ||
+						n.id.startsWith('b:n.') ||
 						n.id.startsWith('c:') ||
 						n.id.startsWith('f:') ||
 						n.id.startsWith('cm:') ||

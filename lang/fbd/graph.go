@@ -498,8 +498,14 @@ func (b *modelBuilder) resolveWire(name string, visited []string) (outRef, error
 	if err != nil {
 		return outRef{}, err
 	}
-	if n, ok := b.nodes[r.node]; ok && n.Kind == "block" && n.ID == "b:w."+name {
-		n.Wire = name
+	if n := b.nodes[r.node]; n != nil {
+		_, literal := b.nl.wires[name].(litExpr)
+		if literal || n.Kind == "block" && n.ID == "b:w."+name {
+			n.Wire = name
+		}
+		if literal {
+			b.stmtNet[n.ID] = b.nl.wireNet[name]
+		}
 	}
 	r.wire = name
 	b.wireOut[name] = r
@@ -513,8 +519,12 @@ func (b *modelBuilder) resolveWire(name string, visited []string) (outRef, error
 func (b *modelBuilder) source(e expr, baseID string, visited []string) (outRef, error) {
 	switch x := e.(type) {
 	case litExpr:
-		id := "k:" + strconv.Itoa(b.litSeq)
-		b.litSeq++
+		id := baseID
+		name := strings.TrimPrefix(baseID, "b:w.")
+		if _, declared := b.nl.wires[name]; name == baseID || !declared {
+			id = "k:" + strconv.Itoa(b.litSeq)
+			b.litSeq++
+		}
 		// Src.Text is the literal AS WRITTEN (sliced from the source, e.g.
 		// TIME#5s), not the canonical label — editors verify and replace the
 		// real bytes.
@@ -821,7 +831,7 @@ func (b *modelBuilder) splitByNetwork(comp map[string]int) {
 	}
 	kept := b.m.Nodes[:0]
 	for _, n := range b.m.Nodes {
-		if n.Kind == "input" && !used[n.ID] {
+		if n.Kind == "input" && n.Wire == "" && !used[n.ID] {
 			delete(b.nodes, n.ID)
 			continue
 		}
