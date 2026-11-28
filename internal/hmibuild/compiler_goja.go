@@ -5,6 +5,7 @@ package hmibuild
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"sync"
@@ -26,6 +27,7 @@ type engine struct {
 	vm      *goja.Runtime
 	compile goja.Callable
 	module  goja.Callable
+	parse   goja.Callable
 }
 
 func newCompiler(script string) (*compiler, error) {
@@ -62,10 +64,24 @@ func newEngine(script string) (*engine, error) {
 	o := sc.ToObject(vm)
 	compile, ok1 := goja.AssertFunction(o.Get("compile"))
 	module, ok2 := goja.AssertFunction(o.Get("compileModule"))
-	if !ok1 || !ok2 {
-		return nil, fmt.Errorf("starting the Svelte compiler: no compile/compileModule")
+	parse, ok3 := goja.AssertFunction(o.Get("parse"))
+	if !ok1 || !ok2 || !ok3 {
+		return nil, fmt.Errorf("starting the Svelte compiler: no compile/compileModule/parse")
 	}
-	return &engine{vm: vm, compile: compile, module: module}, nil
+	return &engine{vm: vm, compile: compile, module: module, parse: parse}, nil
+}
+
+func (c *compiler) parse(source, filename string) (json.RawMessage, error) {
+	e := <-c.pool
+	defer func() { c.pool <- e }()
+	opts := e.vm.NewObject()
+	_ = opts.Set("filename", filename)
+	_ = opts.Set("modern", true)
+	tree, err := e.parse(goja.Undefined(), e.vm.ToValue(source), opts)
+	if err != nil {
+		return nil, compileError(e.vm, err)
+	}
+	return json.Marshal(tree.Export())
 }
 
 // Compile compiles a component (module=false) or a runes module

@@ -73,12 +73,12 @@ func TestMimicRejectsChangedControlBehavior(t *testing.T) {
 	const prefix = `{"canvas":{"width":800,"height":480},"equipment":[{"id":"cmd","x":20,"y":20,`
 	tests := []struct{ input, want string }{
 		{`"component":"CommandButton","props":{"tag":"Run"}}]}`, "component cannot be exported"},
-		{`"component":"WriteToggle","props":{"tag":"Run","readonly":true},"bind":{"value":"Run"}}]}`, "read-only"},
+		{`"component":"WriteToggle","props":{"tag":"Run","alarm":true},"bind":{"value":"Run"}}]}`, "alarm"},
 		{`"component":"WriteToggle","props":{"tag":"Run"},"bind":{"value":"Readback"}}]}`, "same tag"},
 		{`"component":"WriteToggle","props":{"tag":"Run"},"bind":{"value":"Run"}}]}`, "explicit NB bit address"},
 	}
 	for _, test := range tests {
-		_, err := convertMimic([]byte(prefix+test.input), "test", nil)
+		_, err := convertMimicScreen([]byte(prefix+test.input), "test", nil, mimicExportContext{})
 		if err == nil || !strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), `"cmd"`) {
 			t.Errorf("got %v, want equipment id and %q", err, test.want)
 		}

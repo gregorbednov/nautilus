@@ -35,12 +35,13 @@ type Navigation struct {
 
 type Object interface{ offlineObject() }
 
-func (Text) offlineObject()        {}
-func (Navigation) offlineObject()  {}
-func (NumberInput) offlineObject() {}
-func (BitControl) offlineObject()  {}
-func (Primitive) offlineObject()   {}
-func (Bitmap) offlineObject()      {}
+func (Text) offlineObject()          {}
+func (Navigation) offlineObject()    {}
+func (NumberInput) offlineObject()   {}
+func (NumberDisplay) offlineObject() {}
+func (BitControl) offlineObject()    {}
+func (Primitive) offlineObject()     {}
+func (Bitmap) offlineObject()        {}
 
 type OfflineScreen struct {
 	ID      int
@@ -52,6 +53,7 @@ type OfflineScreen struct {
 func (pkg *Package) BuildOffline(screens []OfflineScreen) ([]byte, error) {
 	declared := make(map[int]OfflineScreen, len(screens))
 	screenCount := len(pkg.Screens)
+	usesNumberDisplay := false
 	for _, screen := range screens {
 		if screen.ID < 0 || (screen.ID > 0 && screen.ID < 10) || screen.ID > maxUserScreenID {
 			return nil, fmt.Errorf("screen %d: expected a user screen ID (0 or 10 through %d)", screen.ID, maxUserScreenID)
@@ -61,9 +63,22 @@ func (pkg *Package) BuildOffline(screens []OfflineScreen) ([]byte, error) {
 		}
 		declared[screen.ID] = screen
 		screenCount = max(screenCount, screen.ID+1)
+		for _, object := range screen.Objects {
+			if _, ok := object.(NumberDisplay); ok {
+				usesNumberDisplay = true
+				break
+			}
+		}
 	}
 	if _, exists := declared[0]; !exists {
 		return nil, fmt.Errorf("screen 0: missing start screen")
+	}
+	if usesNumberDisplay {
+		var err error
+		pkg, err = pkg.withNumberDisplayFont(screens)
+		if err != nil {
+			return nil, err
+		}
 	}
 	reference := pkg.data[pkg.hmi:pkg.hmiEnd]
 	if screenCount > len(pkg.Screens) {
@@ -157,7 +172,7 @@ func (pkg *Package) encodeScreen(reference []byte, screen OfflineScreen, declare
 func (pkg *Package) encodeObject(screen Screen, offset int, object Object, declared map[int]OfflineScreen, reference []byte, pool *artworkPool) (uint32, []byte, error) {
 	switch obj := object.(type) {
 	case Text:
-		record, err := encodeText(screen, obj)
+		record, err := encodeText(screen, obj, max(1, pkg.textFontID[obj.Value]))
 		return textComponent, record, err
 	case Navigation:
 		if _, exists := declared[obj.Target]; !exists {
@@ -168,6 +183,9 @@ func (pkg *Package) encodeObject(screen Screen, offset int, object Object, decla
 	case NumberInput:
 		record, err := encodeNumberInput(pkg, reference, screen, offset, obj)
 		return numberInputComponent, record, err
+	case NumberDisplay:
+		record, err := pkg.encodeNumberDisplay(screen, offset, obj)
+		return numberDisplayComponent, record, err
 	case BitControl:
 		return encodeBitControl(pkg, reference, screen, offset, obj, pool)
 	case Primitive:
@@ -180,7 +198,7 @@ func (pkg *Package) encodeObject(screen Screen, offset int, object Object, decla
 	}
 }
 
-func encodeText(screen Screen, text Text) ([]byte, error) {
+func encodeText(screen Screen, text Text, fontID byte) ([]byte, error) {
 	glyphs, err := textGlyphs(screen.Width, screen.Height, text)
 	if err != nil {
 		return nil, err
@@ -191,7 +209,7 @@ func encodeText(screen Screen, text Text) ([]byte, error) {
 	little.PutUint16(record[16:], uint16(text.Width-1))
 	little.PutUint16(record[18:], uint16(text.Height-1))
 	little.PutUint16(record[20:], rgb565(text.RGB))
-	record[23] = 1 // Left-aligned plain vector font.
+	record[23] = fontID
 	little.PutUint16(record[24:], uint16(text.Size))
 	little.PutUint32(record[28:], uint32(len(glyphs)))
 	putGlyphs(record[32:], glyphs)

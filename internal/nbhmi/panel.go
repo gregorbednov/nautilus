@@ -101,6 +101,33 @@ func panelObject(project fs.FS, p part) (nbpanel.Object, error) {
 			X: p.Bounds.X, Y: p.Bounds.Y, Width: p.Bounds.W, Height: p.Bounds.H,
 			Target: *p.Target, Label: caption,
 		}
+	case "Number Display":
+		if !panelRegister(p.Read, "LW", 1) || p.Write != nil || p.Keyboard != nil {
+			return result, fmt.Errorf("expected a one-word LW read binding without a write address or keyboard")
+		}
+		format := p.Meta["numberFormat"]
+		if (format != "0" && format != "1") || len(p.Parameters) != 3 || len(p.Labels) != 1 || p.LabelBox != nil {
+			return result, fmt.Errorf("expected a signed or unsigned fixed-point format with one font")
+		}
+		low, high := 0, 65535
+		if format == "0" {
+			low, high = -32768, 32767
+		}
+		if p.Parameters[0] != low || p.Parameters[1] != high {
+			return result, fmt.Errorf("expected the full range %d to %d for the selected format", low, high)
+		}
+		font := p.Labels[0]
+		if font.Align != 0 || font.Bold || font.Text != "" {
+			return result, fmt.Errorf("expected a plain left-aligned number font")
+		}
+		rgb, err := panelColor(font.Color)
+		if err != nil {
+			return result, err
+		}
+		result = nbpanel.NumberDisplay{
+			X: p.Bounds.X, Y: p.Bounds.Y, Width: p.Bounds.W, Height: p.Bounds.H,
+			Word: p.Read.Index, FontSize: font.Size, Decimals: p.Parameters[2], RGB: rgb, Signed: format == "0",
+		}
 	case "Number Input":
 		if p.Keyboard != nil && *p.Keyboard != 3 {
 			return result, fmt.Errorf("expected the stock numeric keyboard in window 3")

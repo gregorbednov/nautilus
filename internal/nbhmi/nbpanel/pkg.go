@@ -24,12 +24,14 @@ var digestSource = [md5.Size]int{3, 29, 19, 61, 37, 52, 43, 37, 12, 24, 8, 55, 6
 var digestDestination = [md5.Size]int{2, 16, 25, 11, 32, 14, 48, 57, 9, 62, 13, 22, 44, 33, 10, 60}
 
 type Package struct {
-	ModelID uint16
-	Screens []Screen
-	data    []byte
-	project int
-	hmi     int
-	hmiEnd  int
+	ModelID      uint16
+	Screens      []Screen
+	data         []byte
+	project      int
+	hmi          int
+	hmiEnd       int
+	numberFontID byte // Set only in the copy used to build numeric displays.
+	textFontID   map[string]byte
 }
 
 // ReadPackage reads the one-terminal PKGEXT 3 layout produced for NB10W.

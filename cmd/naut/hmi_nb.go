@@ -19,21 +19,33 @@ func runHMIExportNB(args []string) int {
 	flags := flag.NewFlagSet("naut hmi export-nb", flag.ContinueOnError)
 	out := flags.String("out", "", "new output directory for the NB screen model")
 	bindings := flags.String("bindings", "", "JSON mapping from Nautilus tags to NB bit addresses")
+	app := flags.String("app", "", "Svelte HMI application directory")
+	var static []string
+	flags.Func("static-element", "allow a decorative approximation for source#id (repeatable)", func(value string) error {
+		static = append(static, value)
+		return nil
+	})
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: naut hmi export-nb --out dir [--bindings tags.json] screen.mimic.json")
+		fmt.Fprintln(os.Stderr, "usage: naut hmi export-nb --out dir [--bindings tags.json] [--app hmi] [--static-element source#id] screen [...]")
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return 0
 	} else if err != nil {
 		return 2
 	}
-	if *out == "" || flags.NArg() != 1 || !strings.HasSuffix(strings.ToLower(flags.Arg(0)), ".mimic.json") {
+	if *out == "" || flags.NArg() == 0 {
 		flags.Usage()
 		return 2
 	}
-	if err := nbhmi.ExportMimic(flags.Arg(0), *bindings, *out); err != nil {
+	report, err := nbhmi.ExportMimics(nbhmi.MimicExport{
+		Sources: flags.Args(), Destination: *out, Bindings: *bindings, App: *app, StaticElements: static,
+	})
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "naut hmi export-nb:", err)
 		return 1
+	}
+	for _, warning := range report {
+		fmt.Fprintln(os.Stderr, "naut hmi export-nb: warning:", warning)
 	}
 	fmt.Printf("exported NB screen model to %s\n", filepath.Join(*out, "hmi", filepath.FromSlash(nbhmi.ModelPath)))
 	return 0

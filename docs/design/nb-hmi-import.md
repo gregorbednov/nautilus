@@ -224,34 +224,98 @@ and
 
 ### Export a screen from the Mimic Editor
 
-Keep the `*.mimic.json` file as the source edited in VS Code. Export it to
-a new directory. Nautilus writes one screen with ID 0 to
-`hmi/src/lib/nb-hmi.json` and fits the canvas into 800×480 with its
-proportions preserved.
+Edit the `*.mimic.json` files in VS Code and export to a new directory.
+The first file becomes screen 0 and subsequent files receive IDs 10,
+11, and so on. Each canvas is fitted into 800×480 with its proportions
+preserved. Export writes `hmi/src/lib/nb-hmi.json` for `nb-build`.
 
-The exporter supports static labels, static pipes with explicit points and
-direct or orthogonal routing, `Pump` running indicators, and `WriteToggle`.
-A pump is drawn as a marker with its caption. A running binding makes the
-marker an NB bit lamp. A toggle becomes an NB switch and must use the same
-tag in `props.tag` and `bind.value`. The panel uses its own lamp and switch
-graphics from the reference package.
+- Labels accept optional `fontSize` in source canvas pixels and
+  `color` in `#RRGGBB` for the NB output. The rendered size must fit
+  within 8–64 panel pixels.
+- Pipes accept explicit points, `direct` or `orthogonal` routing, built-in
+  pump ports and normalized custom ports. A pipe with `flowing` or
+  `rate` can be drawn as a static line with a per-element opt-in, such
+  as `--static-element screens/main.mimic.json#inlet`. The command reports
+  each approximation.
+- `Pump` with a running binding and `WriteToggle` with `readonly: true`
+  use a bit lamp and caption. A writable `WriteToggle` uses an NB switch
+  and requires the same tag in `props.tag` and `bind.value`. Set both
+  `offColor` and `onColor` to `#RRGGBB` to generate the two state graphics.
+- An optional `links` array describes NB navigation. Each link has
+  `label`, `to`, `x`, `y`, `width` and `height`. Use `/` for the first
+  mimic and `/<basename>` for later ones. The destination must be part
+  of the same export.
 
-For live bindings, save a JSON object such as
-`{"PumpRunning":"CIO1.03","Enable":"LB20"}` in `tags.json`. Use the actual
-addresses for your project. A CIO binding uses the FINS/UDP PLC from the
-reference package. For a screen composed of static elements, omit
-`--bindings`.
+Provide the tag map in `--bindings`. Existing strings such as
+`"Enable":"LB20"` continue to work for bits. A typed entry defaults
+to read access. Use `"PumpRunning":{"address":"CIO1.03","type":"bool"}`
+for an indicator. CIO uses the FINS/UDP device from the reference
+package. A static screen can omit `--bindings`.
+
+A label with `bind` exports a read-only Number Display for a one-word local
+`LW` tag of type `i16` or `u16`. Optional `text` and `unit` appear in separate
+native text objects on either side of the number. The panel reserves space
+for the full numeric range. The builder reuses compatible reference fonts
+or embeds Go Regular if the reference lacks glyphs for the number or captions.
+Match the label's `decimals` to the binding's fixed-point scale (0–3).
+Mimic defaults to one decimal place, so set `decimals: 0` for integers.
+
+```json
+{"text":"Текущий этаж:","x":40,"y":60,"bind":"Floor","decimals":0,"fontSize":20,"color":"#80ff80"}
+```
+
+Add `"Floor":{"address":"LW20","type":"i16"}` to `tags.json`.
+This reads panel-local memory. Another part of the panel project supplies
+the value in `LW20`.
+
+In the NB10W offline simulator, the Nautilus package rendered the Cyrillic
+captions and the decimal unit. Clicking the number display left it on
+screen. Entering `12.3` into a separate test input updated the display from
+`0.0` to `12.3` through the shared local word `LW22`.
+
+`SetpointGroup` supports two-word local LW values. For each item, provide
+explicit `min` and `max`, and match `decimals` to the binding's fixed-point
+scale. For example, use
+`"Limit":{"address":"LW20","type":"u32","access":"readwrite","decimals":1}`
+and item limits `0.5` and `99.9`. The scaled limits must fit in four digits.
+The reference package must supply a compatible Number Input graphic
+and the standard numeric keyboard on screen 3.
 
 ```sh
-naut hmi export-nb --bindings tags.json --out panel-hmi screens/pumps.mimic.json
+naut hmi export-nb --bindings tags.json --out panel-hmi screens/main.mimic.json screens/manual.mimic.json
 naut hmi nb-build --offline --reference newhmi.pkg --out panel-test.pkg panel-hmi
 naut hmi nb-inspect panel-test.pkg
 ```
 
-The export reports the source element when it encounters an unsupported
-component or behavior. Examples include a momentary `CommandButton`, a
-read-only or inverted toggle, a live numeric label, and pipes with live
-bindings or port anchors.
+### Export parts of a Svelte page
+
+Pass `--app hmi` and the static `+page.svelte` files under `hmi/src/routes`.
+The exporter uses the literal routes from that directory. Mimic and
+Svelte files can be passed together in the same export. Mark one top-level
+container with `data-nb-screen` and wrap each element in
+`data-nb-box="x,y,w,h"`, with dimensions in panel pixels.
+
+```svelte
+<main data-nb-screen="Main">
+  <div data-nb-box="20,20,400,60">
+    <h1 data-nb-font-size="26" data-nb-color="#f0d080">Main screen</h1>
+  </div>
+  <div data-nb-box="20,100,200,50">
+    <a href="/manual">Manual mode</a>
+  </div>
+</main>
+```
+
+A box accepts literal text, a link to an exported page, a local
+`<img src="/…">` from the app's `static` directory, or a kit `<Mimic>`
+whose `doc` is a relative file import. Embedded mimics can contain
+read-only bit and numeric indicators. The exporter parses the Svelte source
+without running its JavaScript or applying its browser layout.
+
+Unsupported functionality is reported with the source element. This
+currently includes numeric labels bound directly to PLC words, timed impulses,
+inverted or flashing toggles, native meters and trends, and interactive or
+computed elements inside a Svelte export block.
 
 ### Build and deploy a first project over Ethernet
 

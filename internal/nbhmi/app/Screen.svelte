@@ -29,6 +29,10 @@
 	}
 
 	function text(p: Part, selected: number): string {
+		if (p.kind === 'Number Display') {
+			const word = Number(read(p.read)) & 0xffff;
+			return displayNumber(p, p.meta?.numberFormat === '0' ? (word << 16) >> 16 : word);
+		}
 		if (p.kind === 'Text Input' || p.kind === 'Text Display' || p.kind === 'Number Input') {
 			const value = read(p.read);
 			if (p.kind !== 'Number Input') return value === 0 ? '' : String(value);

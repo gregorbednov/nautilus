@@ -5,6 +5,7 @@ package hmibuild
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"syscall/js"
@@ -19,6 +20,7 @@ type compiler struct {
 	mu      sync.Mutex
 	compile js.Value
 	module  js.Value
+	parser  js.Value
 	memo    sync.Map
 }
 
@@ -33,7 +35,19 @@ func newCompiler(script string) (c *compiler, err error) {
 	if sc.Type() != js.TypeObject {
 		return nil, fmt.Errorf("starting the Svelte compiler: svelte-compiler.js defines no svelteCompiler")
 	}
-	return &compiler{compile: sc.Get("compile"), module: sc.Get("compileModule")}, nil
+	return &compiler{compile: sc.Get("compile"), module: sc.Get("compileModule"), parser: sc.Get("parse")}, nil
+}
+
+func (c *compiler) parse(source, filename string) (out json.RawMessage, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = jsCompileError(r)
+		}
+	}()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tree := c.parser.Invoke(source, js.ValueOf(map[string]any{"filename": filename, "modern": true}))
+	return json.RawMessage(js.Global().Get("JSON").Call("stringify", tree).String()), nil
 }
 
 func (c *compiler) Compile(src, filename string, module bool) (out compiled, err error) {

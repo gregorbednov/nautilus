@@ -7,10 +7,12 @@ const (
 	numberRecordSize     = 252
 	numberShapeAt        = 180
 	numberShapeEnd       = 244
-	localWordLimit       = 9000 // The system registers start here.
 	numberFormat         = 1
 	numberDigits         = 4
 )
+
+// LocalWordLimit is the first system local word.
+const LocalWordLimit = 9000
 
 type NumberInput struct {
 	X, Y, Width, Height int
@@ -24,8 +26,8 @@ func encodeNumberInput(pkg *Package, reference []byte, screen Screen, offset int
 		input.Width < 120 || input.Height < 50 {
 		return nil, fmt.Errorf("number input requires at least 120×50 pixels inside the screen")
 	}
-	if input.Word < 0 || input.Word >= localWordLimit-1 {
-		return nil, fmt.Errorf("number input needs two consecutive user LW registers below LW%d", localWordLimit)
+	if input.Word < 0 || input.Word >= LocalWordLimit-1 {
+		return nil, fmt.Errorf("number input needs two consecutive user LW registers below LW%d", LocalWordLimit)
 	}
 	if input.Min < 0 || input.Min > input.Max || input.Max > 9999 || input.Decimals < 0 || input.Decimals >= numberDigits {
 		return nil, fmt.Errorf("expected literal limits from 0 to 9999 and zero to three decimal places")
@@ -46,8 +48,8 @@ func encodeNumberInput(pkg *Package, reference []byte, screen Screen, offset int
 	record := make([]byte, numberRecordSize)
 	putBounds(record, input.X, input.Y, input.Width, input.Height)
 	// Address descriptors at 8 and 160 select the same local two-word value.
-	putLocalWord(record[8:], input.Word)
-	putLocalWord(record[160:], input.Word)
+	putLocalWord(record[8:], input.Word, 2)
+	putLocalWord(record[160:], input.Word, 2)
 	copy(record[28:32], shape[28:32])
 	// Stock font, keyboard placement, limit colors and disabled indirect limit.
 	for _, field := range []struct {
@@ -68,7 +70,7 @@ func encodeNumberInput(pkg *Package, reference []byte, screen Screen, offset int
 	little.PutUint32(record[72:], uint32(input.Max))
 	little.PutUint32(record[76:], uint32(input.Min))
 	little.PutUint32(record[80:], 9999)
-	putLocalWord(record[100:], 0) // Placeholder for the disabled indirect limit.
+	putLocalWord(record[100:], 0, 2) // Placeholder for the disabled indirect limit.
 	little.PutUint32(record[148:], uint32(offset+numberShapeAt))
 	little.PutUint32(record[152:], uint32(offset+numberShapeEnd))
 	copy(record[numberShapeAt:numberShapeEnd], shape[numberShapeAt:numberShapeEnd])
@@ -78,11 +80,11 @@ func encodeNumberInput(pkg *Package, reference []byte, screen Screen, offset int
 	return record, nil
 }
 
-func putLocalWord(record []byte, word int) {
+func putLocalWord(record []byte, word, count int) {
 	little.PutUint32(record, 0x02000000)
 	little.PutUint32(record[4:], 0xff02)
 	little.PutUint32(record[8:], uint32(word))
-	little.PutUint32(record[12:], 0x01000002)
+	little.PutUint32(record[12:], 0x01000000|uint32(count))
 }
 
 func numberInputShape(pkg *Package, image []byte) ([]byte, error) {
