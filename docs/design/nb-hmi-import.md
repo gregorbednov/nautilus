@@ -402,9 +402,8 @@ before replacing them.
 The stock NBDownload client and Nautilus completed the same transfer
 against a loopback receiver. The command sequence and the bytes of all
 11 transferred resources matched. The project integrity frames carried
-the same digest in different padding. The physical NB10W-TW01B answered
-the native read-only version query. Physical project playback below
-was verified after transfer with the Omron client.
+the same digest in different padding. The hardware test below verified a
+complete transfer and restore through Nautilus on an NB10W-TW01B.
 
 ### Supported project model
 
@@ -618,3 +617,21 @@ that the second screen shows the same value. Cancel the next toggle and
 check that no write was logged. Confirm a final toggle to restore the
 starting value, then verify the restored state and the unchanged neighboring
 bit. Restore the original user project after the trial.
+
+### Native Ethernet transfer and restore on the stand
+
+On 29 November 2026, `naut hmi nb-download` transferred a test package to
+the same NB10W-TW01B. The start screen had two local Number Displays and a
+read-only CIO lamp connected to the PC emulator. The test and rollback
+packages used the same panel network settings and matching GUI, Comserver
+and Servo versions. The panel acknowledged the transfer, including the
+fourth font used by the numeric labels. The runtime sent 29 successful FINS
+reads to the emulator during the trial. The emulator accepted only read
+commands and received no write requests.
+
+Nautilus then transferred the original `newhmi.pkg`. Its SHA-256 matched the
+package used in the earlier restore. The panel acknowledged the restore,
+answered `nb-probe` again and stopped polling the test emulator. Both
+transfers skipped GUI, Comserver and Servo replacement. The uploader resent
+the existing Ethernet and printer driver files with identical bytes.
+Visual verification of the numeric labels was performed in NBSimulator.
