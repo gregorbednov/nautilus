@@ -147,8 +147,14 @@ claims:
       configmap named after the project with -retain suffix in a cluster; and
       redundancy lease defaults to the project name.
     source: "#retained-state"
-    tests: []
-    note: No test asserts the default names.
+    tests:
+      - go ./internal/project TestRetainAndLeaseNameDefaults
+    note: >-
+      The names are asserted (default and set) where the manifest resolves
+      them. The lease name applies in the Kubernetes Lease mode only; with
+      peers: the lease is a time. Which of the file or the ConfigMap is used
+      in a cluster is chosen in cmd/naut/runcmd.go and is not asserted.
+    partial: true
 
   - id: RED-013
     claim: >-
@@ -190,8 +196,8 @@ claims:
     claim: >-
       Failover takes at most 4 s worst case, and a standby ticks every 1 s.
     source: "#redundancy"
-    tests: []
-    note: Leader tests use a shortened lease duration with a synthetic clock; the 4 s bound and 1 s tick defaults are not asserted.
+    tests:
+      - go ./leader TestDefaultLeaseIs4sAndReplicasTickEvery1s
 
   - id: RED-039
     claim: >-
@@ -388,8 +394,8 @@ claims:
   - id: RED-020
     claim: On takeover the scan clock is zeroed so the first dt is one scan, not the time spent standing by.
     source: "#redundancy"
-    tests: []
-    note: No test asserts the first dt after a takeover.
+    tests:
+      - go ./runtime TestFirstDtAfterTakeoverIsOneScan
 
   - id: RED-021
     claim: >-
@@ -423,27 +429,33 @@ claims:
 
   - id: RED-037
     claim: >-
-      Without `redundancy:`, naut run still gates the Modbus, EtherNet/IP
-      and OPC UA client drivers on live scans, on the same timing as a
-      standalone replica, so a hung scan stops their own output traffic (a
-      Modbus rewrite: keep-alive). A healthy project sees no difference:
-      the gate is open from the start and the runtime is not coordinated
-      (no takeover, forces kept). The groov EPIC driver and a Sparkplug
-      host take no gate there: without redundancy, a hung scan does not
-      stop a groov EPIC's driver from polling the unit, so its polls keep
-      the unit's communication watchdog fed and the outputs hold their
-      last command.
+      Without `redundancy:`, naut run still gates the drivers whose gate is
+      only a gate (io.PlainGated: Modbus, EtherNet/IP, OPC UA client, groov
+      EPIC, PLCnext, a Sparkplug host, a PROFINET device, Redfish and
+      SNMP) on live
+      scans, on the same timing as a standalone replica, so a hung scan
+      stops their own output traffic (a Modbus rewrite: keep-alive) and
+      their queued commands (a Redfish reset or an SNMP SET waiting for a
+      slow device, #938). A healthy project sees no difference: the gate
+      is open from the start and the runtime is not coordinated (no
+      takeover, forces kept).
     source: "#redundancy"
     tests:
       - go ./cmd/naut TestNoRedundancyAHungScanStopsTheRewriteKeepAlive
       - go ./io TestSetPlainGateReachesOnlyPlainGatedChildren
+      - go ./hw TestBasePlainGateHoldsAQueuedCommand
       - go ./leader TestNewLocalIsOpenFromTheStart
     partial: true
     note: >-
       The naut test wires gateOnLiveScans (what runProject calls) on a real
       Modbus driver against the in-process slave, with a 200 ms gate lease
-      and a read that blocks the scan. EtherNet/IP and OPC UA client are
-      gated through the same io.PlainGated marker and not run here. That a
+      and a read that blocks the scan. The other drivers are gated
+      through the same io.PlainGated marker and not run here. The driver
+      conformance suite's C5 (internal/driverconformance) checks that each
+      driver it covers takes the gate (all of these but the OPC UA client
+      and the PROFINET device); the hw test checks that a closed plain gate
+      holds a command queued before it closed, and that the first change
+      after it reopens goes out. That a
       healthy project's driver behaviour is unchanged rests on those
       drivers treating an open gate as no gate (their own gate tests).
 
@@ -486,8 +498,9 @@ claims:
       Identity in /api/cluster comes from POD_NAME and the proxy target from
       POD_IP.
     source: "#redundancy"
-    tests: []
-    note: No test sets POD_NAME or POD_IP.
+    tests:
+      - go ./cmd/naut TestClusterIdentityComesFromPodNameAndPodIP
+      - go ./cmd/naut TestNoPodIPMeansNoProxyTarget
 
   - id: RED-026
     claim: >-
@@ -708,3 +721,57 @@ claims:
       two boxes may answer ARP for it meanwhile; that window is documented
       and not measured here (it needs the container tier). Field writes stay
       fenced by the gate in that window.
+
+  - id: RED-045
+    claim: >-
+      A pair's operator-intent log compacts once all three members run a
+      release that compacts, and the first compaction waits 7 days counted
+      from the first time all three run it: a staggered upgrade gets its 7
+      days from the last member, and a leader whose clock is behind cannot
+      shorten them.
+    source: "#the-log-stays-small-compaction"
+    tests:
+      - go ./cmd/naut TestPairCompactionIsOnInThisBuild
+      - go ./oplog TestTheFirstCompactionWaitsSevenDaysFromTheSwitchOn
+      - go ./oplog TestAStaggeredUpgradeGetsSevenDaysFromTheLastMember
+      - go ./oplog TestABehindClockLeaderCannotShortenTheWait
+      - go ./oplog TestAnEntryFromAClockAheadDoesNotStallTheFirstCompaction
+    note: >-
+      The pair-level run through a committed compaction (the substitutes,
+      the alarm view, the notes and their export before and after, across
+      restarts and a takeover) is TestPairCompactionKeepsTheOperatorState,
+      behind the oplogtest tag with shortened timings, in its own CI step;
+      it is not cited here because its output is not in the evidence.
+
+  - id: RED-046
+    claim: >-
+      A release from before log compaction refuses a compacted log, and its
+      error shows the fix ("update naut, or export notes and start a new
+      log"); its `naut notes export` still exports every note.
+    source: "#the-log-stays-small-compaction"
+    tests:
+      - go ./oplog TestOldBuildsRefuseACompactedLogAndStillExportItsNotes
+
+  - id: RED-047
+    claim: >-
+      `naut redundancy status` says when a copy's log was compacted
+      ("compacted through seq N"), and says nothing of it before; a build
+      with compaction switched off again still opens and runs a compacted
+      log.
+    source: "#the-log-stays-small-compaction"
+    tests:
+      - go ./cmd/naut TestStatusSaysTheLogWasCompacted
+      - go ./oplog TestARevertedBuildRunsACompactedLog
+      - go ./oplog TestARevertedBuildCarriesOutAPendingCompaction
+
+  - id: RED-048
+    claim: >-
+      A compaction that has waited more than 7 days raises
+      `oplog-compaction-blocked` with the reason, a rolling upgrade raises
+      nothing, a copy short of disk raises `oplog-compaction-disk`, and a
+      refused decision raises `oplog-compaction-refused` asking for a
+      report.
+    source: "#the-log-stays-small-compaction"
+    tests:
+      - go ./cmd/naut TestTheLogCompactionsConditions
+      - go ./oplog TestARollingUpgradeUnderSevenDaysRaisesNothing

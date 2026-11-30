@@ -358,11 +358,14 @@ type Options struct {
 	// Auth with auth.oidc and Users (the pins and sign-outs live beside the
 	// users file); without them it is ignored. OIDCRedirectURL is
 	// auth.oidc.redirect-url: "" derives the redirect URI from a trusted
-	// Host.
+	// Host. OIDCIssuer is auth.oidc.issuer: on a redundant pair a name is
+	// pinned from the other controller's sign-in only when that sign-in's
+	// issuer is this one (#710); "" pins none that way.
 	// The seam's type is internal (internal/oidcseam): not stable Go API
 	// while #708 is open.
 	OIDC            oidcseam.Provider
 	OIDCRedirectURL string
+	OIDCIssuer      string
 
 	// Users is the controller's users file (#708): a personal access token
 	// it holds is a credential acting as "user:<name>", with the grants
@@ -494,6 +497,26 @@ type Options struct {
 	// HTTPStatus() int method, which is how a writer reports a request that
 	// was wrong rather than a device that failed.
 	TagWriter func(name string, value any) error
+
+	// Fronted, when set, stands in for the runtime's own program view on
+	// a server fronting a controller it does not run (`naut siemens
+	// serve`): that runtime runs no program, so it has no locals to stream
+	// and no declared types for /api/meta. Each field left nil falls back
+	// to the runtime's.
+	Fronted *Fronted
+}
+
+// Fronted is the program view of a controller the server fronts but does
+// not run: what naut run would stream and describe for the same project.
+type Fronted struct {
+	// Locals is the program locals as the frame's "locals" carries them:
+	// keyed by the local's bare name, an FB instance or struct as a map of
+	// its members (runtime.AllLocals's shape).
+	Locals func() map[string]any
+	// TagTypes and LocalTypes are the declared types /api/meta reports
+	// (runtime.TagTypes and runtime.LocalTypes's shape).
+	TagTypes   func() map[string]*ir.Type
+	LocalTypes func() map[string]*ir.Type
 }
 
 // DriverStatus is a field driver's or publisher's health, rendered by the
@@ -624,6 +647,7 @@ type Server struct {
 	alarms      *alarm.Engine
 	shelveTimes []time.Duration
 	tagWriter   func(name string, value any) error
+	fronted     Fronted
 	subRules    []SubstituteRule // Options.Substitutes
 	subLog      *SubstituteLog   // Options.SubstituteLog
 	alarmLog    *AlarmLog        // Options.AlarmLog
@@ -687,6 +711,8 @@ type Server struct {
 	oidcFlows    *oidcFlows
 	oidcTickets  *oidcTickets
 	oidcRedirect string
+	oidcIssuer   string
+	oidcPair     bool // a redundant pair's: names are pinned from the log too (#710)
 
 	// unforceAllChecked, when set (tests only), runs between clear-all's
 	// check of the forced tags and its clearing of them.
@@ -802,6 +828,9 @@ func newServer(rt *runtime.Runtime, opts ...Options) *Server {
 		s.alarms = opts[0].Alarms
 		s.shelveTimes = opts[0].AlarmShelveTimes
 		s.tagWriter = opts[0].TagWriter
+		if f := opts[0].Fronted; f != nil {
+			s.fronted = *f
+		}
 		s.subRules = opts[0].Substitutes
 		s.subLog = opts[0].SubstituteLog
 		s.alarmLog = opts[0].AlarmLog
@@ -829,15 +858,7 @@ func newServer(rt *runtime.Runtime, opts ...Options) *Server {
 	// The logs tell this server what they apply that it proposed, so an
 	// "outcome unknown" is resolved on evidence, and an alarm lapse is
 	// journalled (oplog_unknown.go, alarms_oplog.go).
-	if s.subLog != nil {
-		s.subLog.observe(s.unknowns.applied)
-	}
-	if s.alarmLog != nil {
-		s.alarmLog.observe(s.unknowns.applied, s.audit.recordBatch)
-	}
-	if s.notesLog != nil {
-		s.notesLog.observe(s.unknowns.applied)
-	}
+	s.observeLogs()
 	if len(opts) > 0 {
 		s.policy = opts[0].Auth
 		s.proxies = opts[0].TrustedProxies
@@ -857,18 +878,29 @@ func newServer(rt *runtime.Runtime, opts ...Options) *Server {
 				s.sessions = newSessions(s.policy.Session())
 				s.sessions.OnEnd(s.endSessionStreams)
 				if sl := opts[0].SessionLog; sl != nil {
-					sl.bind(s.sessions)
-					sl.OnLocal(s.journalLocalSession)
+					s.bindSessionLog(sl)
 				}
 				s.signin = newSignInGate()
 				if opts[0].OIDC != nil && s.policy.OIDC() {
 					s.oidc, s.oidcFlows, s.oidcTickets, s.oidcRedirect = opts[0].OIDC, newOIDCFlows(), newOIDCTickets(), opts[0].OIDCRedirectURL
+					s.oidcIssuer, s.oidcPair = opts[0].OIDCIssuer, opts[0].SessionLog != nil
 				}
 			}
 			u.OnChange(s.journalUsersChange)
 			u.OnHealth(s.journalUsersHealth)
-			// What changed while the controller was stopped.
+			// What changed while the controller was stopped: first, so an
+			// unpin made then ends the replayed sessions before any pins.
 			u.CatchUp()
+			if s.oidcPair {
+				// a pair: pin names from the other controller's sign-ins,
+				// those the log replayed at start first
+				// The log's apply path tells adopted: pinning asks the log
+				// whether it is synced, so it runs apart from that path.
+				adopted := func(se session) { go s.pinFromLog(se) }
+				for _, se := range s.sessions.OnAdopted(adopted) {
+					s.pinFromLog(se)
+				}
+			}
 		}
 	}
 	if unavailable != nil {
@@ -944,7 +976,7 @@ func (s *Server) frame(pats []string) Frame {
 		TS:      now.UnixMilli(),
 		Scans:   stats.Count,
 		Tags:    filterTags(s.tagsFrame(), pats),
-		Locals:  s.rt.AllLocals(),
+		Locals:  s.allLocals(),
 		Scan:    &stats,
 		Quality: filterQuality(qualityJSON(s.rt.Quality()), pats),
 		Drivers: s.driverStatus(now),
@@ -993,12 +1025,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/meta", s.handleMeta)
 	mux.HandleFunc("GET /api/parameters", s.handleParameters)
 	mux.HandleFunc("GET /api/parameters/patch", s.handleParametersPatch)
-	mux.HandleFunc("GET /api/notes", s.handleNotesList)
-	mux.HandleFunc("GET /api/notes/counts", s.handleNotesCounts)
-	mux.HandleFunc("GET /api/notes/{id}", s.handleNoteGet)
-	mux.Handle("POST /api/notes", s.audited("note.add", noteAddTarget, s.handleNoteAdd))
-	mux.Handle("POST /api/notes/{id}/revise", s.audited("note.revise", noteChangeTarget, s.handleNoteRevise))
-	mux.Handle("POST /api/notes/{id}/retract", s.audited("note.retract", noteChangeTarget, s.handleNoteRetract))
+	s.mountNotes(mux)
 	mux.HandleFunc("GET /api/drivers", s.handleDrivers)
 	// Alarms: always registered, 404 when no engine — see server/alarms.go.
 	// Registering them unconditionally is what makes "this controller has
@@ -1033,6 +1060,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sfc/transition", s.audited("sfc.transition", sfcTarget(false), s.handleSFCTransition))
 	mux.HandleFunc("GET /api/cluster", s.handleCluster)
 	mux.HandleFunc("GET /api/audit", s.handleAudit)
+	mux.HandleFunc("GET /api/audit.csv", s.handleAuditCSV)
 	mux.HandleFunc("GET /api/me", s.handleMe)
 	if s.hmi != nil {
 		// The HMI owns "/" (and whatever paths its own build wants under
@@ -1982,8 +2010,8 @@ type metaResponse struct {
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(metaResponse{
-		Tags:         metaTags(s.rt),
-		Locals:       metaLocals(s.rt),
+		Tags:         metaTags(s.rt, s.fronted.TagTypes),
+		Locals:       metaLocals(s.rt, s.fronted.LocalTypes),
 		Inputs:       nonNilStrings(s.rt.Inputs()),
 		Outputs:      nonNilStrings(s.rt.Outputs()),
 		ScanTargetMs: s.rt.Stats().TargetMs,
@@ -2323,7 +2351,7 @@ func (s *Server) frontDoor(w http.ResponseWriter, req writeTagRequest, whole boo
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, runtime.ErrForced):
 		http.Error(w, err.Error(), http.StatusConflict)
-	case errors.Is(err, runtime.ErrSwitching):
+	case errors.Is(err, runtime.ErrSwitching), errors.Is(err, runtime.ErrNotRunning):
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	case whole && errors.Is(err, ir.ErrTypeMismatch):

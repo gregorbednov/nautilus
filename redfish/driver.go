@@ -295,6 +295,12 @@ func (d *Driver) Stop() {
 // ReadInputs returns the latest snapshot (never blocks on a BMC).
 func (d *Driver) ReadInputs() (nio.Values, error) { return d.base.ReadInputs() }
 
+// InputsReady is hw.Base's: every enabled device has had its first poll
+// round, answered or failed (io.InputsReadier, #786).
+func (d *Driver) InputsReady() bool { return d.base.InputsReady() }
+
+var _ nio.InputsReadier = (*Driver)(nil)
+
 // ReadInputsInto refills dst with the latest snapshot.
 func (d *Driver) ReadInputsInto(dst nio.Values) error { return d.base.ReadInputsInto(dst) }
 
@@ -317,8 +323,16 @@ func (d *Driver) OutputNames() []string { return d.base.OutputNames() }
 // ScanClasses maps each class to its "Tag.Member" paths.
 func (d *Driver) ScanClasses() map[string][]string { return d.base.ScanClasses() }
 
-// SetWriteGate installs the leadership gate for commands.
+// SetWriteGate installs the write gate for commands: a pair's leadership,
+// or naut run's liveness gate (PlainWriteGate).
 func (d *Driver) SetWriteGate(g func() bool) { d.base.SetWriteGate(g) }
+
+// PlainWriteGate marks the write gate as only a gate (io.PlainGated,
+// #938): naut run gives it the liveness gate in a project without
+// `redundancy:`, so a hung scan stops queued commands (hw.Base).
+func (d *Driver) PlainWriteGate() { d.base.PlainWriteGate() }
+
+var _ nio.PlainGated = (*Driver)(nil)
 
 // SetSendGate installs a pair's gate with its send budget, read before
 // each command (hw.Base.SetSendGate, design §3.4).

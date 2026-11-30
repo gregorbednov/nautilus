@@ -113,6 +113,28 @@ func (v *scanView) commit() {
 	v.store.mu.Lock()
 	for name, m := range v.dirty {
 		val := v.vals[name]
+		if in := v.store.instanceOf(name); in != nil {
+			// An instance always merges onto the stored value, and its
+			// read-only members keep what the store holds whatever the
+			// program assigned (instance.go).
+			if cur, key, ok := v.store.lookupLocked(name); ok {
+				base := v.store.writeBase(key, cur)
+				if m != nil && !m.all {
+					val = m.merge(base, val)
+				}
+				val = in.stripReadOnly(val, base)
+			}
+			v.store.writeLocked(name, val)
+			// What the program assigned is written in this leadership,
+			// the value it already held included (instance_push.go).
+			v.store.markMaskWrittenLocked(in, m)
+			v.store.keepRefusedLocked(in)
+			if m != nil {
+				m.reset()
+			}
+			delete(v.dirty, name)
+			continue
+		}
 		if m != nil {
 			if !m.all {
 				if cur, key, ok := v.store.lookupLocked(name); ok && (cur.gen > v.snapGen || cur.forced || cur.substituted) {
@@ -179,6 +201,36 @@ func (v *scanView) WriteGlobalMember(name string, val ir.Value, path ir.MemberPa
 		v.dirty[name] = m
 	}
 	m.mark(val, path)
+	return nil
+}
+
+// WriteGlobalInOut is the VM's optional ir.InOutWriter: the copy-back of a
+// VAR_IN_OUT pin bound to a global, with what the block assigned on this
+// call. For a struct instance (instance.go) only those parts are the
+// program's this scan, so a block that only reads the instance commands
+// nothing and an operator's mid-scan write to a member it did not assign
+// survives (docs/design/one-struct-model.md §2.4). Every other global keeps
+// the old rule, the pin's part whole, which is what the VM does for a host
+// without this method (design question 7: plain structs are unchanged).
+func (v *scanView) WriteGlobalInOut(name string, whole ir.Value, base ir.MemberPath, assigned []ir.MemberPath, all bool) error {
+	pinWhole := func() error {
+		if base.Len() == 0 && base.Bits() == 0 {
+			return v.WriteGlobal(name, whole)
+		}
+		return v.WriteGlobalMember(name, whole, base)
+	}
+	if v.store.instanceOf(name) == nil || all {
+		return pinWhole()
+	}
+	for _, p := range assigned {
+		j, ok := base.Join(p)
+		if !ok {
+			return pinWhole()
+		}
+		if err := v.WriteGlobalMember(name, whole, j); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -293,6 +293,11 @@ func (t *Tags) forceGen(addr string, v any, strict, ifFree bool) (uint64, string
 			return 0, "", fmt.Errorf("%s: %w (as %s)", addr, ErrAlreadyForced, f)
 		}
 	}
+	// The lenient force is the acceptance runner's, which sets up a test's
+	// state before any scan: no operator presses through it.
+	if err := t.eventNotRunningErr(addr, v); strict && err != nil {
+		return 0, "", err
+	}
 	if tv.v.Kind == ir.TypeFB {
 		return 0, "", fmt.Errorf("tag %s is a function-block instance — force one of its pins' tags instead", root)
 	}
@@ -354,6 +359,7 @@ func (t *Tags) forceGen(addr string, v any, strict, ifFree bool) (uint64, string
 		}
 	}
 	t.storeLocked(root, tv, fs.apply(fs.actual))
+	t.markForcedLocked(name, v) // a forced command goes out, as a forced output does
 	t.forceRev++
 	return e.gen, name, nil
 }
@@ -400,6 +406,7 @@ func (t *Tags) UnforceAll() int {
 // remaining forces over the actual value, or — with none left — the actual
 // value itself, and the tag leaves the table. Caller holds t.mu.
 func (t *Tags) releaseLocked(root string, fs *forceSet) {
+	t.forceReleasedLocked(root, fs)
 	tv := t.vals[root]
 	if len(fs.entries) == 0 {
 		delete(t.forces, root)

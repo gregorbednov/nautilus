@@ -158,6 +158,9 @@ type StreamStatus struct {
 	// empty before its first. TakeoverCold says why it was cold.
 	Takeover     string `json:"takeover,omitempty"`
 	TakeoverCold string `json:"takeoverCold,omitempty"`
+	// TakeoverCause is why this controller last took the lead: start,
+	// switchover, failback, hand-back or failover (#798 follow-up).
+	TakeoverCause string `json:"takeoverCause,omitempty"`
 	// TakeoverOldestFrameMs is, after a hot takeover, how old the oldest
 	// task's frame was at the install (a fast task's state can be older
 	// than the image by up to the slowest task's period).
@@ -235,6 +238,10 @@ type LogStatus struct {
 	SupersedeTo uint64   `json:"supersedeTo,omitempty"`
 	Superseded  string   `json:"superseded,omitempty"`
 	Forked      []string `json:"forked,omitempty"` // by name
+	// CompactedThrough is the seq this copy's log was compacted through
+	// (#1455; 0: never). From the first compaction on, a build from before
+	// compaction can't open the file: no downgrade past it.
+	CompactedThrough uint64 `json:"compactedThrough,omitempty"`
 }
 
 // LogReplica is one copy of the log: a, b or the witness.
@@ -468,6 +475,10 @@ func newWithClient(c *k8sapi.Client, leaseName, identity, selfAddr string) *Elec
 	}
 }
 
+// tickEvery is how often a replica decides: a quarter of the lease, so 1 s
+// on the 4 s default, whether it leads or stands by.
+func (e *Elector) tickEvery() time.Duration { return e.duration / 4 }
+
 // Run drives the acquire/renew loop until ctx is done.
 func (e *Elector) Run(ctx context.Context) {
 	if e.mode == "standalone" {
@@ -488,7 +499,7 @@ func (e *Elector) Run(ctx context.Context) {
 		}
 	}
 	e.markDecided()
-	tick := time.NewTicker(e.duration / 4)
+	tick := time.NewTicker(e.tickEvery())
 	defer tick.Stop()
 	for {
 		select {
@@ -516,7 +527,7 @@ func (e *Elector) runStandalone(ctx context.Context) {
 		return
 	}
 	e.standaloneTick(time.Now())
-	tick := time.NewTicker(e.duration / 4)
+	tick := time.NewTicker(e.tickEvery())
 	defer tick.Stop()
 	for {
 		select {

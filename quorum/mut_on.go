@@ -410,6 +410,9 @@ var Mutations = []string{
 	"reply_inc_unbound",                 // node: a witness vote reply counts whatever incarnation its certificate names (#710 2b)
 	"witness_ops_any_inc",               // node: a witness answer to a call that is not a vote counts under any incarnation's certificate (#710 2b)
 	"bound_reply_keeps_conn",            // node: a reply refused by its certificate keeps its connection, so a pair's first vote's witness@0 stays (#710 2b)
+	"unbound_refusal_keeps_conn",        // node: a witness refusal under an uncounted certificate keeps its connection, so the refusal is never heard under the right one (#1120)
+	"unbound_close_uncapped",            // node: an unbound witness refusal closes the shared connections on every vote, not once a lease (#1384 review)
+	"unbound_close_on_no_answer",        // node: a witness call with no answer (a timeout) closes the shared connections (#1384 review)
 	"unadopted_reply_heard",             // node: a reply from a witness incarnation the controller has not adopted counts in full (marks, fences, held) (#710 2b, Fable)
 	"witness_refusals_unbound",          // node: a witness refusal or reply under an incarnation the pair does not count raises and clears conditions (#710 2b, Fable)
 	"witness_any_new_key",               // peertls: a commissioned controller pins a new witness incarnation under any key (#710 2b B')
@@ -647,6 +650,151 @@ var Mutations = []string{
 	"save_waits_on_edge",                // runtime: a retain save during a takeover edge's flush wait parks the saver on leadMu, holding the flush's carry (#710 d1e, CI on #1359)
 	"edge_wait_blocks_others",           // runtime: other tasks' ticks queue on leadMu while a takeover edge waits for its step (#710 d1e)
 	"final_waits_interval",              // naut: a final image waits out the stream's interval when its wake came first (#710 d1c bench)
+	"no_reask",                          // quorum: a pending campaign is never asked again, so on a slow disk no campaign hears its grants (#710 lost campaign)
+	"reask_new_term",                    // quorum: a campaign's re-ask asks a new term, which needs a new write at each voter (#710 lost campaign)
+	"reask_lease_from_first_send",       // quorum: a campaign won on a re-ask's grants leases from its first send, so on a slow link its first renewal lands after the lease (#710 lost campaign, sim seeds)
+	"reask_lease_from_last_ask",         // quorum: a campaign's lease runs from its latest ask, though a grant answers an earlier one (#710 lost campaign)
+	"backoff_from_first_send",           // quorum: an unheard campaign backs off from its first send, not its last re-ask (#710 lost campaign, advisor)
+	"reask_declined_stays",              // quorum: a declined re-ask leaves its look in the past, so a driver's timer spins (#710 lost campaign, sim hang)
+	"grant_sent_last_reply",             // quorum: a voter's grant of an earlier ask, landing last, moves the lease's start back (#710 lost campaign, Fable)
+	"reterm_with_majority",              // quorum: a refusal from a voter that promised this leader its term re-terms although the other two still grant it, so on a slow disk the re-term's write can lose the lease (#710, #1120)
+	"own_promise_unchecked",             // quorum: any refusal at the leader's term counts as from a voter that promised it that term, so a standby's voter that promised itself the term is never won back (#710, #1120; F13)
+	"reterm_on_own_promise",             // quorum: a refusal at the leader's term from a voter that promised it that term counts as a promise elsewhere (#710, #1120)
+	"held_promise_answers",              // quorum: a voter answers an ask of a term it promised this boot before that promise's write is durable (#710, #1120, lead check 4)
+	"spark_ungated",                     // naut: the Sparkplug edge node's session runs on every replica, not only the leader (#798)
+	"spark_no_death_on_stepdown",        // naut: a switchover resigns before its edge node session has ended, so the new leader can birth before the old one's NDEATH (#798)
+	"spark_bdseq_clash",                 // sparkplug: a new edge node session's bdSeq may be the peer's last (#798)
+	"spark_publish_after_gate",          // sparkplug: the edge node's publish gate is always open, so a session the gate closed on births, publishes and buffers until its stop (#798)
+	"spark_death_watch_off",             // sparkplug: the edge node does not listen to its own NDEATH topic, so a late will of the old leader's session leaves it offline at a host that ignores bdSeq (#798)
+	"spark_send_uncounted",              // sparkplug: a fenced edge node publish is not counted for a switchover's drain (#798)
+	"spark_gate_unlatched",              // naut: an edge node session's gate opens again in its term after reading closed, so a rebirth caught in the gap leaves the session silent (#798, Fable)
+	"cause_resign_unnoted",              // node: a leadership taken from the peer's RESIGN is not noted as one, so a planned switchover reads as a failover (#798 follow-up)
+	"switch_by_dropped",                 // naut: a switch-ask's by label is not kept, so a failback reads as a switchover (#798 follow-up)
+	"takeover_cause_from_hook",          // naut: a reader takes the takeover cause as the runtime's report hook left it, so the new report reads with the last takeover's cause until the hook runs (#1120)
+	"switch_ask_kept_late",              // naut: the standby keeps a switch-ask's by label only after a reader settled the next takeover's cause, which then misses it (#1120)
+	"spark_step_unfenced",               // naut: a switchover's step-down fences the session only once the supervisor's goroutine gets to it, not during a blocked Start (#798, Fable)
+	"write_timed_from_take",             // node: a voter state write is timed from when the writer takes it, not from the oldest ask: its queue behind a write in flight goes unseen (#1436)
+	"slow_write_at_budget",              // node: a slow voter state write is warned of only past the whole write budget, when the pair may already be unable to elect (#1436)
+	"slow_write_unlimited",              // node: every slow voter state write is warned of, unlimited (#1436)
+	"late_grant_any_miss",               // node: a grant a write released to no waiter counts as late though a re-ask of the same campaign was answered by it (#1436)
+	"leaderless_from_boot",              // node: the no-leader report counts from the start, not from the end of the restart wait (#1436)
+	"leaderless_never_quiet",            // node: the no-leader error is logged where a report of its own already covers it (an uncommissioned controller) (#1436)
+	"cause_cut_as_slow",                 // node: the no-leader cause says a voter that does not answer at all has not confirmed its write, blaming its disk for a cut link (#1436)
+	"own_disk_blamed_always",            // node: the no-leader cause blames this controller's own slow disk though its grant would make no majority (#1436)
+	"driver_drops_unseen",               // node: a campaign reply the driver drops (an unadopted witness incarnation, a fenced state) leaves the no-leader cause saying the voter is silent (#1436)
+	"probe_error_as_info",               // node: the start-up write probe logs a disk too slow for the lease as info, not an error (#1436)
+	"witness_write_by_own_lease",        // node: the witness judges a pair's write times by its own --lease, not the pair's (#1436)
+	"words_stale_at_backoff",            // node: a voter's campaign word goes stale after two leases, so the no-leader cause flips at the look that ends an unheard campaign's back-off (#1436, Fable)
+	"answered_unbound",                  // node: a witness answer under a certificate this controller does not count proves the witness reachable, so the no-leader cause blames its write (#1436, Fable)
+
+	// oplog: one sync per batch of entries (#1455).
+	"batch_not_synced",               // a batch is written but not synced before it is acknowledged
+	"batch_kept_on_sync_failure",     // a batch whose write or sync failed stays in memory, counted by the next answer
+	"catchup_commit_per_page",        // a follower's catch-up commits as each page arrives, splitting a lapse from what it names
+	"leader_catchup_pages_unchecked", // a leader's catch-up takes the chosen copy's later pages without checking it still counts and is unchanged
+	"leader_catchup_term_unchecked",  // a leader's catch-up goes on, and syncs its term, after a newer term was seen between pages
+	"rewrite_failure_kept",           // a replacement whose rewrite failed stays in memory, unlike the file
+	"follower_commit_mid_range",      // a follower commits as far as a request proved, short of the leader's commit, splitting a lapse from what it names (#1466)
+	"have_past_proved",               // a follower answers its last entry as held, past what the request proved: a stale tail counts for a write (#1472)
+	"compact_digest_unchecked",       // a committed compaction is carried out without checking its digest against this copy's log (#1455)
+	"diverged_counts",                // a diverged copy keeps counting, taking and committing (#1455)
+	"diverged_not_reset",             // a diverged controller's next start replays its log instead of moving it aside (#1455)
+	"reset_answers_request",          // the witness, started over by a commit that found it diverged, answers the request as proved (#1455)
+	"compact_floor_ignored",          // a held compaction does not raise the commit floor (#1455)
+	"compact_carrier_lapses",         // a new leader's lapse names a compaction or an entry at or below the commit floor (#1455)
+	"compact_splits_lapse",           // a compaction may end between a lapse and the entries it names (#1455)
+	"compact_page_served",            // a page below the base is served sparse, as if it were the log (#1455)
+	"compact_resend_below_base",      // a resend to a peer behind the base sends the sparse base (#1455)
+	"compact_prev_unmatched",         // replication whose previous entry is below the base is refused as a mismatch (#1455)
+	"compact_accept_below_base",      // entries at or below the base are refused as a conflict (#1455)
+	"compact_lost_rule_off",          // a file put back from before the last compaction opens as the log (#1455)
+	"compact_header_unchecked",       // a header that does not match the file's base is taken as it says (#1455)
+	"compact_gen_unchecked",          // a rewrite overtaken by a log replaced wholesale is renamed in over it (#1455)
+	"compact_precompact_renamed",     // the pre-compaction copy is kept by renaming the live file away (#1455)
+	"compact_disk_unchecked",         // the rewrite goes ahead with too little free disk (#1455)
+	"diverged_at_open_dropped",       // a compaction found not to fit at start is forgotten by the start's own mark (#1455)
+	"compact_over_uncommitted",       // a compaction is proposed while entries (an earlier compaction among them) are uncommitted, so every copy that commits both diverges (#1455)
+	"compact_drops_named_lapse",      // the keep list may keep an entry and drop the lapse that names it (#1455)
+	"witness_diverged_waits",         // the witness that finds at start a compaction its log does not fit waits for a second start to start over (#1455)
+	"rules_advertised_unwired",       // a node with compaction off still advertises a rules version and its clock (#1455)
+	"rules_not_in_409",               // a 409 (a wiped copy's first answer, a gap) does not carry the copy's rules version, so it looks like a build from before and is never refilled (#1455)
+	"install_to_old_build",           // an install is pushed to a copy that advertised no rules version, and resent every heartbeat (#1455)
+	"install_not_pushed",             // a copy behind the base is never sent an install, so the witness (which never pulls) stays empty (#1455)
+	"base_page_from_entries",         // a base page is served from the entries in memory, which stay dense until the file is rewritten, not from the base (#1455)
+	"install_onto_applied",           // an install is taken by a copy that holds committed entries, replacing them under its consumers (#1455)
+	"install_pages_unordered",        // install pages are staged as they come, a duplicate or one out of turn among them (#1455)
+	"install_k_unchecked",            // an installed base is not checked against the compaction that made it (#1455)
+	"install_digest_unchecked",       // an installed base's entries are not checked against its compaction's (seq, term) digest (#1455)
+	"install_k_tail_unchecked",       // the compaction a base came from, met again in the tail, is not checked against that base (#1455)
+	"reask_from_through_off",         // a copy that holds the base's Through, at its term, below its own commit index, is sent to an install instead of reading on from Through (#1455)
+	"compacted_read_fails",           // a read that meets a compacted base fails, so a lost leader counts its compacted peers as silent and a wiped follower never refills (#1455)
+	"install_have_unproved",          // an install page is answered with the copy's last entry, past what it proved, so an old term's suffix counts for a write (#1455)
+	"staging_stale_kept",             // a staging from a term below the one this copy now runs at blocks every other install (#1455)
+	"installed_k_not_kept",           // an installed base whose tail has not come is not served (its K is not kept), so a lost leader counts that copy silent (#1455)
+	"install_refusal_silent",         // a copy behind the base that refuses its install is not named (#1455)
+	"diverged_condition_dropped",     // naut: a diverged controller raises no condition and never restarts itself (#1455)
+	"diverged_restart_loops",         // naut: a diverged controller restarts itself again after a start that moved a diverged log aside (#1455)
+	"diverged_says_vouch",            // naut: a diverged controller's unsynced condition tells a person to vouch (#1455)
+	"blocked_at_once",                // naut: oplog-compaction-blocked is raised as soon as a compaction waits, not after 7 days (#1455)
+	"pair_compaction_off",            // cmd/naut: the pair's operator-intent log has no keep-rules version, so compaction never starts (#1455 2b-2)
+	"witness_compaction_off",         // cmd/naut: the witness's operator-intent log has no keep-rules version, so the leader's gate never holds (#1455 2b-2)
+
+	"leaderless_alarm_one_episode",         // node: the no-leader alarm keeps one episode across spells, so a page queued in one spell may leave in the next (#1436)
+	"leaderless_alarm_second_never_defers", // node: the second-named controller raises the no-leader alarm despite the first's fresh word that it pages it: paged twice (#1436)
+	"leaderless_alarm_stale_word",          // node: the second-named controller defers to the first's no-leader alarm word however old: paged by nobody (#1436)
+	"leaderless_alarm_no_grace",            // node: the second-named controller raises the no-leader alarm at once, before the first's word can come: paged twice (#1436)
+	"leaderless_alarm_unlatched",           // node: a controller drops the no-leader alarm when the first's word comes back, so a flapping link pages again at each hand-off (#1436)
+	"leaderless_alarm_uncommissioned",      // node: an uncommissioned controller (a pair being set up) raises the no-leader alarm (#1436)
+	"leaderless_alarm_reach_any_relay",     // node: one witness reply naming a promise to the peer silences the no-leader alarm, so a duel across a cut link pages nobody (#1436, Fable)
+	"leaderless_alarm_relay_gap_unseen",    // node: the witness's promise to the peer counts as renewed across a gap with no reply, so a duel across a cut link pages nobody (#1436, Fable)
+	"leaderless_word_unbound",              // node: the no-leader alarm word in a hello answer is not bound by its MAC: anyone between the controllers can silence the second's page (#1436)
+	"pair_alarm_none",                      // naut: a pair member builds no no-leader alarm, so a pair with no leader pages nobody (#1436)
+
+	"reask_window_3q",           // quorum: a campaign is asked again only up to three quarters of a lease, so a voter write past 3/4 lease (an SD card, an eMMC) leaves the pair with no leader though the round has an eighth of a lease left (#1436 PR 2)
+	"write_dedup_off",           // node: a re-ask's write of a Seq already on disk is written again: two fsyncs for one promise on a slow card (#1436 PR 2)
+	"handback_undo_unwritten",   // quorum: an undone hand-back keeps the armed write's Seq, so once that write lands the reverted guard never reaches disk and a restart refuses a real hand-back (#1436 PR 2, Fable)
+	"write_dedup_failed_counts", // node: a failed write counts as written, so the re-ask queued behind it is skipped and the promise never reaches disk: the voter grants it nothing, silently (#1436 PR 2, F25)
+
+	// #1455 PR 2b-1: the compaction's decision.
+	"decide_off",                   // oplog: a copy with a keep decision and a rules version never looks for a compaction
+	"decide_no_shrink",             // oplog: an over-size decision is not retried on a smaller range: a year's first compaction never happens
+	"decide_never_wanted",          // oplog: no compaction is ever wanted, however much is older than the margin
+	"blocked_since_now",            // oplog: a wanted compaction's "since" is the time of the look, not the log's: a restart resets the 7 days
+	"blocked_since_unfloored",      // oplog: a log grown before compaction was switched on counts its wait from long ago: every rolling upgrade raises oplog-compaction-blocked
+	"carrier_unmarked",             // oplog: a leader on compaction's rules does not say so in its term's first entry
+	"rules_mark_first_found",       // oplog: blocked-since counts from the first marker found, not the earliest (two leaders in a row each wrote one)
+	"first_compaction_unfloored",   // oplog: the first compaction waits no margin after the all-marker, so a downgrade closes at once (2b-1.9)
+	"all_marker_ignored",           // oplog: the first compaction counts its 7 days from the first leader on the rules, not from when all three ran them (2b-1.9)
+	"all_marker_ungated",           // oplog: the all-marker is written while the gate fails, so a leader with a clock behind dates it back (2b-1.9)
+	"marker_skips_lapses",          // oplog: the rules marker is a bare noop, which commits an earlier term's stale start un-lapsed
+	"decide_transient_blocks",      // oplog: a reason the next look clears by itself (a write in flight) starts the blocked time
+	"decide_clock_spread_ignored",  // oplog: copies whose clocks spread over 5 minutes compact anyway
+	"decide_uncounted_peer",        // oplog: a copy that does not count (unsynced, lost) does not block a compaction
+	"decide_ignores_peer_commit",   // oplog: Through may pass what a copy has committed
+	"decide_base_unchecked",        // oplog: a decision made over another base is proposed
+	"decide_gate_unchecked",        // oplog: the gate is not checked again when the decision is sequenced
+	"base_hook_skipped",            // oplog: a compacted replay does not tell Options.Base, so high-water marks start low
+	"keep_drops_unclaimed",         // server: an entry of a kind no model claims (a newer build's) is dropped
+	"keep_reads_ignored",           // server: a kept entry does not keep the writer of what it read
+	"keep_no_forward_closure",      // server: a kept entry does not keep the later entries that undo it
+	"keep_lapse_split",             // server: a kept entry does not keep the KindLapse naming it
+	"keep_check_refuses",           // server: the check before proposing refuses every decision
+	"keep_undone_shelf_dropped",    // server: an unshelve is dropped while the shelve it undid could still be in a retain store: an unsynced takeover brings the shelf back
+	"view_maybe_dropped",           // runtime: a retry the view did not apply (its request ID's first start was refused by the runtime, which then runs the retry) is dropped by a compaction
+	"compaction_unpaced",           // oplog: the compaction's decision and rewrite run flat out, never resting (#1455 PR 2b-1.5)
+	"rewrite_unpaced",              // oplog: the compaction's file rewrite runs flat out, never resting
+	"keep_unpaced",                 // server: the keep decision's own loops never call CompactInput.Pace
+	"retain_initial_members",       // runtime: an instance's memory: initial members are saved as retained (#1458 slice 6)
+	"retain_load_any_member",       // runtime: a load takes back a saved member whatever its kind now (a command, a reading, memory: initial)
+	"retain_member_type_converted", // runtime: a load converts a saved member whose type changed instead of discarding it
+	"retain_members_not_loaded",    // runtime: a load does not take back the instances' retained members
+	"param_note_every_member",      // runtime: a write to one instance member attributes every member parameter of the instance
+	"param_every_member",           // runtime: a retained member with no literal initial value (a counter) is a parameter
+	"members_not_carried",          // retain: a pair's standby does not keep the leader's retained instance members
+	"writeset_members_from_store",  // runtime: an import's second member of one instance is planned from the store, undoing the first
+	"param_program_member_pending", // runtime: a member parameter the program last changed is pending for the write-back
+	"param_member_failure_aborts",  // cmd/naut: a member's set: edit that does not read back aborts every parameter's write-back
+	"retain_enum_any_value",        // runtime: a retained enumeration member loads by its number whatever the enumeration now is
 }
 
 var mutOn = os.Getenv("QUORUM_MUT")

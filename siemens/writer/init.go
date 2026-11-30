@@ -68,6 +68,12 @@ func initLiteral(v any, typ string) (string, error) {
 		integer = true
 	}
 	if u == "TIME" {
+		switch x := v.(type) {
+		case int:
+			return "T#" + strconv.Itoa(x) + "ms", nil
+		case int64:
+			return "T#" + strconv.FormatInt(x, 10) + "ms", nil
+		}
 		if x, ok := v.(float64); ok {
 			if x != math.Trunc(x) || math.Abs(x) >= 1<<53 {
 				return "", fmt.Errorf("init %v is not a whole number of milliseconds", x)
@@ -82,9 +88,9 @@ func initLiteral(v any, typ string) (string, error) {
 		}
 		return "FALSE", nil
 	case int:
-		return numberLiteral(float64(x), integer, real)
+		return intLiteral(int64(x), integer, real)
 	case int64:
-		return numberLiteral(float64(x), integer, real)
+		return intLiteral(x, integer, real)
 	case float64:
 		return numberLiteral(x, integer, real)
 	case uint64: // above the int64 range: YAML hands it over unconverted
@@ -94,6 +100,16 @@ func initLiteral(v any, typ string) (string, error) {
 		}
 		return s, nil
 	case string:
+		if u == "STRING" {
+			// Before the TIME spellings: 'T#5s' is text in a STRING.
+			if len(x) > maxString {
+				return "", fmt.Errorf("init is %d bytes; TIA's String holds at most %d", len(x), maxString)
+			}
+			if !ascii(x) {
+				return "", fmt.Errorf("init %q: %s", x, gapMessage(gapString, "a STRING with characters outside ASCII", "how TIA stores them is not measured yet"))
+			}
+			return st.QuoteString(x), nil
+		}
 		t := strings.ToUpper(strings.TrimSpace(x))
 		if strings.HasPrefix(t, "T#") || strings.HasPrefix(t, "TIME#") {
 			return strings.TrimSpace(x), nil
@@ -109,6 +125,15 @@ func initLiteral(v any, typ string) (string, error) {
 		return st.QuoteString(x), nil
 	}
 	return "", fmt.Errorf("init %v is not a value the Siemens target can seed", v)
+}
+
+// intLiteral writes an integer init: exactly on an integer type (a float64
+// holds none above 2^53 exactly, #1432), through numberLiteral otherwise.
+func intLiteral(x int64, integer, real bool) (string, error) {
+	if integer {
+		return strconv.FormatInt(x, 10), nil
+	}
+	return numberLiteral(float64(x), integer, real)
 }
 
 func numberLiteral(x float64, integer, real bool) (string, error) {

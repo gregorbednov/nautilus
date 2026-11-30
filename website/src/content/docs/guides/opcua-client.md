@@ -1,16 +1,14 @@
 ---
-title: Reading OPC UA (preview)
+title: Reading OPC UA
 description: Poll an OPC UA server (an Ignition gateway, a PLC's embedded server, a Kepware) from a committed manifest, with per-tag quality, typed writes you opt into per tag, and namespace-safe node ids.
 ---
 
-:::caution[Preview]
-Tested against gopcua's in-process server, open62541, Eclipse Milo,
-Ignition 8.3 and CODESYS Control Win V3 (see
+The driver has been run against gopcua's in-process server, open62541,
+Eclipse Milo, Ignition 8.3 and CODESYS Control Win V3 (see
 [Servers it has been run against](#servers-it-has-been-run-against)), each
-over `Basic256Sha256 / SignAndEncrypt`, and against virtual IO-Link
-masters. It has not yet been run against Ignition 8.1, Kepware or a PLC's
-own embedded server. Try it against your server before you depend on it.
-:::
+over `Basic256Sha256 / SignAndEncrypt`, and against virtual IO-Link masters.
+It has not been run against Ignition 8.1, Kepware or a PLC's own embedded
+server, so try it against your server before you depend on it.
 
 A `driver: {type: opcua-client}` section makes nautilus an OPC UA **client**: it
 polls one server's variables into the tag store. This is the opposite
@@ -185,11 +183,11 @@ Earlier versions took the first value as already sent and never wrote it
 
 Under `redundancy:` only the leader writes, and leadership is checked
 again when queued commands go out, and before each chunk of a large batch:
-a replica that lost it during an outage drops what it queued, and one
+a controller that lost it during an outage drops what it queued, and one
 demoted while a batch is going out sends no more of it, and logs how many
 writes went out and the names of the tags it dropped. When the write gate reopens, every output goes out
 once more with the program's value, changed or not, since another
-replica may have written the nodes in between, and a replica that started
+controller may have written the nodes in between, and a controller that started
 as a standby has no start-up baseline, so its first push as leader
 commands. The driver sees the gate by looking at it, at least once a
 second while connected and on every connect attempt: a flip between two
@@ -201,6 +199,19 @@ its state reset holds its start-up values, and an unchanged value would
 otherwise never be written again. It goes through the write gate, so on a
 pair only the leader sends it. `reassert-on-reconnect: false` turns it
 off, for a server where a repeated write has a side effect.
+
+An **event** command is the exception to both: a BOOL struct-wiring member
+with `event: true` (a reset, a start pulse) is never commanded again on a
+reconnect, and one raised while the session is down is dropped when a
+session is established, never sent late, so a Start pressed while the server could
+not be reached does not fire minutes later. The drop is logged once per
+command per outage, naming it, and counted as `droppedEvents` in the
+driver's status (the metric "late commands dropped"). Press it again once
+the server answers. A release (FALSE) raised while the session is down
+still goes out when it is established, so a node that took the press
+before the session broke is released. A press within one scan of a
+reconnect or of the write gate reopening is taken as the baseline and not
+sent: press again.
 
 ## Security
 

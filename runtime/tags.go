@@ -145,6 +145,21 @@ type Tags struct {
 	pulseOn, pulseSeen bool
 	pulseAt            time.Duration
 	subBusy            atomic.Bool
+	// inst are the instances, by ir.NameKey of the name (instance.go). Set
+	// once in New, read-only after.
+	inst     map[string]*instInfo
+	instList []*instInfo // inst in declaration order, for each delivery
+	// instPush counts the instances' to: and both: leaves (set in New);
+	// pushRev moves whenever their push state does, and pushSeen is the
+	// pushRev the last push looked at (instance_push.go). Under mu.
+	instPush          int
+	pushRev, pushSeen uint64
+	// watch counts the both: leaves in flight or refused, which the scan's
+	// bothTick looks at (instance_push.go). Under mu.
+	watch int
+	// newCmds are the both: leaves the last push handed as new commands
+	// (takeNewCommands). Under mu.
+	newCmds []string
 }
 
 // tagVal is one stored tag: its value and the store generation at which
@@ -167,6 +182,10 @@ type tagVal struct {
 	// releases: the takeover hold's release tag (hold.go). The program
 	// writes it; a write or a force from anyone else is refused.
 	releases bool
+	// computed: an instance's combined companion (InstanceDef.Online), which
+	// the runtime writes after each delivery. An outside write is refused; a
+	// force holds it, as it holds any input, so an alarm on it can be tried.
+	computed bool
 	// held: an output seeded at its type's zero (no init:) that nothing has
 	// written yet. The logic and every reader see the zero; readMany, the
 	// driver push, leaves it out until the first write. See Tags.hold.
@@ -420,7 +439,9 @@ func (t *Tags) TagGeneration(name string) (uint64, bool) {
 // nothing (most of them, most scans) still paid a map assignment of a
 // 100-byte value. Now it is one lock, and an unchanged input costs one map
 // lookup and a comparison.
-func (t *Tags) setMany(names []string, in map[string]any) uint64 {
+// held, when set, is a partial read's held inputs by ir.NameKey: a
+// combined companion over one of them is FALSE (writeOnlineLocked).
+func (t *Tags) setMany(names []string, in map[string]any, held map[string]struct{}) uint64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, name := range names {
@@ -432,7 +453,51 @@ func (t *Tags) setMany(names []string, in map[string]any) uint64 {
 			t.writeLocked(name, iv)
 		}
 	}
+	for _, inst := range t.instList {
+		t.deliverLocked(inst, in)
+	}
+	for _, inst := range t.instList {
+		if len(inst.sets) > 0 {
+			t.writeOnlineLocked(inst, held)
+		}
+	}
 	return t.gen
+}
+
+// instancesOffline writes every instance's combined companions FALSE (its
+// subsets too): the read failed, so whether its connections answer is
+// unknown.
+func (t *Tags) instancesOffline() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, in := range t.instList {
+		for _, s := range in.sets {
+			t.writeLocked(s.Name, ir.BoolVal(false))
+		}
+	}
+}
+
+// writeOnlineLocked writes an instance's combined companions: each TRUE
+// while every connection companion it reads holds TRUE (InstanceDef.Online,
+// InstanceDef.Subsets). Caller holds t.mu, right after a delivery.
+func (t *Tags) writeOnlineLocked(in *instInfo, held map[string]struct{}) {
+	for _, s := range in.sets {
+		all := true
+		for _, c := range s.Of {
+			if held != nil {
+				if _, h := held[ir.NameKey(c)]; h {
+					all = false // its value is the last one read, not news
+					break
+				}
+			}
+			tv, _, ok := t.lookupLocked(c)
+			if !ok || tv.v.Kind != ir.TypeBool || !tv.v.B {
+				all = false
+				break
+			}
+		}
+		t.writeLocked(s.Name, ir.BoolVal(all))
+	}
 }
 
 // readMany fills dst with the named tags' driver-facing values under a
@@ -699,6 +764,16 @@ func (t *Tags) setPathLocked(path string, v any, strict bool) error {
 		return err
 	}
 	t.writeLocked(key, nv)
+	t.markPathWrittenLocked(path, v, strict) // strict: the front door's write
+	if !strict {
+		// A Go write of a refused value is no new command: the member
+		// keeps showing the peer's value, as after a program's commit.
+		if root, _ := ir.SplitAddress(path); t.watch > 0 {
+			if in := t.instanceOf(root); in != nil {
+				t.keepRefusedLocked(in)
+			}
+		}
+	}
 	return nil
 }
 
@@ -790,6 +865,11 @@ func (t *Tags) planFieldLocked(root string, cur ir.Value, path []string, v any, 
 func (t *Tags) ReadPath(path string) (any, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	return t.readPathLocked(path)
+}
+
+// readPathLocked is ReadPath for a caller that holds t.mu.
+func (t *Tags) readPathLocked(path string) (any, bool) {
 	if v, _, ok := t.lookupLocked(path); ok {
 		return plainLeaf(v.v), true
 	}

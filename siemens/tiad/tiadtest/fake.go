@@ -166,6 +166,12 @@ type Fake struct {
 	// found it equal to its newest load (the layout gate's proof).
 	layoutScript  LayoutScript
 	verifiedLoads map[string]verifiedLoad
+	// loadGen counts each CPU's downloads that may have reached it (the
+	// agent's loadGen): an adopt baseline stands only at its count.
+	loadGen map[string]int
+	// routes are the routes registered, "METHOD /pattern" (GET
+	// /v1/test/routes, as tiad-fake's seam).
+	routes []string
 
 	mu        sync.Mutex
 	pins      map[string]tiad.DeviceIdentity // CPU address → device pin
@@ -193,6 +199,14 @@ type session struct {
 	// heldOnline is the address an online call holds the project online
 	// to, "" when offline (the agent's Session.HeldOnline).
 	heldOnline string
+	// untouched: opened, and nothing but compare or export ran
+	// on it since (tiad.UntouchedKeeps); adopted is the adopt baseline an
+	// equal compare of it took (#1347).
+	untouched bool
+	adopted   *fakeAdopt
+	// adoptRefused is why the last compare that asked for an adopt
+	// baseline took none.
+	adoptRefused string
 	// guard is the directory a created project owns, "projects/<name>/".
 	guard   string
 	station *tiad.Station
@@ -628,7 +642,9 @@ func (f *Fake) init() {
 		f.archived = map[string]archivedProject{}
 		f.savedArchives = map[string]savedProject{}
 		f.loadedArchive = map[string]string{}
-		m := http.NewServeMux()
+		mux := http.NewServeMux()
+		m := routeList{mux: mux, f: f}
+		m.HandleFunc("GET /v1/test/routes", f.wrap(f.testRoutes, false))
 		m.HandleFunc("GET /v1/health", f.wrap(f.health, false))
 		m.HandleFunc("GET /v1/probe", f.wrap(f.probe, false))
 		m.HandleFunc("GET /v1/files", f.wrap(f.listFiles, false))
@@ -657,7 +673,7 @@ func (f *Fake) init() {
 		m.HandleFunc("GET /v1/deploys", f.wrap(f.listDeploys, false))
 		m.HandleFunc("POST /v1/deploys/verify", f.wrap(f.verifyDeploy, true))
 		m.HandleFunc("POST /v1/pins/{address}", f.wrap(f.setPin, false))
-		f.mux = m
+		f.mux = mux
 	})
 }
 
@@ -680,6 +696,13 @@ func (f *Fake) wrap(h handler, needsTIA bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		// Every session call UntouchedKeeps does not name touches the
+		// session before it runs, failed or not (#1347).
+		if id := r.PathValue("id"); id != "" && tiad.UntouchedTouches(r.Pattern) {
+			if s, ok := f.sessions[id]; ok {
+				s.untouched = false
+			}
+		}
 		if needsTIA {
 			for _, g := range f.Gates {
 				if g.Blocks() {
@@ -1159,6 +1182,8 @@ func (f *Fake) openSession(r *http.Request) (any, *failure) {
 		}
 		f.openRecords(s.access)
 	}
+	// Opened as saved: nothing has changed it yet (#1347).
+	s.untouched = true
 	// A project an unverified turn-on download saved stays gated.
 	if f.turnOnPending[p] {
 		s.turnOn, s.turnOnTried = true, true
@@ -1857,8 +1882,14 @@ func (f *Fake) download(r *http.Request) (any, *failure) {
 			return nil, fl
 		}
 		run.Layout = tiad.LayoutRecordOf(layoutNow, fakeTIAVersion)
-		// A download to the CPU runs: the verify no longer stands.
+		run.LayoutBaseline = layout.Baseline
+		// A download to the CPU runs: the verify no longer stands, nor
+		// any adopt baseline taken for it.
 		delete(f.verifiedLoads, req.Address)
+		if f.loadGen == nil {
+			f.loadGen = map[string]int{}
+		}
+		f.loadGen[req.Address]++
 	}
 	var acting []string
 	var given string
@@ -2046,8 +2077,13 @@ func (f *Fake) downloadTIA(s *session, req tiad.DownloadRequest, attested *tiad.
 	s.restored = s.archive
 	s.archive = ""
 	s.changed = false
-	// A dry run TIA asks nothing about cannot be cancelled: TIA loads.
+	// A dry run TIA asks nothing about cannot be cancelled: TIA loads,
+	// and every adopt baseline for the CPU goes (#1347).
 	if req.DryRun {
+		if f.loadGen == nil {
+			f.loadGen = map[string]int{}
+		}
+		f.loadGen[req.Address]++
 		return nil, outcomeUnknown("TIA ran the dry run's download without asking a single check, so tiad could not cancel it", nil)
 	}
 	// Success only on evidence: an online compare right after, in the
@@ -2171,6 +2207,10 @@ func (f *Fake) compare(r *http.Request) (any, *failure) {
 	if fl := checkDeviceAttestation(req.DeviceAttestation); fl != nil {
 		return nil, fl
 	}
+	if req.LayoutBaseline {
+		// Asking again drops what an earlier compare took.
+		s.adopted, s.adoptRefused = nil, ""
+	}
 	if f.CompareResult != nil {
 		return *f.CompareResult, nil
 	}
@@ -2197,9 +2237,23 @@ func (f *Fake) compare(r *http.Request) (any, *failure) {
 	}
 	if !s.changed && (f.loaded[addr] == s.id || s.restored != "" && f.loadedArchive[addr] == s.restored) {
 		f.noteCompare(addr, onlinePassword(req.Secrets), loggedOn, true)
-		return tiad.CompareResult{Equal: true, Differences: []tiad.Difference{}, BlindTrust: f.blindTrust, Address: addr}, nil
+		res := tiad.CompareResult{Equal: true, Differences: []tiad.Difference{}, BlindTrust: f.blindTrust, Address: addr}
+		if req.LayoutBaseline {
+			res.LayoutBaseline = f.takeAdoptBaseline(s, addr)
+			s.adoptRefused = res.LayoutBaseline.Why
+		}
+		return res, nil
 	}
-	return tiad.CompareResult{Differences: []tiad.Difference{{Object: name, State: "different"}}, BlindTrust: f.blindTrust, Address: addr}, nil
+	res := tiad.CompareResult{Differences: []tiad.Difference{{Object: name, State: "different"}}, BlindTrust: f.blindTrust, Address: addr}
+	if req.LayoutBaseline {
+		why := f.adoptBaselineRefusal(s)
+		if why == "" {
+			why = "the compare found the project not equal to the CPU"
+		}
+		res.LayoutBaseline = &tiad.AdoptBaselineResult{Why: why}
+		s.adoptRefused = why
+	}
+	return res, nil
 }
 
 func (f *Fake) export(r *http.Request) (any, *failure) {
@@ -2354,6 +2408,12 @@ type FingerprintScript struct {
 	// AsksTLS makes a read ask TLS trust, as the bench CPU's does (#789
 	// stage 1b), until the fake's TIA trusted once.
 	AsksTLS bool
+	// AsksPasswordOnly makes TIA's fingerprint service ask its
+	// password-only logon (OnlineReadAccessPassword, #1336) even when the
+	// project's connection asked no credentials: a CPU whose anonymous user
+	// may go online but not read. A CPU with access control on that the
+	// read reaches the service of asks it anyway.
+	AsksPasswordOnly bool
 	// Items, when set, is what every read returns instead of the fake
 	// CPU's own; NoItems makes it return none.
 	Items   []tiad.FingerprintItem
@@ -2441,13 +2501,14 @@ func (f *Fake) readFingerprint(r *http.Request) (any, *failure) {
 	if _, fl := f.checkDevicePin(address, "fingerprint read", req.DeviceAttestation); fl != nil {
 		return nil, fl
 	}
-	return f.fingerprintOf(s, address, req.TrustUnverifiedCertificate, onlinePassword(req.Secrets), fingerprintTrustFix)
+	// A fingerprint read never logs on (#1336): its secrets are not used.
+	return f.fingerprintOf(s, address, req.TrustUnverifiedCertificate, fingerprintTrustFix)
 }
 
 // fingerprintOf is the agent's audited read, once its gates passed: the
 // trust path, then a check that the read is whole. fix is what a refusal
 // of TIA's TLS question names.
-func (f *Fake) fingerprintOf(s *session, address string, trust bool, password, fix string) (tiad.FingerprintResult, *failure) {
+func (f *Fake) fingerprintOf(s *session, address string, trust bool, fix string) (tiad.FingerprintResult, *failure) {
 	const call = "fingerprint read"
 	if f.fingerprint.Fails != "" {
 		if trust {
@@ -2456,12 +2517,20 @@ func (f *Fake) fingerprintOf(s *session, address string, trust bool, password, f
 		return tiad.FingerprintResult{}, fail(http.StatusInternalServerError, tiad.KindOperationFailed, "TIA: %s", f.fingerprint.Fails)
 	}
 	// Going online first (the project's connection, which asks
-	// credentials), then TIA's fingerprint service, which asks TLS trust.
-	// Whether the service asks credentials of its own is for the bench to
-	// show; the fake's does not. The instance's trust is read before the
-	// call.
-	if why := f.askLogin(address, password, f.blindTrust); why != "" {
-		return tiad.FingerprintResult{}, fail(http.StatusInternalServerError, tiad.KindOperationFailed, "TIA: %s", why)
+	// credentials when the CPU's access control is on), then TIA's
+	// fingerprint service, which asks TLS trust, then, on a CPU with
+	// access control on, a password-only logon (#1336). A fingerprint read
+	// never logs on: credentials going online are answered no and the
+	// service is never called; the password-only logon is answered no.
+	// Neither touches the agent's logon evidence or its blind trust.
+	// tiad answered credentials for the CPU earlier in this instance: its
+	// access control is on, refused before going online.
+	if f.answered[address] {
+		return tiad.FingerprintResult{}, fail(http.StatusConflict, tiad.KindFingerprintUnavailable, "%s", fingerprintUnavailableBefore(address))
+	}
+	_, locked := f.logins[address]
+	if locked && !(f.keepsLogon && f.keptLogons[address]) {
+		return tiad.FingerprintResult{}, fail(http.StatusConflict, tiad.KindFingerprintUnavailable, "%s", fingerprintUnavailable(address, false, true))
 	}
 	trusted := []string{}
 	if f.fingerprint.AsksTLS && !f.tlsTrusted {
@@ -2472,6 +2541,14 @@ func (f *Fake) fingerprintOf(s *session, address string, trust bool, password, f
 		}
 		f.tlsTrusted = true
 		trusted = append(trusted, ask)
+	}
+	if locked || f.fingerprint.AsksPasswordOnly {
+		// The read failed after its trust: the agent records it as
+		// unknown (TrustingCall).
+		if trust && len(trusted) > 0 {
+			f.recordBlindTrust(call, s.id, address, []string{fingerprintUnknownTrust})
+		}
+		return tiad.FingerprintResult{}, fail(http.StatusConflict, tiad.KindFingerprintUnavailable, "%s", fingerprintUnavailable(address, true, len(trusted) == 0))
 	}
 	f.recordBlindTrust(call, s.id, address, trusted)
 	items := f.fingerprintItems(address)
@@ -2486,6 +2563,41 @@ func (f *Fake) fingerprintOf(s *session, address string, trust bool, password, f
 	}
 	return tiad.FingerprintResult{Address: address, Items: items, TrustedBlindly: trusted, BlindTrust: f.blindTrust}, nil
 }
+
+// FingerprintUseVerify is the fix the agent's fingerprint_unavailable
+// names (FingerprintRule.UseVerify).
+const FingerprintUseVerify = `use verify (a compare logged on as "nautilus" with secrets.fullAccessPassword) as this CPU's reference`
+
+// fingerprintUnavailable is the agent's FingerprintRule.Unavailable:
+// service says TIA's fingerprint service asked the password-only logon
+// (else the project's connection asked credentials), nothingTrusted that
+// the read trusted no certificate.
+func fingerprintUnavailable(address string, service, nothingTrusted bool) string {
+	how := "TIA asked credentials going online"
+	if service {
+		how = "TIA's fingerprint service asked a password-only logon (OnlineReadAccessPassword)"
+	}
+	sent := "No password was sent; "
+	if nothingTrusted {
+		sent = "Nothing was trusted and no password was sent; "
+	}
+	return "fingerprint unavailable: the CPU at " + address + " has access control on (" + how + "), and a fingerprint read never logs on: " +
+		"TIA's fingerprint service reads over a connection of its own, which needs a blind certificate trust and then a password-only logon, " +
+		"and tiad sends no password over a connection it cannot verify. " + sent + FingerprintUseVerify
+}
+
+// fingerprintUnavailableBefore is the agent's
+// FingerprintRule.UnavailableBefore.
+func fingerprintUnavailableBefore(address string) string {
+	return "fingerprint unavailable: the CPU at " + address + " has access control on (" + FingerprintAnsweredBefore + "), and a fingerprint read never logs on: " +
+		"TIA's fingerprint service reads over a connection of its own, which needs a blind certificate trust and then a password-only logon, " +
+		"and tiad sends no password over a connection it cannot verify. Nothing was trusted and no password was sent; " + FingerprintUseVerify +
+		"; if its access control was turned off since, close every session (the agent then retires the TIA instance) and read again"
+}
+
+// FingerprintAnsweredBefore is how the agent's refusal before going online
+// says the access control showed (FingerprintRule.AnsweredBeforeHow).
+const FingerprintAnsweredBefore = "tiad answered its credentials question earlier in this TIA instance"
 
 // fingerprintTrustFix is the agent's fix for a fingerprint read TIA's TLS
 // question refused.

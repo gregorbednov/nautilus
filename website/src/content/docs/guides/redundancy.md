@@ -1,20 +1,27 @@
 ---
 title: Redundancy & retained state
-description: Run replicas that elect one scanning leader, and keep operator setpoints and online edits across restarts — a ConfigMap and a Lease, no operator to install.
+description: Run two controllers and a witness that elect one scanning leader and keep operator state across a takeover, or run replicas on Kubernetes; and keep setpoints and online edits across restarts.
 ---
 
 Two manifest sections turn a single controller into something you can
-restart, reschedule, and replicate:
+restart and replicate:
 
 ```yaml
 retain: {}       # setpoints + online edits survive restarts
-redundancy: {}   # replicas elect one scanning leader
+redundancy: {}   # elect one scanning leader (add peers: for a pair, below)
 ```
 
-Both run on plain Kubernetes primitives — a ConfigMap and a
-`coordination.k8s.io` Lease, spoken directly with the pod's service
-account — and both degrade gracefully outside a cluster, so the same
-manifest runs on a bench laptop and as a three-replica Deployment.
+The way to run `redundancy:` without a cluster is **a pair**: two controllers on two
+boxes and a small third voter, `naut witness`, with no cluster to install.
+One controller scans (the leader), the other stands by with the leader's
+state, and a takeover keeps what operators entered. That mode, with its
+commissioning, is [A redundant pair without Kubernetes](#a-redundant-pair-without-kubernetes).
+
+`redundancy:` also has a Kubernetes mode: replicas of one Deployment elect
+a leader through a Lease, and `retain:` keeps its state in a ConfigMap. Both
+speak directly to the pod's service account, with no operator to install.
+Outside a cluster both degrade gracefully, so the same manifest runs on a
+bench laptop and as a three-replica Deployment.
 
 ## Retained state
 
@@ -191,25 +198,25 @@ never computes.
   when it was posted:
   - if its turn comes while the gate is closed, it is dropped;
   - if it was posted in an earlier term, it is dropped, even with the
-    gate open again: another replica may have led in between;
+    gate open again: another controller may have led in between;
   - if the gate closed and reopened in the same term (a stalled scan that
     resumed, with nobody else leading), a write still waiting is sent.
 
   A dropped write ends with `ERROR` and `STATUS` -6 (lost), as on a
   restart. Reads are not gated.
-- **A replica that takes over from standby sends every output once**
+- **A controller that takes over from standby sends every output once**
   through the Modbus, OPC UA client, EtherNet/IP and OptoMMP drivers,
   with the program's value, changed or not: the runtime hands the
   drivers the whole output set on the first scan as leader, and those
-  drivers send each one even if it equals what this replica sent the
+  drivers send each one even if it equals what this controller sent the
   last time it led, since the leader in between may have written
-  something else. A replica that started as a
+  something else. A controller that started as a
   standby has no start-up baseline, so its first takeover commands every
-  output, as the new primary of a hot-standby PLC pair does; a replica that
+  output, as the new active controller of a hot-standby PLC pair does; a controller that
   leads from its first scan keeps the baseline. `naut run` starts the
   drivers only after the elector's first decision (at most 5 s; a Lease
   read that fails at start is retried, not taken as standby), so a
-  replica that acquires the lease at once is a plain start. One whose
+  controller that acquires the lease at once is a plain start. One whose
   lease is still held by a predecessor that has not yet expired (a pod
   replaced under a new name) is a standby until it takes over, and so
   commands every output when it does. A Modbus `rewrite:`
@@ -233,7 +240,7 @@ never computes.
   waits for live inputs: the driver reports them not ready until its
   first read of the device, and the runtime holds the takeover (frame
   reset, logic and every driver's outputs) until then, at most 2 s
-  (`runtime.Options.TakeoverInputsWait`), its scan loop still ticking.
+  (`runtime.Options.InputsWait`, 2 s), its scan loop still ticking.
   One hiccup in the dial can use up that wait: a first connect that
   fails waits about 1 s for its retry, and a lost SYN costs as much in
   the kernel. Past the wait the logic and every other driver's outputs
@@ -281,6 +288,10 @@ never computes.
   (the account chip says "local session", and the journal records it), and is
   replicated once the log returns. A copy of the log that is not known complete
   honours only local sessions.
+  An operator signed in through an OIDC provider stays signed in across a
+  takeover in the same way; each controller signs in at the provider with its
+  own copy of `auth.oidc`, and the other controller pins the name to the same
+  account ([OIDC on a pair](/guides/auth/#a-redundant-pair)).
   When a controller briefly refuses a request for that reason (the browser sees
   a transient refusal), the operator is asked to sign in again and gets a local
   session, so nobody is locked out.
@@ -346,16 +357,15 @@ env:
     value: "water-scada,water-scada.$(POD_NAMESPACE),water-scada.$(POD_NAMESPACE).svc,water-scada.$(POD_NAMESPACE).svc.cluster.local"
 ```
 
-### A redundant pair without Kubernetes (experimental)
+### A redundant pair without Kubernetes
 
 Two controllers and a small third voter, `naut witness`, can elect a
 leader without a cluster. The leader streams its retained state to the
 standby, so a takeover keeps it (below). Commissioning and
-re-commissioning are below too. For now the pair is an explicit opt-in:
+re-commissioning are below too.
 
 ```yaml
 redundancy:
-  experimental: true      # required for now: see below
   peers:
     a: ctl-a:9450         # each controller's peer port
     b: ctl-b:9450
@@ -385,7 +395,7 @@ with mapped ports, whose `peers:` entry is where the others reach it
 rather than an address it has, sets `NAUTILUS_PEER_LISTEN` (for example
 `:9450`) in its own environment to bind that instead.
 
-:::caution[Redundancy is experimental]
+:::caution[Hot and cold takeovers]
 A takeover goes on **hot** from the old leader's state when the standby
 was in sync with it, and is **cold** otherwise (below). A cold takeover
 is a start: `FIRST_SCAN()` is TRUE on the new leader's first scan, so `IF
@@ -394,9 +404,9 @@ on, and `FIRST_SCAN()` stays FALSE. The program can tell what happened
 from [`TAKEOVER_SCAN()`, `HOT_TAKEOVER()`, `PEER_READY()` and
 `TAKEOVERS()`](/reference/functions/#redundancy), and can hold its
 outputs after a takeover until it is ready ([the takeover
-hold](#the-takeover-hold), below). A pair without
-`experimental: true` is refused, and `naut run` says so at every start.
-Live I/O applies are refused on a pair.
+hold](#the-takeover-hold), below). Live I/O applies are refused on a
+pair. (`experimental: true`, the opt-in of earlier releases, is no longer
+needed; a manifest that has it still loads.)
 :::
 
 **What a takeover keeps.** The leader streams its state to the standby
@@ -602,6 +612,35 @@ ends.
   again only at the next quarter lease, so an outage of just over half
   the lease (0.5 s at 1 s, 1 s at 2 s) can cost the lease. A vote round
   trip longer than an eighth of the lease always fails.
+- **A slow disk** at the voters: a voter answers a vote only once it has
+  written its grant to disk, and a vote waits an eighth of the lease for
+  the answer. A slower write still counts: the controller asks the same
+  vote again every eighth of a lease, and a voter that already granted it
+  answers at once. The last ask goes three quarters of a lease after the
+  first and waits until seven eighths. So each voter's write, with any
+  write waiting ahead of it, must finish within seven eighths of a lease
+  (875 ms at 1 s, less the network's round trip; measured: 870 ms
+  elects, 880 ms does not), or no controller wins a vote, after a
+  failover or a switchover alike.
+  That fails safe (never two leaders; the outputs stay off), and the
+  logs say so. Each controller and the witness time every state write,
+  from the ask to on disk, and warn when one passes half that budget. At
+  start each times three writes of a probe file in its state directory
+  and logs an error when the disk is too slow for the lease (it starts
+  all the same). A voter that wrote a grant only after the controller
+  that asked had stopped waiting says so. A controller that has seen no
+  leader for four leases logs an error that names why, voter by voter:
+  it does not answer, it refused, its answer is not counted (and why),
+  or it answers but has not confirmed its write. A slow disk is named
+  only where it was measured. In a project with an `alarms:` section it
+  also raises the system alarm `nautilus.pair-leaderless` (below).
+- **A controller that can send but not hear** (a one-way link fault):
+  it keeps asking for a vote it never hears answered, for three quarters
+  of a lease, and each ask holds the voters to it for a lease. So the
+  voters are free of it 1.75 leases after its first ask, and the
+  controller that can reach both voters takes over within about 2.25
+  leases of that first ask (2.25 s at 1 s; measured in the simulator),
+  not one.
 
 Choose 2 s for:
 
@@ -698,10 +737,43 @@ redundancy:
   send-margin: 20ms       # default: 20 ms, less on a lease under 320 ms
 ```
 
-**No Sparkplug edge node on a pair yet.** Both controllers would publish
-as the same edge node (#798), so a pair whose project has `sparkplug:`
-is refused at load. Run the edge on a controller outside the pair until
-#798 lands.
+**A Sparkplug edge node on a pair.** Only the controller that leads
+holds the edge node's MQTT session. The standby does not connect at all,
+so it publishes nothing and takes no commands. A switchover or a failover
+is a plain death and birth, not a seamless handover:
+
+- On a switchover the old leader sends its NDEATH and disconnects before
+  the standby takes over (it waits at most a quarter lease for that, then
+  goes on, silent). After a failover the broker sends the old leader's
+  NDEATH itself, once it notices the connection is gone (up to one and a
+  half keepalives, 45 s by default). A leader cut off from its peer and
+  witness but not from the broker stops publishing when its lease runs
+  out, and sends its own NDEATH.
+- The new leader connects once its takeover is done and sends an NBIRTH
+  with a bdSeq that differs from the old leader's last one. The standby
+  learns that number from the leader's state images, so a host that
+  matches deaths by bdSeq ignores the old leader's late NDEATH.
+- A host that ignores bdSeq would mark the edge node offline on that late
+  NDEATH. The leader watches its own NDEATH topic and sends its NBIRTH
+  again when one arrives, so the node ends up online.
+- Each controller connects with its own MQTT client id: the `client-id:`
+  (default `<group-id>-<edge-node>`) followed by `-a` or `-b`. Allow both
+  on the broker.
+- The leader publishes the pair's state in a `Redundancy/` folder of node
+  metrics: `Role`, `PeerState` (the state stream: `sending`, `no-standby`),
+  `Takeover` (`hot`, `cold` or `none`), `Hold/Active` and `Hold/Until`
+  (the takeover hold), `LastSwitchoverAt` and `LastSwitchoverReason`.
+  The reason is `switchover` (an operator's), `failback`, `hand-back`
+  (the other controller could not read its retained values and handed
+  the lead back), `failover` (the other controller died or was cut off:
+  the one to alarm on) or `start`, followed by `(cold: why)` when the
+  takeover was cold. `naut redundancy status` and the takeover's audit
+  entry name the same cause. These metrics are in every NBIRTH, and in an
+  NDATA when one changes. A tag of the same name is not published.
+- Store-and-forward stays on each controller. Values the old leader
+  buffered while the broker was down are sent only if that controller
+  leads again. `bdseq-file` and `store-forward-file` are on each
+  controller's own disk.
 
 Each controller also needs, in its environment (`/etc/nautilus/env`
 under `naut deploy`):
@@ -870,7 +942,14 @@ or eMMC), so the disk the voters write to shows in the gap. On a bench pair of c
 one host, with a 20 ms main task, 100 switchovers at each of a 500 ms
 and a 1 s lease measured a gap of 74 ms at best, about 94 ms typically
 and 126 ms at worst (113 ms at 1 s); a device that hangs on a write
-adds a few milliseconds. The acceptance target is a quarter lease for
+adds a few milliseconds. On a slow disk the election waits for the
+standby to ask again: with every voter write slowed past an eighth of
+the lease (94 ms at 500 ms, 188 ms at 1 s), 100 switchovers at each
+measured a gap of 169 to 193 ms at 500 ms and 268 to 307 ms at 1 s.
+A voter's disk that stalls stretches the gap by as long as the stall:
+the standby leads once the write finishes, and a switchover is designed
+for a voter's write that finishes within seven eighths of the lease
+(437 ms at 500 ms). The acceptance target is a quarter lease for
 that bench program: met at a 1 s lease; at a 500 ms lease (target
 125 ms) missed by up to 1 ms on the bench program, once in 100 runs on
 a heavily loaded host, still far below a failover, which waits out the
@@ -1118,6 +1197,30 @@ With no leader, no controller drives outputs. The drivers stop asserting
 them, so each device's communication watchdog sees the silence and puts
 that device in its own safe state, as for a hung scan (above). An output
 on a device with no communication watchdog keeps its last value.
+
+**The no-leader alarm.** With no leader neither controller scans, so the
+alarm engine evaluates none of the project's alarms and pages nobody.
+One alarm is the exception: `nautilus.pair-leaderless` (critical, class
+`system`), in a project with an `alarms:` section. A controller raises
+it four leases after it last saw a leader, and it pages through the
+escalation policy that matches it.
+
+- **One controller pages it:** the one whose name sorts first (`a`).
+  The other pages too unless `a`'s last hello said that `a` raises it
+  and its last page went out on every channel that reaches people. So `b` pages when `a` is down, cut off from
+  it, a spare, on a release without this alarm, or failing to send. A
+  cut between the two pages twice; nothing leaves it unpaged.
+- **Nobody acknowledges it:** nobody can act on the plant through a pair
+  with no leader. It walks every level of the policy until a leader is
+  seen, then ends. Its pages carry no acknowledgement link or code.
+- **Not raised** by a controller that is not commissioned (a pair being
+  set up), by a spare, or by a controller cut off from a peer that leads
+  (the witness says, for three leases running, that it keeps renewing
+  the peer's lease).
+- **A rolling upgrade** keeps it quiet while the two releases read each
+  other's vote frames. Across a vote protocol version that does not (no
+  release has shipped the vote protocol yet), the upgraded standby sees
+  no leader and pages.
 
 **The copy makes itself a spare.** Once both other members have marked
 the name, each tells it which process it holds as that member: the one
@@ -1412,6 +1515,13 @@ It does that only on evidence. These stay `unknown`:
 that lapses is journalled as `alarm.lapse`, one entry per alarm, under
 the operator's name.
 
+The log is never compacted (not built yet, #1455). Every copy reads all
+of it at start and keeps it in memory: about 225 bytes per entry on disk
+and 0.5 MB per 1,000 entries in memory (measured on x86-64 and arm64).
+A busy plant, two consoles at ISA-18.2's manageable alarm rate, writes
+about 2,400 entries a day: in a year about 870,000 entries and 470 MB
+of memory. Size each controller and the witness for the years it will run.
+
 Each change in the log carries who made it (`user:alice`,
 `token:historian`), so the journal names the same principal whichever
 controller carries it out. During a rolling upgrade a controller on an
@@ -1574,6 +1684,99 @@ like a controller; its files are readable by the service user only.
 
 Peer traffic, this log included, is encrypted by peer TLS (below),
 unless it is turned off.
+:::
+
+#### The log stays small: compaction
+
+The operator-intent log would otherwise grow forever. So the leader
+compacts it: it drops the entries that no longer decide anything, such
+as a substitute that ended, an acknowledgement that was cleared, a shelve
+that was undone, or a browser session that signed out. Every other copy
+then does the same.
+
+- **What stays:** everything still in force, every operator note and
+  every checkout run (a shift log is a record), and the last 7 days whole.
+  So the log still grows by its notes and checkout runs, and nothing else.
+- **When:** at most once a day. It starts once 20,000 entries (or 8 MB)
+  are older than 7 days, and only while all three members answer, are
+  synced and run a release that compacts, with their clocks within 5
+  minutes of each other. Each controller rewrites its log file once at
+  least twice the log's size is free on its disk.
+- **The first compaction waits 7 days.** The 7 days count from the first
+  time all three members run a release that compacts. Until then a
+  downgrade works as before. A revert and a later re-upgrade do not
+  restart them.
+- **Seeing it:** once a copy's log is compacted, `naut redundancy status`
+  says so on its log line: `operator-intent log: synced; compacted through
+  seq 40210 (a build from before log compaction can't open it)`.
+  `GET /api/cluster` gives the same seq as `log.compactedThrough`.
+
+What it raises, and the fix for each:
+
+- `oplog-compaction-blocked`: a compaction has waited more than 7 days,
+  and the log keeps growing. The condition says why, and each reason names
+  its fix:
+  - a member that doesn't answer: bring it back;
+  - a member still on an older release: upgrade it;
+  - the clocks disagree by more than 5 minutes: correct the clock that is
+    wrong (NTP);
+  - a member runs newer keep rules than this controller: upgrade this
+    controller.
+
+  Any other reason (a copy not synced, superseded, diverged or lost, a
+  vouch not spent yet) has its own condition, above.
+
+  It is raised only once there is enough to compact. After an upgrade
+  that leaves a member behind, that is 14 days at the earliest: 7 days
+  after the first upgraded leader, then 7 days waiting.
+- `oplog-compaction-disk`: a controller has too little free disk to
+  rewrite its log file. It names the free space and what it needs (twice the log's
+  size). Free some space; the rewrite runs again on its own.
+- `oplog-peer-behind-base`: a member missed the part that was compacted.
+  - "runs a build from before log compaction ... update it": the member is
+    on an older release and can't be sent it. Upgrade that member.
+  - "refuses its install": the member is on this release but its log
+    can't take the compacted part (it holds entries the compaction does
+    not fit). This happens when an old copy of the log file was put back
+    on that member (a restored backup or disk image). Report it with the
+    condition's text. Until it is fixed the pair has no spare copy of the
+    log: operator writes need both other copies answering, and if the
+    member is the other controller, there is no synced standby.
+- `oplog-diverged`: a copy's log doesn't fit a compaction the other copies
+  committed. It counts for nothing until naut restarts on it, which moves
+  the log aside and syncs it again. Under systemd it restarts itself once,
+  as soon as it is the standby and the other controller leads synced.
+  Otherwise the condition says why it waits; restart naut on it.
+- `oplog-compaction-refused`: the leader's check of what to keep did not
+  check out, so nothing was dropped. That is a bug in naut: report it with
+  the condition's text.
+
+:::caution[No downgrade past compaction]
+A controller on a release from before log compaction can't open a
+compacted log, and refuses to start. Its error shows the start of the log
+file's first line:
+
+```
+naut run: redundancy: operator-intent log: oplog: /var/lib/naut/oplog.jsonl: unrecognised line "{\"b\":{\"why\":\"compacted log: update naut, or export notes and start a new log\",\"t…"
+```
+
+A witness on such a release keeps running but answers 503 for that pair's
+log, so the pair can't commit operator writes while the witness is one of
+the two copies it needs.
+
+- **The fix is to put the compacting release back.** Nothing is lost.
+- **Before the first compaction** (no "compacted through" in `naut
+  redundancy status` on any member), going back works as before.
+- **Going further back after a compaction is not supported,** and there is
+  no back-out tool. It means a new operator-intent log on all three
+  members, so the pair loses its acknowledgements, shelves, substitutes
+  and sessions, and its notes and checkout runs, which only the log holds.
+  Export the notes first: `naut notes export` reads the log on either
+  release, even with the controller stopped. The checkout runs have no
+  export: keep the compacting release until they are no longer needed.
+- **A build with compaction switched off again** (a later release that
+  reverts it) still opens and runs a compacted log. It can't refill a
+  member that lost its log, though, until a compacting release is back.
 :::
 
 #### Peer TLS
@@ -1788,7 +1991,10 @@ a takeover.
 **Rebuilding the witness loses nothing while both controllers are up**:
 `naut witness --rebuild`, or a fresh state directory, is a new
 incarnation that both controllers adopt after a quiet period, and the
-leader then copies the log to it again. **Never restore the witness's
+leader then copies the log to it again. Adopt or rebuild a witness while
+the controllers' storage writes quickly: the adoption needs a write at
+both, and on slow storage (a state write slower than about a quarter of
+the lease, as on some SD cards) expect one failover during it. **Never restore the witness's
 state directory from a backup**: an older copy of the log under the same
 incarnation can't be told from a current one, and could cost an
 acknowledgement. Rebuild it instead. **Upgrade the witness first**: a

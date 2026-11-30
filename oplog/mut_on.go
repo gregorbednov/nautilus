@@ -125,6 +125,74 @@ import "os"
 //     conditions, so a copy silent, lost, at a history or holding entries
 //     is overridden without --accept-loss.
 //
+// One sync per batch (#1455):
+//
+//   - batch_not_synced: a batch of entries is written but not synced
+//     before the answer that acknowledges it;
+//   - batch_kept_on_sync_failure: a batch whose write or sync failed stays
+//     in memory, so the next answer counts entries the disk may not hold;
+//   - catchup_commit_per_page: a follower's catch-up commits as each page
+//     arrives, so a lapse on one page and the entries it names on the one
+//     before are applied apart (#1466);
+//   - leader_catchup_pages_unchecked: a leader's catch-up takes the chosen
+//     copy's later pages without checking that it still counts and its
+//     log is unchanged (a copy that lost its log mid-read ends it short);
+//   - leader_catchup_term_unchecked: a leader's catch-up goes on, and
+//     syncs its term, after a newer term was seen between its pages;
+//   - rewrite_failure_kept: a replaced suffix whose rewrite failed stays
+//     in memory while the file holds the old one.
+//
+// #1466:
+//
+//   - follower_commit_mid_range: a follower commits as far as a request
+//     proved, short of the leader's commit index, so a chunk of a resend
+//     can end between a KindLapse and the entries it names;
+//   - have_past_proved: a follower answers its last entry as held, past
+//     what the request proved, so a stale tail counts as holding the
+//     leader's write (#1472).
+//
+// Compaction carried out (#1455 PR 2a-1):
+//
+//   - compact_digest_unchecked: a committed compaction is carried out without checking its (seq, term) digest against this copy's log;
+//   - diverged_counts: a diverged copy keeps counting, taking and committing;
+//   - diverged_not_reset: a diverged controller's next start replays its log instead of moving it aside;
+//   - reset_answers_request: the witness, started over by the commit that found it diverged, answers the request as proved and is marked synced;
+//   - compact_floor_ignored: a held compaction does not raise the commit floor, so a copy below its Through replays short of it and a new leader lapses committed entries;
+//   - compact_carrier_lapses: a new leader's lapse may name a compaction or an entry at or below the commit floor;
+//   - compact_splits_lapse: a compaction may end between a KindLapse and the entries it names;
+//   - compact_page_served: a page after a seq below the base is served sparse, as if it were the log;
+//   - compact_resend_below_base: a resend to a peer behind the base sends the sparse base as if it were the log;
+//   - compact_prev_unmatched: replication whose previous entry is below the base is refused as a mismatch;
+//   - compact_accept_below_base: entries at or below the base are compared with the sparse log and refused as a conflict;
+//   - compact_lost_rule_off: a file put back from before the last compaction opens as the log;
+//   - compact_header_unchecked: a header that does not match the base the file holds is taken as it says;
+//   - compact_gen_unchecked: a rewrite overtaken by a log replaced wholesale is renamed in over it;
+//   - compact_precompact_renamed: the copy from before a compaction is kept by renaming the live file, so a crash leaves a held log missing;
+//   - compact_disk_unchecked: the rewrite goes ahead with too little free disk for the new file and the old one;
+//   - diverged_at_open_dropped: a compaction found not to fit during the replay at start is forgotten by the start's own mark;
+//   - compact_over_uncommitted: a compaction is proposed while entries (an earlier compaction among them) are uncommitted, so every copy that commits both diverges;
+//   - compact_drops_named_lapse: the keep list may keep an entry and drop the lapse that names it;
+//   - witness_diverged_waits: the witness that finds at start a compaction its log does not fit waits for a second start to start over.
+//
+// Compaction on the wire (#1455 PR 2a-2):
+//
+//   - rules_advertised_unwired: a node with compaction off still advertises a rules version and its clock;
+//   - rules_not_in_409: a 409 (a wiped copy's first answer, a gap) does not carry the copy's rules version, so it looks like a build from before and is never refilled;
+//   - install_to_old_build: an install is pushed to a copy that advertised no rules version, and resent every heartbeat;
+//   - install_not_pushed: a copy behind the base is never sent an install, so the witness (which never pulls) stays empty;
+//   - base_page_from_entries: a base page is served from the entries in memory, which stay dense until the file is rewritten, not from the base;
+//   - install_onto_applied: an install is taken by a copy that holds committed entries, replacing them under its consumers;
+//   - install_pages_unordered: install pages are staged as they come, a duplicate or one out of turn among them;
+//   - install_k_unchecked: an installed base is not checked against the compaction that made it;
+//   - install_digest_unchecked: an installed base's entries are not checked against its compaction's (seq, term) digest;
+//   - install_k_tail_unchecked: the compaction a base came from, met again in the tail, is not checked against that base;
+//   - reask_from_through_off: a copy that holds the base's Through, at its term, below its own commit index, is sent to an install instead of reading on from Through;
+//   - compacted_read_fails: a read that meets a compacted base fails, so a lost leader counts its compacted peers as silent and a wiped follower never refills;
+//   - install_have_unproved: an install page is answered with the copy's last entry, past what it proved, so an old term's suffix counts for a write;
+//   - staging_stale_kept: a staging from a term below the one this copy now runs at blocks every other install;
+//   - installed_k_not_kept: an installed base whose tail has not come is not served (its K is not kept), so a lost leader counts that copy silent;
+//   - install_refusal_silent: a copy behind the base that refuses its install is not named.
+//
 // Peer TLS (#710):
 //
 //   - peer_tls_log_plain: the log's calls ignore Options.TLS and go out

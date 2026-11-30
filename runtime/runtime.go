@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -93,10 +94,16 @@ type Options struct {
 	// driver's baseline, so it starts from the current commands. A single
 	// switch while the choice is open (#706, James's decision 1).
 	HoldOutputsOnSwap bool
-	// TakeoverInputsWait bounds how long a redundancy takeover waits for a
-	// driver that is an io.InputsReadier to report live inputs before it
-	// runs on what the driver holds (0: DefaultTakeoverInputsWait). Only
-	// with a Coordinator.
+	// InputsWait bounds how long the first scan waits for a driver that
+	// is an io.InputsReadier to report its inputs delivered, before it
+	// runs on what the driver holds, with a warning (0: DefaultInputsWait).
+	// The first scan is the one at start and the first after every
+	// takeover: one wait, one setting (#786, #626).
+	InputsWait time.Duration
+	// TakeoverInputsWait is the earlier name of InputsWait, kept for
+	// callers that set it: used when InputsWait is zero.
+	//
+	// Deprecated: set InputsWait.
 	TakeoverInputsWait time.Duration
 	// LateThreshold is how far past its target a scan may START before it
 	// counts as late in Lateness (see ScanStats.Lateness). It applies to
@@ -231,12 +238,17 @@ type Runtime struct {
 	scan    time.Duration
 	inputs  []string
 	outputs []string
-	dtTag   string
-	meta    map[string]TagMeta
-	params  paramBook // parameters: manifest inits and drift bases (#718)
-	types   map[string]*ir.Type
-	tasks   []*taskRun
-	clock   Clock // nil = wall clock; see clock.go
+	// instances are the instance tags (instance.go): delivered like inputs,
+	// but member by member, and written from outside like any tag whose
+	// member kind allows it. Not in inputs, so nothing treats one as a
+	// driver input whole.
+	instances []string
+	dtTag     string
+	meta      map[string]TagMeta
+	params    paramBook // parameters: manifest inits and drift bases (#718)
+	types     map[string]*ir.Type
+	tasks     []*taskRun
+	clock     Clock // nil = wall clock; see clock.go
 	// subMu orders substitute starts and restores (substitute.go); subSeq
 	// is the highest entry ID seen.
 	subMu  sync.Mutex
@@ -315,6 +327,16 @@ type Runtime struct {
 	// Atomic because Quality is answered from the server's goroutine.
 	// Starts false: before the first scan, nothing has been read.
 	readOK atomic.Bool
+	// readWhole is whether the last read delivered every input: false on a
+	// partial read too (#1502), which readOK counts as a read. Starts false.
+	readWhole atomic.Bool
+	// held is the inputs the last read could not deliver (a partial read's
+	// PartialReadError.Held less its companions), which read Stale; nil
+	// after a whole read.
+	held atomic.Pointer[heldSet]
+	// inputKeys is inputs by ir.NameKey, built at the first partial read
+	// (under mainMu): notePartial's "is a driver input".
+	inputKeys map[string]struct{}
 
 	// leadMu guards the leadership edge so exactly one scan performs the
 	// takeover sequence when this replica becomes leader. See retain.go.
@@ -358,12 +380,19 @@ type Runtime struct {
 	// carried is the tags a state image carries (imagetags.go), fixed in New.
 	carried *carrySet
 	// ready is the driver as an io.InputsReadier (nil when it is not one),
-	// readyWait how long a takeover waits for it, and readySince when the
-	// pending takeover began waiting (zero when none is). See inputsReady.
-	// readySince is guarded by leadMu.
+	// readyWait how long a first scan waits for it, and readySince when the
+	// pending wait began (zero when none is). See inputsReady. readySince
+	// is guarded by leadMu; waitSince mirrors it (Unix ns, 0: no wait) for
+	// Stats, which does not take leadMu.
 	ready      nio.InputsReadier
 	readyWait  time.Duration
 	readySince time.Time
+	waitSince  atomic.Int64
+	// started: the first scan of an uncoordinated runtime has passed its
+	// wait for inputs (or had none to wait for). See gateEdge. mainIn: the
+	// main scan has read the inputs since (see tasksMayScan).
+	started atomic.Bool
+	mainIn  atomic.Bool
 	// ledTerm is the coordinator's term (Termed) at the last takeover, 0
 	// before the first or without a Termed coordinator. Under leadMu.
 	ledTerm uint64
@@ -432,6 +461,10 @@ type Runtime struct {
 
 	// live is what Liveness reads: Run's loops' scan edges and lifecycle.
 	live liveness
+
+	// exprEvents is the expression stage's scratch for the fault
+	// transitions of one main scan (exprstage.go), under mainMu.
+	exprEvents []exprEvent
 }
 
 // onScanEntry is one registered OnScan observer, identified by an id so
@@ -455,12 +488,15 @@ const (
 // read inputs → execute logic → write outputs; the phase timings show where
 // the scan budget actually goes (usually I/O on the wire, not logic).
 type ScanStats struct {
-	Count    uint64  `json:"count"`
-	TargetMs float64 `json:"targetMs"` // configured scan interval
-	LastMs   float64 `json:"lastMs"`   // last full scan execution time
-	MinMs    float64 `json:"minMs"`
-	MaxMs    float64 `json:"maxMs"`
-	AvgMs    float64 `json:"avgMs"` // exponentially weighted average
+	// InputsWait is set while the first scan (at start, or after a
+	// takeover) waits for the drivers' inputs (#786): nothing scans meanwhile.
+	InputsWait *InputsWait `json:"inputsWait,omitempty"`
+	Count      uint64      `json:"count"`
+	TargetMs   float64     `json:"targetMs"` // configured scan interval
+	LastMs     float64     `json:"lastMs"`   // last full scan execution time
+	MinMs      float64     `json:"minMs"`
+	MaxMs      float64     `json:"maxMs"`
+	AvgMs      float64     `json:"avgMs"` // exponentially weighted average
 
 	// Last-scan phase breakdown. Logic executes in microseconds; I/O is
 	// milliseconds — different units so both stay readable.
@@ -493,6 +529,12 @@ type ScanStats struct {
 	// download does on a PLC — but an edit that was never pulled into git is
 	// gone, and that must be visible, not just logged.
 	RetainDiscardedEdits []string `json:"retainDiscardedEdits,omitempty"`
+	// RetainDiscardedMembers names the retained instance members a load
+	// did not take since start, each with why ("P102.SpeedSP: its type
+	// changed from REAL to DINT"): the member is gone, its type changed, or
+	// it is no longer retained memory. Each starts at its initial value
+	// (#1458 slice 6, one-struct-model §7).
+	RetainDiscardedMembers []string `json:"retainDiscardedMembers,omitempty"`
 
 	// Fault counters: input reads that failed (the scan ran on last-known
 	// values) and program scans that errored.
@@ -515,6 +557,10 @@ type ScanStats struct {
 
 	// Additional tasks' health (empty when the resource runs one program).
 	Tasks []TaskStats `json:"tasks,omitempty"`
+
+	// Exprs is the main task's expression stage (struct wiring's expr:
+	// members), nil when it has none.
+	Exprs *ExprStats `json:"exprs,omitempty"`
 }
 
 // New compiles the programs and prepares the runtime.
@@ -606,6 +652,9 @@ func New(o Options) (*Runtime, error) {
 			return nil, fmt.Errorf("tag %s: retain is for state the logic owns; %s on the first scan, so it is never retained", d.Name, what)
 		}
 	}
+	if o.Tags, err = seedInstanceOnline(o.Tags); err != nil {
+		return nil, err
+	}
 	var held, untyped []string
 	if o, held, untyped, err = expandTags(o, types, unionGlobals(prog, tasks)); err != nil {
 		return nil, err
@@ -648,6 +697,27 @@ func New(o Options) (*Runtime, error) {
 		}
 	}
 	tags.types = tagTypes(o.Tags, types, unionGlobals(prog, tasks))
+	instances, err := tags.registerInstances(o, types)
+	if err != nil {
+		return nil, err
+	}
+	if err := tags.instanceKeysClaimed(o.Driver); err != nil {
+		return nil, err
+	}
+	// The expr: members (exprstage.go): the main task evaluates them, from
+	// its own source, so every install of it compiles them too.
+	ex, err := newExprSet(tags, o.Tags)
+	if err != nil {
+		return nil, err
+	}
+	if ex != nil {
+		prog.ex, prog.store = ex, tags
+		stage, err := prog.compileExprs(prog.source, prog.opts)
+		if err != nil {
+			return nil, err
+		}
+		ex.stage = stage
+	}
 	// Set before any scan or goroutine can observe it, so the store's NowMs
 	// and the scan's dt always read the same clock.
 	tags.clock = o.Clock
@@ -656,6 +726,19 @@ func New(o Options) (*Runtime, error) {
 		// was configured with. Set's member-path guard is for operator
 		// writes, which may only address a tag that already exists.
 		tags.setAny(k, v)
+	}
+	// An instance's set: (instance_retain.go), over its TYPE's initial
+	// values, before anything reads the seed.
+	if err := tags.applySets(); err != nil {
+		return nil, err
+	}
+	// An instance's combined companion is the runtime's to write.
+	for _, in := range tags.instList {
+		for _, s := range in.sets {
+			if tv, _, ok := tags.lookupLocked(s.Name); ok {
+				tv.computed = true
+			}
+		}
 	}
 	// A typed output with no init: starts at its type's zero, but the
 	// driver is not handed that zero until something writes the tag (see
@@ -705,7 +788,7 @@ func New(o Options) (*Runtime, error) {
 	}
 	r := &Runtime{
 		prog: prog, tags: tags, driver: o.Driver, scan: o.Scan,
-		inputs: o.Inputs, outputs: o.Outputs, dtTag: o.DtTag, meta: o.Meta,
+		inputs: o.Inputs, outputs: o.Outputs, instances: instances, dtTag: o.DtTag, meta: o.Meta,
 		clock: o.Clock, loopSleep: o.LoopSleep, types: types, tasks: tasks,
 		retainStore: o.Retain, retainTags: retainTags, coord: o.Coordinator,
 		alwaysWrite: o.AlwaysWriteOutputs, holdOnSwap: o.HoldOutputsOnSwap, untypedComms: untyped,
@@ -714,6 +797,10 @@ func New(o Options) (*Runtime, error) {
 		return nil, err
 	}
 	r.initParams(o.Tags)
+	r.initMemberParams()
+	if len(r.params.inits) > 0 {
+		r.tags.paramNote = r.params.noteWrite
+	}
 	for _, np := range r.namedPrograms() {
 		np.prog.switching = &tags.switching // online edits refused while switching (switch.go)
 	}
@@ -727,10 +814,14 @@ func New(o Options) (*Runtime, error) {
 	if rd, ok := o.Driver.(nio.InputsReadier); ok {
 		r.ready = rd
 	}
-	r.readyWait = o.TakeoverInputsWait
+	r.readyWait = o.InputsWait
 	if r.readyWait <= 0 {
-		r.readyWait = DefaultTakeoverInputsWait
+		r.readyWait = o.TakeoverInputsWait
 	}
+	if r.readyWait <= 0 {
+		r.readyWait = DefaultInputsWait
+	}
+	r.started.Store(r.ready == nil)
 	r.live.loops = append(r.live.loops, &loopLive{name: MainTaskName, period: o.Scan})
 	for _, tr := range tasks {
 		r.live.loops = append(r.live.loops, &loopLive{name: tr.name, period: tr.scan})
@@ -1441,7 +1532,7 @@ func (r *Runtime) scanTask(tr *taskRun) { r.scanTaskAt(tr, time.Time{}) }
 // scanTaskAt is scanTask with the slot the scan was due at (zero when the
 // caller is not Run's scheduler), for the lateness sample.
 func (r *Runtime) scanTaskAt(tr *taskRun, due time.Time) {
-	if !r.gate() || !r.scanEnter() {
+	if !r.gate() || !r.tasksMayScan() || !r.scanEnter() {
 		return
 	}
 	defer r.scanExit()
@@ -1496,6 +1587,10 @@ func (r *Runtime) scanTaskAt(tr *taskRun, due time.Time) {
 // (tests, a custom scheduler, or a redundancy standby stepping in sync).
 // A standby replica returns immediately — suppression by not scanning at
 // all, so a stale replica can never write an output.
+//
+// The first scan (at start, and the first after a takeover) waits for the
+// drivers' inputs (Options.InputsWait): until they arrive, Scan returns
+// at once having run, sent and counted nothing.
 func (r *Runtime) Scan() { r.scanAt(time.Time{}) }
 
 // scanAt is Scan with the slot the scan was due at (zero when the caller
@@ -1524,6 +1619,17 @@ func (r *Runtime) scanAt(due time.Time) {
 
 	// 1. inputs — on a read failure the scan runs on last-known values.
 	var ioErr error
+	// A both: command the peer has not shown within its bound is refused
+	// before this scan's read lands (instance_push.go), said once each.
+	for _, rf := range r.tags.bothTick(now) {
+		if rf.Unsent {
+			slog.Warn("runtime: a both: command was never handed to its driver (every push failed or was held back); ACCEPTED() is FALSE for it until a push goes through, it is written again, or its connection comes back",
+				"member", rf.Key, "asked", rf.Asked, "within", 2*rf.Within)
+			continue
+		}
+		slog.Warn("runtime: the peer did not take a both: command; ACCEPTED() is FALSE for it until it is written again, the peer shows it, or its connection comes back",
+			"member", rf.Key, "asked", rf.Asked, "shows", rf.Shows, "within", rf.Within)
+	}
 	if r.beginner != nil {
 		r.beginner.BeginScan() // before the read: what is live now reaches this scan
 	}
@@ -1541,15 +1647,46 @@ func (r *Runtime) scanAt(due time.Time) {
 			in, err = r.driver.ReadInputs()
 		}
 		ioErr = err
-		r.readOK.Store(err == nil)
-		if err == nil {
+		// A composite whose children failed in part delivers the rest
+		// (#1502): its held inputs read Stale (r.held), its failed
+		// children's companions go FALSE, and the read still counts as
+		// failing (readWhole) for the input-read alarm.
+		pe := partialRead(err)
+		var held []string
+		if pe != nil {
+			// A partial read that neither held anything back nor delivered
+			// anything says nothing: a whole failure, fail safe. One that
+			// delivered is taken at its word, even with nothing held (a
+			// failed child that owns no inputs, an output-only driver).
+			if held = pe.Held(); len(held) == 0 && len(in) == 0 {
+				pe = nil
+			}
+		}
+		partial := pe != nil
+		r.readWhole.Store(err == nil)
+		if err == nil || partial {
+			// The held set first, then readOK: a reader never sees a read
+			// counted good before what it held back is marked.
+			var hs *heldSet
+			in, hs = r.notePartial(pe, held, in)
+			r.readOK.Store(true)
 			// setMany: the driver delivers whole tags under the names the
 			// project bound, including the first delivery of an (unseeded)
 			// input, which has no value to modify yet. One lock for the
 			// whole delivery, and a re-delivered identical value is not a
-			// write at all — see Tags' "Write generations".
-			r.tags.setMany(r.inputs, in)
+			// write at all — see Tags' "Write generations". A combined
+			// companion over a held connection companion is FALSE.
+			r.tags.setMany(r.inputs, in, hs.keySet())
+		} else {
+			r.readOK.Store(false)
+			// A read that failed tells nothing of the connections: an
+			// instance's combined companion fails false rather than hold a
+			// stale TRUE (InstanceDef.Online).
+			r.tags.instancesOffline()
 		}
+	}
+	if r.coord == nil && !r.mainIn.Load() {
+		r.mainIn.Store(true) // the tasks may scan now (tasksMayScan)
 	}
 	// The read is back (or there is no driver to read): from here on the
 	// tags are this leadership's, and quality is the drivers' again, unless
@@ -1572,6 +1709,10 @@ func (r *Runtime) scanAt(due time.Time) {
 	// succeeded, and before the logic (substitute_expiry.go).
 	r.expireSubstitutes()
 	t1 := time.Now()
+
+	// The expr: members, before the program reads them (exprstage.go):
+	// part of the logic's time.
+	r.runExprs(t1)
 
 	// 2. execute one scan
 	logicErr := r.prog.Run(r.tags)
@@ -1597,20 +1738,38 @@ func (r *Runtime) scanAt(due time.Time) {
 	//
 	// While a pair's takeover hold holds (hold.go), nothing is pushed: not
 	// sent means not held, so the release's push is the whole set.
-	if r.driver != nil && len(r.outputs) > 0 && r.coord != nil && !r.coord.IsLeader() {
+	//
+	// An instance's to: and both: leaves ride in the same push, under their
+	// full paths, by the push rules (instance_push.go). A driver asking for
+	// every output is also where an event: leaf takes a new baseline.
+	pushes := len(r.outputs) > 0 || r.tags.instPush > 0
+	if r.driver != nil && pushes && r.coord != nil && !r.coord.IsLeader() {
 		r.outSent.Store(false)
 	} else if r.holdScan() {
 		r.outSent.Store(false)
-	} else if r.driver != nil && len(r.outputs) > 0 {
+	} else if r.driver != nil && pushes {
 		gen := r.tags.outputGeneration()
 		wanted := r.asker != nil && r.asker.OutputsWanted()
-		if r.alwaysWrite || wanted || !r.outSent.Load() || gen != r.outGen.Load() {
+		if r.outBuf == nil {
+			r.outBuf = make(nio.Values, len(r.outputs)+r.tags.instPush)
+		}
+		if wanted {
+			r.tags.rebaseEvents()
+		}
+		instMoved := r.tags.instancePush(r.outBuf)
+		if keys := r.tags.takeNewCommands(); len(keys) > 0 {
+			// A both: member's new command goes out even if it repeats the
+			// value the driver last sent: the peer may have moved off it.
+			if f, ok := r.driver.(nio.OutputForgetter); ok {
+				for _, k := range keys {
+					f.ForgetOutput(k)
+				}
+			}
+		}
+		if r.alwaysWrite || wanted || !r.outSent.Load() || gen != r.outGen.Load() || instMoved {
 			// Compound values (UDTs, arrays) cross the seam as ir.Value so
 			// typed drivers keep field names and integer widths; scalars
 			// stay plain Go values for simple drivers.
-			if r.outBuf == nil {
-				r.outBuf = make(nio.Values, len(r.outputs))
-			}
 			out := r.outBuf
 			r.tags.readMany(r.outputs, out)
 			if err := r.driver.WriteOutputs(out); err != nil {
@@ -1620,10 +1779,20 @@ func (r *Runtime) scanAt(due time.Time) {
 				// A failed write leaves the driver holding who-knows-what:
 				// retry the whole set next scan rather than trusting the stamp.
 				r.outSent.Store(false)
+				// But a composite's children that took their share did take
+				// it: their event: commands are what their devices now hold,
+				// so a later ask does not hand them again (#1497).
+				var partial *nio.PartialWriteError
+				if r.tags.instPush > 0 && errors.As(err, &partial) {
+					r.tags.instancePushed(partial.Taken, now)
+				}
 				r.holdAfterPush() // a child of a composite may have taken it
 			} else {
 				r.outGen.Store(gen)
 				r.outSent.Store(true)
+				if r.tags.instPush > 0 {
+					r.tags.instancePushed(nil, now)
+				}
 				r.deliverPush(out)
 				r.holdAfterPush()
 			}
@@ -1740,6 +1909,130 @@ func pushSample(s []float64, v float64) []float64 {
 	return append(s, v)
 }
 
+// InputReadFailing says whether the runtime has a driver and its last input
+// read failed, or none has succeeded yet: the scans run on the last values
+// read, so the alarms on them are held too. A failed output write does not
+// count (that is Stats().IOHealthy); a runtime with no driver reads nothing
+// and never fails.
+func (r *Runtime) InputReadFailing() bool {
+	return r.driver != nil && !r.readWhole.Load()
+}
+
+// partialRead is err's *io.PartialReadError, if it is one: in a function of
+// its own, so a scan whose read succeeded allocates nothing for it.
+func partialRead(err error) *nio.PartialReadError {
+	if err == nil {
+		return nil
+	}
+	var pe *nio.PartialReadError
+	if errors.As(err, &pe) {
+		return pe
+	}
+	return nil
+}
+
+// heldSet is what a partial read held back: by name as the driver spells
+// it (the quality maps), and by ir.NameKey (the combined companions).
+type heldSet struct {
+	list  []string // PartialReadError.Held and Offline, to reuse the set
+	off   []string // while both repeat
+	names map[string]struct{}
+	keys  map[string]struct{}
+}
+
+func (h *heldSet) keySet() map[string]struct{} {
+	if h == nil {
+		return nil
+	}
+	return h.keys
+}
+
+// notePartial records what a read left out: nothing after a whole read
+// (pe nil); after a partial one, its held inputs (Stale until delivered
+// again; the set is reused while the same inputs are held, scan after
+// scan of an outage) and FALSE into in for each failed child's companion
+// that is a BOOL driver input, so its comms-loss alarm fires and the
+// alarms on its values stand down. A companion of another type, or a name
+// that is no driver input (an instance member, say), is left held: no
+// value is invented for it. in is returned, allocated if it was nil.
+func (r *Runtime) notePartial(pe *nio.PartialReadError, held []string, in nio.Values) (nio.Values, *heldSet) {
+	if pe == nil {
+		if r.held.Load() != nil {
+			r.held.Store(nil)
+		}
+		return in, nil
+	}
+	if in == nil {
+		in = nio.Values{}
+	}
+	if r.inputKeys == nil {
+		r.inputKeys = make(map[string]struct{}, len(r.inputs))
+		for _, n := range r.inputs {
+			r.inputKeys[ir.NameKey(n)] = struct{}{}
+		}
+	}
+	offline := pe.Offline()
+	var off map[string]struct{}
+	for _, name := range offline {
+		if !r.boolInput(name) {
+			continue
+		}
+		if off == nil {
+			off = map[string]struct{}{}
+		}
+		off[name] = struct{}{}
+		in[name] = false
+	}
+	if prev := r.held.Load(); prev != nil && slices.Equal(prev.list, held) && slices.Equal(prev.off, offline) {
+		return in, prev
+	}
+	hs := &heldSet{list: held, off: offline, names: make(map[string]struct{}, len(held)), keys: make(map[string]struct{}, len(held))}
+	for _, name := range held {
+		if _, ok := off[name]; ok {
+			continue
+		}
+		hs.names[name] = struct{}{}
+		hs.keys[ir.NameKey(name)] = struct{}{}
+	}
+	r.held.Store(hs)
+	return in, hs
+}
+
+// boolInput says whether name is a driver input of type BOOL (as declared,
+// else as the store holds it). The driver-input check is a backstop: the
+// type lookups below resolve root tags only, so they already refuse an
+// instance member's path, which FALSE must never be delivered to.
+func (r *Runtime) boolInput(name string) bool {
+	if _, in := r.inputKeys[ir.NameKey(name)]; !in {
+		return false
+	}
+	if t := r.tags.TypeOf(name); t != nil {
+		return t.Kind == ir.TypeBool
+	}
+	v, err := r.tags.ReadGlobal(name)
+	return err == nil && v.Kind == ir.TypeBool
+}
+
+// heldInto marks every held input Stale in out where nothing worse was
+// said (a driver's Good or Substituted does not stand for a value it did
+// not deliver), allocating out if it must.
+func (r *Runtime) heldInto(out map[string]nio.Quality) map[string]nio.Quality {
+	hp := r.held.Load()
+	if hp == nil {
+		return out
+	}
+	for name := range hp.names {
+		if q, said := out[name]; said && q != nio.Good && q != nio.Substituted {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]nio.Quality, len(hp.names))
+		}
+		out[name] = nio.Stale
+	}
+	return out
+}
+
 // Stats returns a copy of the current scan health metrics.
 func (r *Runtime) Stats() ScanStats {
 	r.mu.Lock()
@@ -1753,14 +2046,23 @@ func (r *Runtime) Stats() ScanStats {
 	if len(r.stats.RetainDiscardedEdits) > 0 {
 		s.RetainDiscardedEdits = append([]string(nil), r.stats.RetainDiscardedEdits...)
 	}
+	if len(r.stats.RetainDiscardedMembers) > 0 {
+		s.RetainDiscardedMembers = append([]string(nil), r.stats.RetainDiscardedMembers...)
+	}
 	s.Lateness = r.late.snapshot()
 	r.mu.Unlock()
+	if ns := r.waitSince.Load(); ns != 0 {
+		s.InputsWait = &InputsWait{Since: time.Unix(0, ns), WaitingFor: r.inputsPending()}
+	}
 	for _, tr := range r.tasks {
 		tr.mu.Lock()
 		ts := tr.stats
 		ts.Lateness = tr.late.snapshot()
 		s.Tasks = append(s.Tasks, ts)
 		tr.mu.Unlock()
+	}
+	if ex := r.prog.ex; ex != nil {
+		s.Exprs = ex.stats()
 	}
 	return s
 }
@@ -1784,3 +2086,71 @@ func (r *Runtime) UntypedCommsInputs() []string {
 
 // Outputs returns the driver-bound output tag names.
 func (r *Runtime) Outputs() []string { return r.outputs }
+
+// seedInstanceOnline marks each instance's combined companions
+// (InstanceDef.Online and its Subsets) Comms inputs, so each is seeded FALSE
+// and a program reading it before the first delivery runs: no driver
+// delivers it, the runtime writes it after each delivery. Each must be a
+// declared input of type BOOL. The defs are copied, not changed.
+func seedInstanceOnline(defs []TagDef) ([]TagDef, error) {
+	online := map[string]string{} // name -> its instance
+	for _, d := range defs {
+		if d.Instance == nil {
+			continue
+		}
+		for _, set := range d.Instance.onlineSets() {
+			if set.Name == "" {
+				return nil, fmt.Errorf("instance %s: a subset companion with no name: a subset is named, as the tag it is", d.Name)
+			}
+			if prev, dup := online[ir.NameKey(set.Name)]; dup {
+				return nil, fmt.Errorf("instances %s and %s both name %s a combined companion", prev, d.Name, set.Name)
+			}
+			online[ir.NameKey(set.Name)] = d.Name
+		}
+	}
+	if len(online) == 0 {
+		return defs, nil
+	}
+	out := append([]TagDef(nil), defs...)
+	declared := map[string]TagDef{}
+	for _, d := range defs {
+		declared[ir.NameKey(d.Name)] = d
+	}
+	for _, d := range defs {
+		if d.Instance == nil {
+			continue
+		}
+		for _, c := range d.Instance.OnlineOf {
+			cd, ok := declared[ir.NameKey(c)]
+			switch {
+			case !ok:
+				return nil, fmt.Errorf("instance %s: its combined companion reads %s, which is no declared tag", d.Name, c)
+			case online[ir.NameKey(c)] == d.Name:
+				return nil, fmt.Errorf("instance %s: its combined companion reads itself: %s is one of its own combined companions (a shared session's driver named like the instance?): rename the driver", d.Name, c)
+			case cd.Role != RoleInput || !strings.EqualFold(cd.Type, "BOOL"):
+				return nil, fmt.Errorf("instance %s: its combined companion reads %s, which is not an input of type BOOL: a connection's companion is the driver's", d.Name, c)
+			}
+		}
+	}
+	found := map[string]bool{}
+	for i := range out {
+		inst, ok := online[ir.NameKey(out[i].Name)]
+		if !ok {
+			continue
+		}
+		if out[i].Role != RoleInput || !strings.EqualFold(out[i].Type, "BOOL") {
+			return nil, fmt.Errorf("instance %s: its combined companion %s is not an input of type BOOL (type %q); declare it role input, type BOOL", inst, out[i].Name, out[i].Type)
+		}
+		if out[i].Init != nil {
+			return nil, fmt.Errorf("instance %s: its combined companion %s has an init: it is FALSE until every connection answers, so it takes none", inst, out[i].Name)
+		}
+		out[i].Comms = true
+		found[ir.NameKey(out[i].Name)] = true
+	}
+	for n, inst := range online {
+		if !found[n] {
+			return nil, fmt.Errorf("instance %s: its combined companion is no declared tag: declare it an input of type BOOL", inst)
+		}
+	}
+	return out, nil
+}

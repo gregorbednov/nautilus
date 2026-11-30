@@ -97,9 +97,10 @@ func TestGolden(t *testing.T) {
 		t.Errorf("OBs: %+v", out.OBs)
 	}
 	for path, want := range map[string]string{
-		"Level":        `"naut_Tags".Level`,
-		"Main.count":   `"naut_Main_DB".count`,
-		"main.dwell.Q": `"naut_Main_DB".dwell.Q`,
+		"Level":         `"naut_Tags".Level`,
+		"Main.count":    `"naut_Main_DB".count`,
+		"main.dwell.Q":  `"naut_Main_DB".dwell.Q`,
+		"main.dwell.IN": `"naut_Main_DB".dwell.IN`,
 	} {
 		if got, ok := out.Symbol(path); !ok || got != want {
 			t.Errorf("Symbol(%q) = %q, want %q", path, got, want)
@@ -175,7 +176,7 @@ func TestRefusals(t *testing.T) {
 		name, decls, body, rule string
 		line                    int
 	}{
-		{"string", "s : STRING;", "", "siemens/type", 2},
+		{"string", "s : WSTRING;", "", "siemens/type", 2},
 		{"mod of reals", "r, q : REAL;", "r := r MOD q;", "siemens/division", 3},
 		{"an sr outside VAR", "", "", "siemens/var", 0},
 		{"overloaded conversion of a literal", "r : REAL;", "r := TO_REAL(5);", "siemens/conversion", 3},
@@ -183,14 +184,14 @@ func TestRefusals(t *testing.T) {
 		{"mixed named and positional", "a : INT;", "a := LIMIT(0, IN := a, MX := 9);", "siemens/nautilus", 3},
 		{"shift of a literal", "w : WORD; n : INT;", "w := SHL(16#FF, n);", "siemens/function", 3},
 		{"bitwise of int and lword", "a : INT; w : LWORD;", "w := w AND a;", "siemens/int-width", 3},
-		{"byte access", "w : WORD; b : BYTE;", "b := w.%B0;", "siemens/partial", 3},
-		{"bitwise in an FB input", "t : TON; a, b : INT; q : BOOL;", "t(IN := q, PT := INT_TO_TIME(NOT a));", "siemens/int-width", 3},
-		{"array", "a : ARRAY[1..3] OF INT;", "", "siemens/type", 2},
+		{"writing .%L0 of a LINT", "l : LINT; v : LWORD;", "l.%L0 := v;", "siemens/partial", 3},
+		{"bitwise in an FB input", "c : CTU; a, b : INT; q : BOOL;", "c(CU := q, PV := NOT a);", "siemens/int-width", 3},
+		{"array of instances", "a : ARRAY[1..3] OF TON;", "", "siemens/type", 2},
 		{"unknown function (nautilus refuses first)", "a : INT;", "a := FOO(a);", "siemens/nautilus", 3},
 		{"unknown name (nautilus refuses first)", "a : INT;", "a := Nope;", "siemens/nautilus", 3},
 		{"ltime", "t : LTIME;", "", "siemens/type", 2},
 		{"time arithmetic", "a, b : TIME;", "a := a + b;", "siemens/time", 3},
-		{"int arithmetic into an FB input", "t : TON; n : INT; b : BOOL;", "t(IN := b, PT := INT_TO_TIME(n + 1));", "siemens/int-width", 3},
+		{"int arithmetic into an FB input", "c : CTU; n : INT; b : BOOL;", "c(CU := b, PV := n + 1);", "siemens/int-width", 3},
 		{"int arithmetic as a CASE selector", "n : INT;", "CASE n + 1 OF 1: n := 0; END_CASE;", "siemens/int-width", 3},
 		{"int arithmetic stored into a REAL", "n : INT; r : REAL;", "r := n + 1;", "siemens/int-width", 3},
 		{"a counter's member written outside its call", "c : CTU; b : BOOL;", "c.PV := 5;", "siemens/member", 3},
@@ -382,7 +383,7 @@ func TestLadderDiagnosticPointsAtTheLadderLine(t *testing.T) {
 }
 
 func TestGlobalTypeRefusedInTheTagsDB(t *testing.T) {
-	_, diags, err := Write(Input{Globals: []Global{{Name: "Name", Type: "STRING"}}})
+	_, diags, err := Write(Input{Globals: []Global{{Name: "Name", Type: "WSTRING"}}})
 	if err != nil || len(diags) != 1 || diags[0].Rule != "siemens/type" {
 		t.Fatalf("%v %v", err, diags)
 	}

@@ -64,6 +64,9 @@ type Driver struct {
 	// snapshot fills tag by tag during a poll, so before this a reader can
 	// see some of the first poll's tags and not the rest.
 	primed bool
+	// settled: the first connect attempt is over, whichever way it went
+	// (InputsReady). Sticky, never cleared.
+	settled atomic.Bool
 	// leafModeN is len(leafMode), kept under mu for Health: the map itself
 	// belongs to the run goroutine, and Health is called from others (a
 	// Sparkplug device's health check, every tick).
@@ -163,6 +166,14 @@ func WithLogger(l *slog.Logger) Option { return func(d *Driver) { d.log = l } }
 // same idea. The name must not collide with a binding.
 func WithOnlineTag(name string) Option { return func(d *Driver) { d.onlineTag = name } }
 
+// OnlineTags is io.OnlineTagger: the companion WithOnlineTag names, if any.
+func (d *Driver) OnlineTags() []string {
+	if d.onlineTag == "" {
+		return nil
+	}
+	return []string{d.onlineTag}
+}
+
 // DefaultClass is the scan class of every binding that isn't assigned one.
 // Its rate is WithScanRate.
 const DefaultClass = "default"
@@ -242,6 +253,9 @@ func New(host string, m Manifest, opts ...Option) (*Driver, error) {
 			return nil, fmt.Errorf("eip: duplicate binding name %q", b.Name)
 		}
 		seen[b.Name] = true
+		if (b.WriteDevice != "" || b.WriteOnly) && !b.Writable {
+			return nil, fmt.Errorf("eip: binding %q gives WriteDevice or WriteOnly but is not Writable", b.Name)
+		}
 		if _, isElem := elementaryCode(b.Type); !isElem && b.Type != "STRING" {
 			if _, ok := d.defs[b.Type]; !ok {
 				return nil, fmt.Errorf("eip: binding %q references unknown type %q", b.Name, b.Type)
@@ -284,6 +298,9 @@ func (d *Driver) resolveClasses() error {
 		class := b.ScanClass
 		if class == "" {
 			class = DefaultClass
+		}
+		if b.WriteOnly {
+			continue // never polled, whatever a tag class says
 		}
 		for _, a := range d.assignments {
 			for _, p := range a.patterns {
@@ -942,7 +959,17 @@ func (d *Driver) OutputsWanted() bool {
 	return d.wanted.Load() && d.wanted.Swap(false)
 }
 
+// InputsReady is the driver's io.InputsReadier. Its one source is the
+// controller connection: ready once the first connection's priming poll of
+// every scan class is over, or the first connect attempt failed, or the
+// first connection broke before it primed. A driver with no inputs is ready
+// at once. Sticky: a later disconnect does not take it back. An atomic load.
+func (d *Driver) InputsReady() bool {
+	return d.settled.Load() || len(d.inputs) == 0
+}
+
 var (
+	_ nio.InputsReadier                      = (*Driver)(nil)
 	_ nio.OutputsRequester                   = (*Driver)(nil)
 	_ interface{ SetWriteGate(func() bool) } = (*Driver)(nil)
 	_ nio.SendGated                          = (*Driver)(nil)
@@ -967,6 +994,7 @@ func (d *Driver) run(ctx context.Context) {
 		sess, err := d.connect(ctx)
 		if err != nil {
 			d.setErr(err)
+			d.settled.Store(true) // a failed first attempt counts (InputsReady)
 			d.log.Warn("eip: connect failed", "host", d.host, "error", err, "retryIn", backoff)
 			if !d.backoffWait(ctx, backoff) {
 				return
@@ -989,6 +1017,7 @@ func (d *Driver) run(ctx context.Context) {
 		d.log.Info("eip: connected", "host", d.host, "slot", d.slot, "tags", len(d.inputs))
 
 		d.serve(ctx, sess)
+		d.settled.Store(true) // a connection that broke before it primed counts too (InputsReady)
 
 		_ = sess.ctrl.Close()
 		d.mu.Lock()
@@ -1065,19 +1094,12 @@ func (d *Driver) validate(sess *session) error {
 	}
 	var problems []string
 	for _, b := range d.inputs {
+		if b.WriteDevice != "" && !rootKnown(symbols, b.WriteDevice) {
+			problems = append(problems, fmt.Sprintf("tag %q (where %s is written) not found on controller", b.WriteDevice, b.Name))
+		}
 		sym, ok := symbols[strings.ToUpper(b.Device)]
 		if !ok {
-			// Member paths ("Motor.Cfg") and array elements bind below a
-			// symbol; validate their root exists.
-			root := b.Device
-			if i := strings.IndexAny(root, ".["); i > 0 && !strings.HasPrefix(root, "Program:") {
-				root = root[:i]
-			} else if strings.HasPrefix(root, "Program:") {
-				if j := strings.IndexAny(root[strings.Index(root, ".")+1:], ".["); j >= 0 {
-					root = root[:strings.Index(root, ".")+1+j]
-				}
-			}
-			if _, ok := symbols[strings.ToUpper(root)]; !ok {
+			if !rootKnown(symbols, b.Device) {
 				problems = append(problems, fmt.Sprintf("tag %q not found on controller", b.Device))
 			}
 			continue
@@ -1118,6 +1140,25 @@ func (d *Driver) validate(sess *session) error {
 	return nil
 }
 
+// rootKnown says whether the controller has the symbol a device path binds
+// below: member paths ("Motor.Cfg") and array elements bind below a symbol,
+// so their root is what must exist.
+func rootKnown(symbols map[string]logix.Symbol, device string) bool {
+	if _, ok := symbols[strings.ToUpper(device)]; ok {
+		return true
+	}
+	root := device
+	if i := strings.IndexAny(root, ".["); i > 0 && !strings.HasPrefix(root, "Program:") {
+		root = root[:i]
+	} else if strings.HasPrefix(root, "Program:") {
+		if j := strings.IndexAny(root[strings.Index(root, ".")+1:], ".["); j >= 0 {
+			root = root[:strings.Index(root, ".")+1+j]
+		}
+	}
+	_, ok := symbols[strings.ToUpper(root)]
+	return ok
+}
+
 // serve polls until the connection breaks or ctx ends: each scan class runs
 // at its own interval over the shared connection, and queued writes flush
 // between polls (Controller serializes requests internally).
@@ -1133,6 +1174,7 @@ func (d *Driver) serve(ctx context.Context, sess *session) {
 	d.mu.Lock()
 	d.primed = true
 	d.mu.Unlock()
+	d.settled.Store(true)
 	d.decideAtPoll()
 	for {
 		// At least once a second, so the write gate is looked at (see
@@ -1458,6 +1500,10 @@ func (d *Driver) flushWrites(ctx context.Context, sess *session) bool {
 // the rest as last written (unknown, and so sent again, where nothing was
 // written before). It is nil for a scalar.
 func (d *Driver) writeOne(ctx context.Context, sess *session, b TagBinding, v any, term uint64) (held any, err error) {
+	dev := b.Device
+	if b.WriteDevice != "" {
+		dev = b.WriteDevice
+	}
 	if code, isElem := elementaryCode(b.Type); isElem && b.ArrayLen == 0 {
 		data, err := logix.EncodeScalar(code, scalarOf(v))
 		if err != nil {
@@ -1468,7 +1514,7 @@ func (d *Driver) writeOne(ctx context.Context, sess *session, b TagBinding, v an
 			return nil, err
 		}
 		defer cancel()
-		return nil, sess.ctrl.WriteTag(sctx, b.Device, code, 1, data)
+		return nil, sess.ctrl.WriteTag(sctx, dev, code, 1, data)
 	}
 	iv, ok := v.(ir.Value)
 	if !ok {
@@ -1485,7 +1531,7 @@ func (d *Driver) writeOne(ctx context.Context, sess *session, b TagBinding, v an
 		return nil, fmt.Errorf("eip: cannot write type %q", b.Type)
 	}
 	h := heldFrom(iv, prev)
-	if err := d.writeStructLeaves(ctx, sess, b.Device, td, iv, &h, term); err != nil {
+	if err := d.writeStructLeaves(ctx, sess, dev, td, iv, &h, term); err != nil {
 		return h, err
 	}
 	return nil, nil

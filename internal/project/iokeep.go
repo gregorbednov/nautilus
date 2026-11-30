@@ -150,10 +150,29 @@ func copyUnits(m map[string]ioUnit) map[string]ioUnit {
 	return out
 }
 
+// leaseModeRefusesKeep refuses a live I/O apply under the Kubernetes Lease
+// (#1013). A pair learns at its peer hello whether the other controller
+// keeps a live apply across a takeover (PeersKeepIO); a Lease-mode
+// replica has no hello, so it cannot tell. The first release that keeps a
+// live apply (#1010) can be paired in a rolling upgrade with v0.22.0,
+// which does not: taking over, that replica would run the manifest's
+// addresses and its next save would clear what was kept. So this stays
+// true through every release of that minor series and is set false only
+// in the next minor release (RELEASING.md, "#1013";
+// TestIOKeptRefusesLeaseMode pins it). Only an apply is refused: a
+// restart's or a takeover's re-apply of a kept state (a restore) is not.
+const leaseModeRefusesKeep = true
+
+// leaseModeKeepRefusal is the kept check's reason in Lease mode.
+const leaseModeKeepRefusal = "this project runs under the Kubernetes Lease, whose replicas cannot tell each other that they keep a live I/O apply across a takeover; a replica on v0.22.0 or older does not, and would come up on the manifest's addresses (#1013): for now, deploy the change instead"
+
 // keptProblems refuses a candidate the store cannot keep where it must.
 func (io *IOConfig) keptProblems(c *IOCandidate) []string {
 	var out []string
 	switch {
+	case io.p.Redundancy != nil && !io.p.Redundancy.Pair() && leaseModeRefusesKeep:
+		// First and alone: a retain: block or a store would not help.
+		out = append(out, leaseModeKeepRefusal)
 	case io.p.Redundancy != nil && io.Keep == nil:
 		out = append(out, "this redundant project has no retain: block, so nothing keeps an applied configuration across a takeover and a standby would come up on the old addresses: add a retain: block, or deploy the change instead")
 	case io.p.Redundancy != nil && io.unreadableNow() != "":
@@ -611,6 +630,11 @@ func (io *IOConfig) restoreUnits(r *restore, boot map[string]ioUnit) (map[string
 			r.drop(k, b.hash, "the deployed manifest changed it since it was applied: a deploy replaces a live change (pull the kept files with naut pull --io before deploying to keep it)")
 		case cand.err != nil:
 			r.drop(k, b.hash, "the kept files no longer load: "+cand.err.Error())
+		case wiringDigest(cand.m.wired) != io.bootWiring:
+			// The kept files carry a manifest whose struct wiring the deploy
+			// has since changed: restoring them would bring the old wiring
+			// back, which only a restart applies (the wiring check).
+			r.drop(k, b.hash, "the deployed struct wiring differs from the kept files': a deploy replaces a live change (pull the kept files with naut pull --io before deploying to keep it)")
 		default:
 			cu, ok := cand.units[k]
 			if !ok || cu.hash != ru.Hash {

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/joyautomation/nautilus/auth"
-	"github.com/joyautomation/nautilus/oplog"
 )
 
 // The browser sign-in's cookie (#708 PR 5b): HttpOnly, SameSite=Strict,
@@ -113,6 +112,9 @@ type sessions struct {
 	// expired, so an open that arrives after its end (a replay, a late
 	// retry) does not bring the session back.
 	ended map[string]time.Time
+	// adopted, when set, is told of each OIDC session adopted from the log
+	// (OnAdopted).
+	adopted func(session)
 }
 
 // sessionReplicator is what the store tells the log about.
@@ -464,48 +466,6 @@ func (ss *sessions) elevateFailed(hash string) (fails int, ended bool) {
 	return fails, false
 }
 
-// adopt takes a session the log opened (on the other controller, or
-// replayed): its hash, who it is, when it ends. Never an elevation:
-// authAt stays zero, so an elevated action asks for the password again.
-// An end the log has already carried, or an expiry, wins.
-func (ss *sessions) adopt(e oplog.SessionEntry) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	ss.pruneLocked()
-	expires := time.UnixMilli(e.Expires)
-	if !ss.now().Before(expires) {
-		return
-	}
-	if _, gone := ss.ended[e.Hash]; gone {
-		return
-	}
-	if se, ok := ss.byHash[e.Hash]; ok {
-		se.local = false // the log has it now
-		return
-	}
-	ss.byHash[e.Hash] = &session{hash: e.Hash, user: e.User, oidc: e.OIDC, issuer: e.Issuer, sub: e.Sub, groups: e.Groups,
-		created: time.UnixMilli(e.Created), expires: expires, cred: e.Cred}
-}
-
-// endByLog ends the session the log ended and remembers its hash until it
-// would have expired.
-func (ss *sessions) endByLog(e oplog.SessionEntry) {
-	ss.mu.Lock()
-	ss.pruneLocked()
-	until := time.UnixMilli(e.Expires)
-	if ss.now().Before(until) {
-		ss.ended[e.Hash] = until
-	}
-	se, ok := ss.byHash[e.Hash]
-	if ok {
-		delete(ss.byHash, e.Hash)
-	}
-	ss.mu.Unlock()
-	if ok {
-		ss.toldReplicated([]session{*se})
-	}
-}
-
 // has says whether the session is still held (not expired, not ended).
 func (ss *sessions) has(hash string) bool {
 	ss.mu.Lock()
@@ -520,4 +480,23 @@ func (ss *sessions) isLocal(hash string) bool {
 	defer ss.mu.Unlock()
 	se, ok := ss.byHash[hash]
 	return ok && se.local
+}
+
+// OnAdopted sets what is told of each OIDC session the log brings in from
+// the other controller (never an ended or expired one), after the store
+// takes it: the server pins its name here (#710). It returns the OIDC
+// sessions the store holds from the log already (the replay at start, now
+// applied in full, so a sign-out or an unpin in it has ended its open).
+func (ss *sessions) OnAdopted(f func(session)) []session {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	ss.adopted = f
+	ss.pruneLocked()
+	var held []session
+	for _, se := range ss.byHash {
+		if se.oidc && !se.local && ss.now().Before(se.expires) {
+			held = append(held, *se)
+		}
+	}
+	return held
 }

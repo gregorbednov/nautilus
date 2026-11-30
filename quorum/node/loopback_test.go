@@ -30,7 +30,7 @@ import (
 // one term is led by both controllers. Liveness is asserted with generous
 // deadlines (tens of leases); safety is asserted strictly.
 
-const loopLease = 500 * time.Millisecond
+const loopLease = 1000 * time.Millisecond
 
 var errCut = errors.New("link cut by the test")
 
@@ -42,8 +42,16 @@ type cluster struct {
 	t     *testing.T
 	pair  string
 	mu    sync.Mutex
-	cut   map[[2]quorum.NodeID]bool // [from, to]
-	mute  map[quorum.NodeID]bool    // its vote requests are lost (the rest goes through)
+	// keyIO counts the peer TLS calls in flight that may write a box key
+	// or a pin file into keys: handshakes (both ends) and Bind's check.
+	// shutdown refuses new ones and waits out the rest, so nothing writes
+	// into a TempDir while it is removed (#1120: a dial still running after
+	// its controller was killed made b's key during the cleanup).
+	keyIO     sync.WaitGroup
+	keyIOMu   sync.Mutex
+	keyIOShut bool
+	cut       map[[2]quorum.NodeID]bool // [from, to]
+	mute      map[quorum.NodeID]bool    // its vote requests are lost (the rest goes through)
 	// noAdopt: every Adopt to or from it is lost (the rest goes through).
 	noAdopt map[quorum.NodeID]bool
 	// noHello: its hellos to the peer are lost (the rest goes through).
@@ -91,6 +99,26 @@ type cluster struct {
 	// nodes on different releases is refused as the receiver refuses
 	// another version (409 "version"). Unset: one release for all.
 	release map[quorum.NodeID]int
+	// slowWrite delays every state write, the witness's and both
+	// controllers', by this much (a slow eMMC or SD card); writes counts
+	// them. Set before the start. slowOnly, when set, slows only that
+	// member's writes (one slow voter).
+	slowWrite time.Duration
+	slowOnly  quorum.NodeID
+	writes    atomic.Int64
+}
+
+// writeFn is the state write member id starts with: the file's own,
+// after slowWrite.
+func (c *cluster) writeFn(id quorum.NodeID) func(*os.File, []byte) (int, error) {
+	if c.slowWrite == 0 || (c.slowOnly != "" && c.slowOnly != id) {
+		return nil
+	}
+	return func(f *os.File, b []byte) (int, error) {
+		c.writes.Add(1)
+		time.Sleep(c.slowWrite)
+		return f.Write(b)
+	}
 }
 
 type sentVote struct {
@@ -158,7 +186,7 @@ func newClusterHere(t *testing.T) *cluster {
 		name := fmt.Sprintf("%s.site.test:9450", id)
 		c.addr[id], c.byHP[name] = name, id
 	}
-	dir := t.TempDir()
+	dir := stateTemp(t)
 	c.wit = &witnessMember{dir: dir + "/witness"}
 	for _, id := range []quorum.NodeID{"a", "b"} {
 		c.ctl[id] = &member{id: id, state: fmt.Sprintf("%s/%s.state", dir, id)}
@@ -199,7 +227,54 @@ func (c *cluster) listen(id quorum.NodeID) net.Listener {
 	if plain {
 		return ln
 	}
-	return tls.NewListener(ln, c.peerTLS(id).Server())
+	return tls.NewListener(ln, c.serverTLS(id))
+}
+
+// enterKeyIO starts a peer TLS call that may write into keys; false once
+// shutdown has begun. Each true is ended by c.keyIO.Done.
+func (c *cluster) enterKeyIO() bool {
+	c.keyIOMu.Lock()
+	defer c.keyIOMu.Unlock()
+	if c.keyIOShut {
+		return false
+	}
+	c.keyIO.Add(1)
+	return true
+}
+
+var errClusterShut = errors.New("the test cluster is shut down")
+
+// serverTLS is id's peer listener configuration, its certificate (which
+// may make the box key) and its check counted in keyIO.
+func (c *cluster) serverTLS(id quorum.NodeID) *tls.Config {
+	cfg := c.peerTLS(id).Server()
+	forClient := cfg.GetConfigForClient
+	cfg.GetConfigForClient = func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+		cc, err := forClient(h)
+		if err != nil || cc == nil {
+			return cc, err
+		}
+		if getCert := cc.GetCertificate; getCert != nil {
+			cc.GetCertificate = func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if !c.enterKeyIO() {
+					return nil, errClusterShut
+				}
+				defer c.keyIO.Done()
+				return getCert(h)
+			}
+		}
+		if verify := cc.VerifyConnection; verify != nil {
+			cc.VerifyConnection = func(cs tls.ConnectionState) error {
+				if !c.enterKeyIO() {
+					return errClusterShut
+				}
+				defer c.keyIO.Done()
+				return verify(cs)
+			}
+		}
+		return cc, nil
+	}
+	return cfg
 }
 
 // handler is h as id's peer listener serves it: behind peer TLS's
@@ -211,7 +286,21 @@ func (c *cluster) handler(id quorum.NodeID, h http.Handler) http.Handler {
 	if plain {
 		return h
 	}
-	return bindPeer(c.peerTLS(id), h)
+	// Bind's check pins a name at its first request: counted in keyIO,
+	// the handler behind it not (a vote may wait up to a lease).
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !c.enterKeyIO() {
+			http.Error(w, errClusterShut.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		var once sync.Once
+		done := func() { once.Do(c.keyIO.Done) }
+		defer done()
+		bindPeer(c.peerTLS(id), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			done()
+			h.ServeHTTP(w, r)
+		})).ServeHTTP(w, r)
+	})
 }
 
 // peerTLS is id's peer TLS under its peer token: its box key and pins kept
@@ -243,15 +332,24 @@ func (c *cluster) clientTLS(id quorum.NodeID) TLSWrap {
 	if plain {
 		return nil
 	}
-	return wrapAs(c.peerTLS(id), func(addr string) (quorum.NodeID, bool) {
+	wrap := wrapAs(c.peerTLS(id), func(addr string) (quorum.NodeID, bool) {
 		to, ok := c.byHP[addr]
 		return to, ok
 	})
+	// The handshake and its pin check, counted in keyIO.
+	return func(ctx context.Context, raw net.Conn, addr string) (net.Conn, error) {
+		if !c.enterKeyIO() {
+			raw.Close()
+			return nil, errClusterShut
+		}
+		defer c.keyIO.Done()
+		return wrap(ctx, raw, addr)
+	}
 }
 
 func (c *cluster) startWitness() {
 	c.t.Helper()
-	w, err := NewWitness(WitnessOptions{Dir: c.wit.dir, Token: c.tok[WitnessID], Lease: c.leaseFor(WitnessID)})
+	w, err := NewWitness(WitnessOptions{Dir: c.wit.dir, Token: c.tok[WitnessID], Lease: c.leaseFor(WitnessID), write: c.writeFn(WitnessID)})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -285,7 +383,7 @@ func (c *cluster) start(id quorum.NodeID) *Elector {
 	}
 	e, err := New(Options{Cluster: c.pair, Self: id, Peer: peer, PeerAddr: c.addr[peer], WitnessAddr: c.addr[WitnessID],
 		Lease: c.leaseFor(id), StatePath: m.state, Token: c.tok[id], ClientToken: c.ctok[id],
-		SelfAPI: apiAddr(id), TLS: c.clientTLS(id),
+		SelfAPI: apiAddr(id), TLS: c.clientTLS(id), write: c.writeFn(id),
 		client: &http.Client{Transport: &faultRT{c: c, from: id, base: c.transportFor(id)}},
 		OnEvent: func(ev Event) {
 			c.evMu.Lock()
@@ -553,6 +651,16 @@ func (c *cluster) shutdown() {
 		c.kill(id)
 	}
 	c.stopWitness()
+	c.keyIOMu.Lock()
+	c.keyIOShut = true
+	c.keyIOMu.Unlock()
+	waited := make(chan struct{})
+	go func() { c.keyIO.Wait(); close(waited) }()
+	select {
+	case <-waited:
+	case <-time.After(10 * time.Second):
+		c.t.Errorf("peer TLS calls still in flight 10 s after the cluster shut down (a handshake to a listener left open?)")
+	}
 }
 
 // leases is n leases, the unit every deadline here is in.
@@ -601,12 +709,16 @@ func (c *cluster) settledLeader(d time.Duration) quorum.NodeID {
 	for {
 		ps := c.wit.w.Pairs()
 		lead := c.leader()
-		if len(ps) == 1 && ps[0].GrantedTo == string(who) && lead == who {
+		// The witness's grant must also count at the leader: for a lease
+		// after an adoption it does not (the quiet period, quorum.Adoption),
+		// and a test that cuts a link then leaves a leader that rests on
+		// its own vote alone (#1407: TestLoopbackPeerLinkCut).
+		if len(ps) == 1 && ps[0].GrantedTo == string(who) && lead == who && c.elector(who).CountedIncarnation() != 0 {
 			return who
 		}
 		if time.Now().After(end) {
 			// Which of the three it was (CI run 45406566988, #710 d1d).
-			c.t.Fatalf("timed out after %v waiting for the witness to back the leader %s: the witness's pairs %+v, the gate's leader %q; a=%+v b=%+v", d, who, ps, lead, c.status("a"), c.status("b"))
+			c.t.Fatalf("timed out after %v waiting for the witness to back the leader %s: the witness's pairs %+v, the gate's leader %q, the witness incarnation it counts %d; a=%+v b=%+v", d, who, ps, lead, c.elector(who).CountedIncarnation(), c.status("a"), c.status("b"))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1207,4 +1319,21 @@ func (c *tapConn) Read(p []byte) (int, error) {
 func (c *tapConn) Write(p []byte) (int, error) {
 	c.tap.write(p)
 	return c.Conn.Write(p)
+}
+
+// stateTemp is the loopback cluster's state directory, on tmpfs where there
+// is one. The members' state writes fsync, and on a hosted runner's disk one
+// took 0.8-1.5 s (StateWriteLast/Max in the failures of #1120) against a
+// 1 s lease: the test's own timing then measured the runner's disk. A test
+// that wants a slow write asks for it (cluster.slowWrite); the real disk
+// has its own coverage (ProbeAndLog, the state package).
+func stateTemp(t *testing.T) string {
+	t.Helper()
+	if fi, err := os.Stat("/dev/shm"); err == nil && fi.IsDir() {
+		if dir, err := os.MkdirTemp("/dev/shm", "naut-loopback-"); err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
+		}
+	}
+	return t.TempDir()
 }

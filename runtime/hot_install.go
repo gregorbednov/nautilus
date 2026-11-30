@@ -180,7 +180,7 @@ func (r *Runtime) hotTakeover(h *HotImage, why string, had bool) bool {
 		cs := r.carried
 		for i, ok := range h.tags.have {
 			if ok {
-				_ = r.tags.WriteGlobal(cs.keys[i], h.tags.vals[i])
+				r.tags.installCarried(cs.keys[i], h.tags.vals[i])
 			}
 		}
 	}
@@ -252,6 +252,11 @@ func (p *Program) layoutOf(src string) (string, error) {
 	p.mu.Unlock()
 	prog, err := lowerSource(src, opts)
 	if err != nil {
+		return "", err
+	}
+	// The edit's expressions must compile too, or the swap after the
+	// image's values are in would fail.
+	if _, err := p.compileExprs(src, opts); err != nil {
 		return "", err
 	}
 	return prog.Layout(), nil

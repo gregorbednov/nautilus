@@ -36,6 +36,8 @@ import (
 	"github.com/joyautomation/nautilus/snmp"
 	"github.com/joyautomation/nautilus/sparkplug"
 	sphost "github.com/joyautomation/nautilus/sparkplug/host"
+	"github.com/joyautomation/nautilus/wirebind"
+	"github.com/joyautomation/nautilus/wiring"
 )
 
 // checkNetworkSections validates the server sections that open sockets,
@@ -74,7 +76,13 @@ func checkNetworkSections(m Manifest) error {
 	return nil
 }
 
-func (p *Project) Sparkplug(rt *runtime.Runtime) (*sparkplug.Node, error) {
+// Sparkplug builds the manifest's Sparkplug edge node, nil without a
+// sparkplug: section. extra are options naut run adds (a redundant
+// pair's, #798). Under redundancy each replica's MQTT client id is its
+// own: the client id (or "<group>-<edge>") then "-<member>", the pair
+// member's name, or the pod's (POD_NAME) under a Lease election, so the
+// broker never drops one replica's session for the other's.
+func (p *Project) Sparkplug(rt *runtime.Runtime, extra ...sparkplug.Option) (*sparkplug.Node, error) {
 	c := p.sparkplug
 	if c == nil {
 		return nil, nil
@@ -99,6 +107,7 @@ func (p *Project) Sparkplug(rt *runtime.Runtime) (*sparkplug.Node, error) {
 
 		DeviceDeathDelay: time.Duration(c.DeviceDeathDelay),
 	}
+	cfg.ClientID = sparkplugClientID(c.ClientID, c.GroupID, edge, p.sparkplugMember())
 	if c.PrimaryHostOffline == "disconnect" { // Load refused anything but buffer/disconnect
 		cfg.PrimaryHostOffline = sparkplug.HostOfflineDisconnect
 	}
@@ -144,7 +153,32 @@ func (p *Project) Sparkplug(rt *runtime.Runtime) (*sparkplug.Node, error) {
 		// through on the write gate alone (#708 PR 8b).
 		opts = append(opts, sparkplug.WithIdentityRequired())
 	}
-	return sparkplug.New(rt, cfg, opts...)
+	return sparkplug.New(rt, cfg, append(opts, extra...)...)
+}
+
+// sparkplugClientID is the edge node's MQTT client id: the manifest's (or
+// "<group>-<edge>"), then "-<member>" under redundancy. "" leaves the
+// node's default.
+func sparkplugClientID(id, group, edge, member string) string {
+	if member == "" {
+		return id
+	}
+	if id == "" {
+		id = group + "-" + edge
+	}
+	return id + "-" + member
+}
+
+// sparkplugMember names this replica in its MQTT client id: the pair
+// member, the pod under a Lease election, "" without redundancy.
+func (p *Project) sparkplugMember() string {
+	if p.Member != "" {
+		return p.Member
+	}
+	if p.Redundancy != nil {
+		return os.Getenv("POD_NAME")
+	}
+	return ""
 }
 
 // sparkplugDevices makes each field connection a Sparkplug device
@@ -299,6 +333,10 @@ func buildChannel(c ChannelConfig) (runtime.ChannelIO, error) {
 	return eip.NewChannel(c.Host, slot, c.Port, nil), nil
 }
 
+// oneSimulated: native drivers are real, so a set of them is an io.Multi
+// (the browser's simulated stand-ins collapse to one; project_js.go).
+func oneSimulated([]nio.NamedDriver) (nio.Driver, bool) { return nil, false }
+
 // opcuaManifest is what an opcua-client driver binds: an OPC UA devices:
 // row's manifest, derived from its vendored profile (device-library.md
 // §3), else the manifest file the entry names. A live I/O apply
@@ -312,16 +350,48 @@ func opcuaManifest(fsys fs.FS, d DriverConfig) (opcua.Manifest, error) {
 		}
 		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: no OPC UA device %s", d.opcuaDevice)
 	}
-	if d.Manifest == "" {
+	var conns []wirebind.OPCUAConn
+	if d.wired != nil {
+		var problems []wiring.Problem
+		conns, problems = d.wired.OPCUAConns()
+		if err := wiring.Err(problems); err != nil {
+			return opcua.Manifest{}, err
+		}
+	}
+	if d.wiredConn != "" {
+		// An instance's own session: its bindings are the manifest.
+		for _, oc := range conns {
+			if !oc.Conn.Shared && oc.Conn.ID == d.wiredConn {
+				return opcua.Manifest{Namespaces: []string{"http://opcfoundation.org/UA/"}, Tags: oc.Tags}, nil
+			}
+		}
+		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: no instance connection %s", d.wiredConn)
+	}
+	om := opcua.Manifest{Namespaces: []string{"http://opcfoundation.org/UA/"}}
+	if d.Manifest == "" && d.wired == nil {
 		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: manifest (the opcua_manifest.yaml `naut opcua import` writes) is required")
 	}
-	raw, err := fs.ReadFile(fsys, path.Clean(d.Manifest))
-	if err != nil {
-		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: %w", err)
+	if d.Manifest != "" {
+		raw, err := fs.ReadFile(fsys, path.Clean(d.Manifest))
+		if err != nil {
+			return opcua.Manifest{}, fmt.Errorf("driver opcua-client: %w", err)
+		}
+		if om, err = opcua.ParseManifest(raw); err != nil {
+			return opcua.Manifest{}, fmt.Errorf("driver opcua-client: %s: %w", d.Manifest, err)
+		}
 	}
-	om, err := opcua.ParseManifest(raw)
-	if err != nil {
-		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: %s: %w", d.Manifest, err)
+	// The instances that share this driver's session: their bindings join
+	// its manifest, so check, run and a live I/O apply see one manifest.
+	owns := wiredOwns(d, d.Name)
+	for _, oc := range conns {
+		if !oc.Conn.Shared || !owns(oc.Conn.Driver) {
+			continue
+		}
+		merged, err := wirebind.MergeOPCUA(om, oc.Tags)
+		if err != nil {
+			return opcua.Manifest{}, fmt.Errorf("driver %s: instance %s: %w", d.Name, oc.Instance, err)
+		}
+		om = merged
 	}
 	return om, nil
 }
@@ -330,7 +400,7 @@ func opcuaManifest(fsys fs.FS, d DriverConfig) (opcua.Manifest, error) {
 // with the project's devices: merged in. A live I/O apply (ioconfig.go)
 // diffs it source by source.
 func modbusManifest(fsys fs.FS, d DriverConfig) (modbus.Manifest, error) {
-	if d.Manifest == "" && d.devices == nil {
+	if d.Manifest == "" && d.devices == nil && d.wired == nil {
 		return modbus.Manifest{}, fmt.Errorf("driver modbus: manifest (the imported modbus_manifest.yaml) is required")
 	}
 	var mm modbus.Manifest
@@ -350,6 +420,19 @@ func modbusManifest(fsys fs.FS, d DriverConfig) (modbus.Manifest, error) {
 		// the same driver so they share its scan and its status row.
 		var err error
 		if mm, err = d.devices.MergeModbus(mm); err != nil {
+			return mm, fmt.Errorf("driver modbus: %w", err)
+		}
+	}
+	if d.wired != nil {
+		// The struct wiring instances on this driver (#1458): a source per
+		// instance and a binding per from: and to: member, named by the
+		// member's full path, the key the runtime delivers and pushes.
+		add, problems := d.wired.ModbusManifest(wiredOwns(d, d.Name))
+		if err := wiring.Err(problems); err != nil {
+			return mm, err
+		}
+		var err error
+		if mm, err = wirebind.MergeModbus(mm, add); err != nil {
 			return mm, fmt.Errorf("driver modbus: %w", err)
 		}
 	}
@@ -386,6 +469,16 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 		dec.KnownFields(true)
 		if err := dec.Decode(&em); err != nil {
 			return nil, fmt.Errorf("driver eip: %s: %w", d.Manifest, err)
+		}
+		if d.wired != nil {
+			// The instances on this controller (struct wiring, #1458 slice
+			// 12): their bindings join the imported manifest, which holds
+			// the UDTs a fill reads.
+			add, problems := d.wired.EIPManifest(wiredOwns(d, d.Name), em)
+			if err := wiring.Err(problems); err != nil {
+				return nil, fmt.Errorf("driver eip: %w", err)
+			}
+			em.Tags = append(em.Tags, add...)
 		}
 		// The controller's connection status, as a BOOL input the logic
 		// checks before trusting its values: "<driver name>__Online" —

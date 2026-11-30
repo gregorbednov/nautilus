@@ -283,7 +283,12 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 		mu.Lock()
 	}
 	release = func() {
-		mu.Lock()
+		if !mu.TryLock() {
+			// A write to the controller, once begun, runs to its end
+			// (#1404): say why the stop waits, and how not to.
+			logf("waiting for the deploy under way to end; Ctrl-C again to leave now (a write to the controller already begun is then in doubt)")
+			mu.Lock()
+		}
 		defer mu.Unlock()
 		if sess != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -328,7 +333,12 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 			// replaces: let go of it first.
 			if sess != nil {
 				logf("closing the online session: the download replaces its project")
-				_ = sess.Close(ctx)
+				// Its own bounded time, as release does (#1410): a request
+				// that is already gone must not leave the agent holding the
+				// project online.
+				cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				_ = sess.Close(cctx)
+				ccancel()
 				sess = nil
 			}
 			if w := writer.LocalModuleWarning(fresh.target.Processor); w != "" {

@@ -49,8 +49,8 @@ What each role does at run time:
 | **[Sparkplug](/guides/sparkplug/#writes) NCMD/DCMD** | refused (logged and counted in `commandsRefused`), whatever `sparkplug.writable` opens | written when `sparkplug.writable` opens it | written when `sparkplug.writable` opens it | written when `sparkplug.writable` opens it |
 | **Kept across a restart** (needs a `retain:` section) | never; `retain: true` is a load error | never; `retain: true` is a load error | always | only with `retain: true` |
 | **Seeded from `init:`** | only when it has an `init:`, or when a [communications driver](#inputs-from-a-device-that-is-down) delivers it (then the zero of its type); otherwise a read before the first delivery faults the scan | its `init:`, else the zero of its `type:` ([not sent to the driver](#an-output-with-a-type-starts-at-zero) until something writes it); with neither, it exists from its first write | always: its `init:`, else the zero of its `type:` | always: its `init:`, else the zero of its `type:` |
-| **On a standby replica** | not read: a standby does no field I/O | not written: a standby runs no logic | not changed there: writes go to the leader | not changed there: a standby runs no logic |
-| **After a failover** | the new leader reads it on its first scan | the new leader writes every output on its first scan, except a typed one with no `init:` that nothing has written yet | reloaded from the retain store; with no `retain:` section, the new leader's own copy (its seed, on a replica that has never led) | the new leader's own copy (its seed, on a replica that has never led), unless `retain: true` reloads it from the retain store |
+| **On a standby** | not read: a standby does no field I/O | not written: a standby runs no logic | not changed there: writes go to the leader | not changed there: a standby runs no logic |
+| **After a failover** | the new leader reads it on its first scan | the new leader writes every output on its first scan, except a typed one with no `init:` that nothing has written yet | reloaded from the retain store; with no `retain:` section, the new leader's own copy (its seed, on a controller that has never led) | the new leader's own copy (its seed, on a controller that has never led), unless `retain: true` reloads it from the retain store |
 
 A `setpoint` or `state` tag with neither an `init:` nor a `type:` is a
 load error (`tag StartLevel: a setpoint needs init or type (its value from
@@ -219,6 +219,32 @@ Run := SkidRun AND Skid__Online;
 
 Once a real value arrives it replaces the seed. After a disconnect a tag
 holds its last value (quality `stale`), as it always has.
+
+### The first scan waits for the inputs
+
+A controller does not run its programs on nothing. At start, the first
+scan waits until every field driver has had its first try at its
+devices: each device has delivered a read, or failed its first attempt.
+While it waits, nothing scans: no program, no task, no output, no alarm.
+`FIRST_SCAN()` is then TRUE on that first real scan, which reads the
+delivered inputs, not their `init:` values. Timers start there, and the
+first scan's `dt` is one normal cycle, not the wait.
+
+The wait is usually short: a device that refuses the connection ends it
+when that first attempt fails. It is bounded at **2 seconds**, which a
+device that does not answer at all (a connect that times out) costs in
+full: past that the scan starts on what the drivers hold, the log says
+`inputs still not live` with the drivers still waited for, and those
+inputs read `notConnected` until they arrive. The rules in the table
+above still apply to their tags.
+
+`memory` and `replay` deliver at once, so a project without field
+hardware starts on its first tick, as before. While the wait lasts,
+`GET /api/state` and the `/api/stream` frames show it under `scan.inputsWait`, with `since` and
+`waitingFor` (the drivers by name). A redundant pair's takeover uses the
+same wait and the same bound
+([Redundancy](/guides/redundancy/)): a standby that polled all along takes over without
+waiting.
 
 ## Tags in scope: the rules
 

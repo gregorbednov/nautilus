@@ -51,10 +51,10 @@ type library struct {
 	// each name with every declaration of it (pous.go).
 	constDecls map[string]st.VarDecl
 	pous       map[string][]*pou
-	// enumMembers are the enumerations' member names, each with its
-	// type's name: a bare member (Idle) is an enumeration value, the
-	// writer's gap until enums are written.
-	enumMembers map[string]string
+	// enumMembers are the enumerations' member names, each with the
+	// names of the types that declare it: a bare member (Idle) is an
+	// enumeration value (enums.go).
+	enumMembers map[string][]string
 	// types is nautilus's own resolution of every TYPE, for seeding a start
 	// value the way the runtime does (nil when the TYPEs do not resolve:
 	// nautilus's lowering then refuses the program anyway).
@@ -67,6 +67,9 @@ type library struct {
 type structDef struct {
 	name   string // as declared
 	fields []st.VarDecl
+	// flattenErr is why STRUCT EXTENDS could not be flattened (a missing
+	// or non-struct base, a cycle, a repeated member); the type is refused.
+	flattenErr error
 }
 
 // libraryST is each library source as ST: an .st library as it is, a
@@ -115,7 +118,7 @@ func libraryParts(libs []string) []libSource {
 // blocks.
 func loadLibrary(libs []string, own []*st.Program) *library {
 	lib := &library{structs: map[string]*structDef{}, otherTypes: map[string]string{}, conflicts: map[string]string{},
-		fbs: map[string]string{}, funcs: map[string]string{}, consts: map[string]string{}, enumMembers: map[string]string{},
+		fbs: map[string]string{}, funcs: map[string]string{}, consts: map[string]string{}, enumMembers: map[string][]string{},
 		constDecls: map[string]st.VarDecl{}, pous: map[string][]*pou{}}
 	parts := libraryParts(libs)
 	var srcs []string
@@ -185,14 +188,19 @@ func loadLibrary(libs []string, own []*st.Program) *library {
 	}
 	for _, td := range all.TypeDecls {
 		k := strings.ToLower(td.Name)
-		if s, ok := td.Type.(*st.StructType); ok {
-			lib.structs[k] = &structDef{name: td.Name, fields: s.Fields}
+		if _, ok := td.Type.(*st.StructType); ok {
+			// STRUCT EXTENDS is flattened: a Siemens UDT has no inheritance, so
+			// it gets the base's members first, then its own. A refusal
+			// (missing base, cycle) is the compiler's to report.
+			fields, ferr := st.FlattenStruct(all.TypeDecls, td)
+			lib.structs[k] = &structDef{name: td.Name, fields: fields, flattenErr: ferr}
 			continue
 		}
 		lib.otherTypes[k] = td.Name
 		if e, ok := td.Type.(*st.EnumType); ok {
 			for _, m := range e.Members {
-				lib.enumMembers[strings.ToLower(m.Name)] = td.Name
+				km := strings.ToLower(m.Name)
+				lib.enumMembers[km] = append(lib.enumMembers[km], td.Name)
 			}
 		}
 	}
@@ -210,6 +218,9 @@ func typeSignature(td st.TypeDecl) string {
 		return "other:" + td.Type.String()
 	}
 	var b strings.Builder
+	if s.Base != "" {
+		fmt.Fprintf(&b, "extends:%s;", strings.ToLower(s.Base))
+	}
 	for _, f := range s.Fields {
 		init := ""
 		if f.Initial != nil {
@@ -257,19 +268,25 @@ func (w *writer) typeRefusal(typ string, seen map[string]bool) string {
 	}
 	k := strings.ToLower(sd.name)
 	if seen[k] {
-		return gapMessage(gapStructured, "the recursive type "+sd.name, "")
+		return gapMessage(gapOther, "the recursive type "+sd.name, "")
+	}
+	if sd.flattenErr != nil {
+		return sd.flattenErr.Error()
 	}
 	seen[k] = true
 	defer delete(seen, k)
 	for _, f := range sd.fields {
+		if why := boundsRefusal(f.Type); why != "" {
+			return fmt.Sprintf("member %s: %s", f.Name, why)
+		}
 		if why := w.typeRefusal(f.Datatype, seen); why != "" {
 			return fmt.Sprintf("member %s: %s", f.Name, why)
 		}
 		if f.Initial != nil && w.structOf(f.Datatype) != nil {
-			return fmt.Sprintf("member %s: %s", f.Name, gapMessage(gapStructured, "a struct member's initializer", ""))
+			return fmt.Sprintf("member %s: %s", f.Name, gapMessage(gapOther, "a struct member's initializer", ""))
 		}
 		if f.Initial != nil {
-			if _, why := constValue(w.lib, f.Initial); why != "" {
+			if _, why := w.memberInit(f); why != "" {
 				return fmt.Sprintf("member %s: its initial value: %s", f.Name, why)
 			}
 		}
@@ -280,24 +297,35 @@ func (w *writer) typeRefusal(typ string, seen map[string]bool) string {
 // sclType maps a declared type that is not a struct to its SCL spelling,
 // or says why not.
 func (w *writer) sclType(t string) (string, string) {
+	if isArrayType(t) {
+		return w.arrayDecl(t, nil)
+	}
 	typ, why := sclType(t)
 	if why == "" {
 		return typ, ""
 	}
 	k := strings.ToLower(strings.TrimSpace(t))
 	if name, ok := w.lib.conflicts[k]; ok {
-		return "", gapMessage(gapStructured, "the TYPE "+name+", which two programs declare differently", "nautilus gives each program its own; the tags DB takes one")
+		return "", gapMessage(gapOther, "the TYPE "+name+", which two programs declare differently", "nautilus gives each program its own; the tags DB takes one")
 	}
 	if name, ok := w.lib.fbs[k]; ok {
 		return "", gapMessage(gapOther, "the project's function block "+name+" here", "")
 	}
+	if en := w.enumOf(t); en != nil {
+		base, why := w.enumBase(en)
+		if why != "" {
+			return "", why
+		}
+		return sclType(base)
+	}
 	if name, ok := w.lib.otherTypes[k]; ok {
-		return "", gapMessage(gapStructured, "the type "+name, "enumerations and type aliases")
+		return "", gapMessage(gapOther, "the type alias "+name, "")
 	}
 	if fb := ir.LookupFBType(t); fb != nil && fb.Kind == ir.TypeFB && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(t)), "ARRAY") {
-		// A block of nautilus's library with no TIA instruction to map
-		// to (PID, TONR, …).
-		return "", gapMessage(gapPOUs, "nautilus's function block "+strings.ToUpper(strings.TrimSpace(t)), "it has no TIA instruction of the same behaviour")
+		// A block of nautilus's library where the writer has no form for
+		// it (nautilus's PID is written as a block of its own, pid.go,
+		// where a variable declares it).
+		return "", gapMessage(gapOther, "nautilus's function block "+strings.ToUpper(strings.TrimSpace(t))+" here", "")
 	}
 	return "", why
 }
@@ -335,13 +363,23 @@ func (w *writer) typeName(sd *structDef, path string) string {
 // type lacks, or a struct given something else than a map, is refused,
 // never dropped.
 func (w *writer) overrides(typ, path string, start any) ([]string, string) {
+	if isArrayType(typ) {
+		return w.arrayOverrides(typ, path, start)
+	}
 	sd := w.structOf(typ)
+	if sd == nil && w.enumOf(typ) != nil {
+		v, why := w.enumInit(typ, fmt.Sprint(start))
+		if why != "" {
+			return nil, why
+		}
+		return []string{path + " := " + v + ";"}, ""
+	}
 	if sd == nil {
 		lit, err := InitLiteral(start, typ)
 		if err != nil {
 			return nil, err.Error()
 		}
-		v, why := literal(lit)
+		v, why := literal(lit, typ)
 		if why != "" {
 			return nil, why
 		}
@@ -461,11 +499,15 @@ func (w *writer) udtSource(sd *structDef) ([]byte, string) {
 		}
 		line := "      " + sclName(f.Name) + " : " + t
 		if f.Initial != nil {
-			v, why := constValue(w.lib, f.Initial)
+			v, why := w.memberInit(f)
 			if why != "" {
 				return nil, fmt.Sprintf("member %s: its initial value: %s", f.Name, why)
 			}
 			line += " := " + v
+		} else if n, ok := w.enumStart(f.Datatype); ok {
+			line += " := " + n
+		} else if n := w.arrayStart(f.Datatype, nil); n != "" {
+			line += " := " + n
 		}
 		b.WriteString(line + ";\n")
 	}
@@ -485,9 +527,9 @@ func (w *writer) leaves(typ, path string) ([]leaf, string) {
 	sd := w.structOf(typ)
 	if sd == nil {
 		u := strings.ToUpper(strings.TrimSpace(typ))
-		init, ok := zero(u)
+		init, ok := w.zeroOf(u)
 		if !ok {
-			return nil, gapMessage(gapStructured, "a "+typ+" member here", "")
+			return nil, gapMessage(gapOther, "a "+typ+" member here", "")
 		}
 		return []leaf{{path: path, typ: u, init: init}}, ""
 	}
@@ -498,7 +540,7 @@ func (w *writer) leaves(typ, path string) ([]leaf, string) {
 			return nil, why
 		}
 		if f.Initial != nil && len(ls) == 1 {
-			v, why := constValue(w.lib, f.Initial)
+			v, why := w.memberInit(f)
 			if why != "" {
 				return nil, fmt.Sprintf("member %s: its initial value: %s", f.Name, why)
 			}
@@ -528,16 +570,26 @@ func (w *writer) seedCheck(typ string, start any) string {
 
 // shape is what a readable name holds below it, for Output.Symbol, with
 // the name as declared: members for a struct; any member one level down
-// for a function block instance; neither for a scalar.
+// for a function block instance; for an array, its dimensions and what
+// each element holds; none of these for a scalar.
 type shape struct {
 	name     string
 	instance bool
 	members  map[string]*shape // lower-cased
+	dims     []arrayDim
+	elem     *shape
 }
 
 // shapeOf is the shape of a name declared with type typ.
 func (w *writer) shapeOf(name, typ string) *shape {
 	s := &shape{name: name}
+	if isArrayType(typ) {
+		if a, _ := w.arrayOf(typ, nil); a != nil {
+			s.dims = a.dims
+			s.elem = w.shapeOf("", a.elem)
+		}
+		return s
+	}
 	sd := w.structOf(typ)
 	if sd == nil {
 		return s

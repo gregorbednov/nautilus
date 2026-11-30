@@ -113,6 +113,80 @@ can predate the extension's release PR and so name the wrong version. For an
 offline install, take the VSIX from the latest `vscode-v*` release (stable).
 In the CLI release notes, name the extension versions that go with it.
 
+Before the tag, if `quorum.releasedWire` (`quorum/wirepin_test.go`) is not
+`quorum.WireVersion`, set it to that version in the release commit: the
+release then ships the vote protocol, and every later version must read its
+frames, so a redundant pair's rolling upgrade keeps a leader and pages
+nobody (design, "Wire"; #1436).
+
+#1013: under the Kubernetes Lease a live I/O apply is refused at validate
+(`leaseModeRefusesKeep` in `internal/project/iokeep.go`), because a
+replica on v0.22.0 or older drops what a live apply keeps, and a
+Lease-mode replica cannot ask the others. Through every release of the
+first minor series after v0.22.0 (v0.23.x, if that is next), leave it as
+it is, and in that series' first release write its version here (first
+release that keeps a live apply: v0.23.0). In the next minor
+release (v0.24.0 then), in the release commit:
+
+- set `leaseModeRefusesKeep` to `false` and update its comment, or remove
+  it with `leaseModeKeepRefusal` and its case in `keptProblems`;
+- change `TestIOKeptRefusesLeaseMode` to expect the apply to validate;
+- in `guides/http-api.md`, replace the bullet "Not under the Kubernetes
+  Lease, for now" with one that says an upgrade straight from v0.22.0 or
+  older must deploy I/O changes, not apply them, until every replica runs
+  the new build (keep the pair's bullet, "Not while a pair runs mixed
+  versions");
+- in `guides/live-io-configuration.md`, the same for its Lease-mode
+  sentence;
+- in `docs/design/redundancy.md`, the sentence naming
+  `leaseModeRefusesKeep`;
+- and remove this paragraph.
+
+#1455: the first release that compacts a pair's operator-intent log
+(`compactRules` in `cmd/naut/pairrun.go`, set for the pair's log and the
+witness's). Before its tag:
+
+- [ ] **The compaction bench on a real Verdin**, only with the bench
+  owner's OK: not on the real-time core, nothing pinned to its cores,
+  nothing else running on the bench. Build it with `GOOS=linux
+  GOARCH=arm64 go test -c -tags oplogbench -o /tmp/oplog-bench.test
+  ./oplog` and copy it over. Run it on one core that is not the real-time
+  one, with its files on the eMMC, not a tmpfs:
+  `TMPDIR=<a directory on the eMMC> taskset -c <core> env GOMAXPROCS=1
+  GODEBUG=gctrace=1 OPLOG_BENCH_QUIET=130s OPLOG_BENCH_COMPACT=216000
+  ./oplog-bench.test -test.run '^TestOplogCompactBench$' -test.v
+  -test.timeout 2h`. Put its table on #1455. A write wait over 150 ms,
+  or a tick outside GC more than 5 ms later while compacting than in the
+  quiet window, holds the release.
+- [ ] **Record GC tick lateness on the real Verdin (quiet):** in the same
+  run's table, the quiet side of the "the same, all ticks" column (ticks
+  inside GC cycles included). Over 20 ms: open an issue before the tag.
+- [ ] **The release notes' "Upgrading" section carries these lines:**
+  - **The operator-intent log compacts itself** (#1455). Once all three
+    members run this release, the leader drops the log entries that no
+    longer decide anything (ended substitutes, cleared acknowledgements,
+    undone shelves, signed-out sessions). It keeps everything in force,
+    every note and checkout run, and the last 7 days. The first compaction
+    waits 7 days: the 7 days count from the first time all three members
+    run this release. A revert and a later re-upgrade do not restart them.
+    `naut redundancy status` says "compacted through seq N" once a log
+    is compacted.
+  - **Upgrade the witness too.** A member on an older release holds
+    compaction back. Once the log is big enough to compact and has
+    waited 7 days, the leader raises `oplog-compaction-blocked` naming it:
+    14 days after the upgrade at the earliest.
+  - **No downgrade past compaction.** Once its log is compacted, a
+    controller on an older release refuses to start ("compacted log:
+    update naut, or export notes and start a new log"), and a witness on
+    one answers 503 for the pair's log. The fix is to put this release
+    back. Going further back needs a new operator-intent log on all three
+    members, so the pair loses its acknowledgements, shelves, substitutes,
+    sessions, notes and checkout runs. Run `naut notes export` first; the
+    checkout runs have no export. The guide's "No downgrade past
+    compaction" has the details.
+
+After that release, remove this paragraph.
+
 ## Guard rails
 
 The extension's channel logic lives in two scripts that every workflow

@@ -206,7 +206,7 @@ check comes before the token check. See [Online edits](/guides/online-edits/).
 | `GET` | [`/api/parameters/patch`](#get-apiparameterspatch) | The plant-ahead values as a patch to the manifest (needs `parameters.writeBack`) |
 | `POST` | [`/api/parameters/import`](#post-apiparametersimport) | Apply a parameter set to the live setpoints, all or nothing (needs `config`) |
 | `GET` | [`/api/drivers`](#get-apidrivers) | Field driver and publisher status |
-| `GET` | [`/api/cluster`](#get-apicluster) | This replica's redundancy status |
+| `GET` | [`/api/cluster`](#get-apicluster) | This controller's redundancy status |
 | `POST` | [`/api/tags`](#post-apitags) | Write one tag or one member |
 | `GET` | [`/api/forces`](#forces) | The force table |
 | `POST` | [`/api/forces`](#forces) | Force a tag or member, or change a force |
@@ -243,9 +243,11 @@ check comes before the token check. See [Online edits](/guides/online-edits/).
 | `GET` | [`/api/config/schema`](#configuration-screens) | The manifest's JSON Schema, one section at a time (`?section=drivers`), or the list of sections |
 | `GET` | [`/api/config/files`](#configuration-screens) | The manifest and the files its drivers name, as what runs (needs the edit permission) |
 | `POST` | [`/api/config/commit`](#saving-a-change) | Save an applied candidate as a git commit (only where the controller runs from a git checkout) |
+| `POST` | [`/api/config/save`](#a-change-that-needs-a-restart) | Save a candidate that needs a restart (a device added or removed) as a git commit, to apply at the next restart |
 | `GET` | [`/api/config/patch`](#saving-a-change) | The applied change as a patch for `git apply` (needs the edit permission) |
 | `GET` | [`/api/history`, `/api/history/…`](#historian-proxy) | Forwarded to the historian |
 | `GET` | [`/api/audit`](#audit-journal) | Who changed what: the audit journal's recent entries |
+| `GET` | [`/api/audit.csv`](#audit-journal) | The same journal as CSV, oldest first, read from its files |
 | `GET` | [`/api/me`](/guides/auth/#browser-sign-in) | Who the request acts as, and what it may do |
 | `POST` | [`/api/elevate`](/guides/auth/#elevation) | A signed-in browser enters its password again, for the elevated permissions |
 | `GET` | [`/healthz`](#healthz-and-readyz) | Liveness: `200 ok` |
@@ -398,6 +400,28 @@ whether this controller accepts member writes, runs an alarm engine,
 reports quality, understands `delta=1` and `blocks=delta`, and holds a
 force table. `shelveTimes` is in **seconds**. Always `200`.
 
+An **instance** (a tag of a wired type, see
+[struct wiring](/guides/struct-wiring/)) also has an `instance` entry that
+says what each of its member entries is:
+
+```json
+"P101": { "desc": "Lift pump 1", "type": "Pump", "instance": { "members": {
+  "Running": { "kind": "from" },
+  "Speed": { "kind": "from" },
+  "Cmd.Start": { "kind": "to" },
+  "Cmd.SpeedRef": { "kind": "to", "readback": "Speed" }
+} } },
+"P101.Speed": { "unit": "%" }
+```
+
+`kind` is `from`, `to`, `both`, `memory` or `expr`; `POST /api/tags`
+refuses a `from` or `expr` member. `readback` names the member that shows
+what the device did with a `to`, so a screen can put the two side by side,
+and `event: true` marks a `to` that is never sent twice. Members are keyed
+as the `TYPE` spells them. A member with no entry takes its nearest listed
+ancestor's kind (`Cmd` listed whole covers `Cmd.Start`), else it is memory.
+A member's unit and description are its own `tags` entry.
+
 ### `GET /api/parameters`
 
 A **parameter** is a scalar `setpoint` with an `init:` in the manifest: the
@@ -438,6 +462,19 @@ from outside the logic: `user:…`, `token:…`, `sparkplug`, `opcua`, or
 already put in the repo (it waits for a redeploy), and `unwritable` when the
 write-back cannot edit its `init:`. The answer's `writeBack` is the manifest's
 mode.
+
+A wired instance's retained memory member is a parameter too, named by its
+path (`"name": "P102.SpeedSP"`), when the project writes its initial value
+(the instance's `set:`, else the `TYPE`); its `init` is that value, and a
+member of any type is listed. `manual` is set on one the tools cannot pull,
+reset or import yet (a `TIME`, `STRING` or enumeration member), saying what
+to do by hand; an import naming it is refused with that text. `instance`
+names the member's instance. A member that moved with no write from outside
+shows `editedBy: "program"`, and one the program last changed is never
+written back. A retained
+member a load did not take back (gone, its type changed, or no longer
+retained) is named in `/api/state`'s `retainDiscardedMembers`
+([struct wiring](/guides/struct-wiring/#memory-members)).
 
 ### Writing tuned values back to Git
 
@@ -575,7 +612,7 @@ and `extra` are the driver's own; each protocol guide documents its
 
 ### `GET /api/cluster`
 
-This replica's own view of [redundancy](/guides/redundancy/#redundancy).
+This controller's own view of [redundancy](/guides/redundancy/#redundancy).
 Without redundancy it answers as a standalone leader:
 
 ```sh
@@ -585,7 +622,7 @@ curl -s localhost:8080/api/cluster
 {"mode":"standalone","pod":"","leader":"","isLeader":true,"transitions":0}
 ```
 
-Always answered by the replica you asked, never forwarded to the leader.
+Always answered by the controller you asked, never forwarded to the leader.
 With an `auth:` block it needs `read`, like every read. A load balancer or
 probe that only wants to find the leader asks `/readyz` instead.
 
@@ -597,7 +634,7 @@ nothing else: no role, version or tag.
 
 | | `200 ok` | `503 not ready` |
 | --- | --- | --- |
-| `GET /healthz` | whenever the controller serves HTTP, on every replica | never |
+| `GET /healthz` | whenever the controller serves HTTP, on every controller | never |
 | `GET /readyz` | a controller without redundancy, or the leader | a standby, no leader known, or a leader whose scans have stopped |
 
 Use `/healthz` as a liveness probe: a standby answers it too, so it is
@@ -1320,11 +1357,19 @@ curl -s -X POST localhost:8080/api/io/staged/1/apply
     manifest again. The apply answers `kept: false`. An apply on a
     project with `redundancy:` and no `retain:` block is refused (check
     `kept`).
-  - **Not while a pair runs mixed versions.** A controller built before
-    this ignores what is kept: if it takes over, it runs the manifest's
-    addresses and its next save clears what was kept. During a rolling
-    upgrade of a redundant pair, make no live I/O apply until both
-    replicas run the new build.
+  - **Not while a pair runs mixed versions.** A controller on v0.22.0 or
+    older ignores what is kept: if it takes over, it runs the manifest's
+    addresses and its next save clears what was kept. A pair (`peers:`)
+    checks: each controller says at its peer hello that it keeps a live
+    apply, and until the other has said so an apply is refused (check
+    `kept`). Finish the upgrade, then apply.
+  - **Not under the Kubernetes Lease, for now.** Its replicas have no
+    hello, so a replica cannot tell whether the others keep a live apply.
+    An apply on a project with `redundancy:` and no `peers:` is refused
+    (check `kept`): deploy the change instead. This lifts in the next
+    minor release after the first that keeps a live apply. Upgrading from
+    v0.22.0 or older straight to that one, deploy I/O changes, not apply
+    them, until every replica runs the new build.
 
   While what runs differs from the manifest, `config` on every frame
   says so (and `config.notKept` says if it would not survive a restart),
@@ -1421,6 +1466,40 @@ needs the config permission and, for a browser sign-in, a fresh password
 (it is elevated, like an apply); the journal records `config.commit` under
 the principal, with the commit, branch and files. The journal being down
 refuses it, like an apply.
+
+### A change that needs a restart
+
+A device or driver added or removed, the tag set and a device's struct are
+fixed while the runtime runs, so a candidate that changes them fails
+validation (`topology`, `tags`, `device-type` or `fields`, with *restart to
+apply this*) and cannot be applied. If that is the **only** thing wrong with it,
+the validation says `"needsRestart": true` and the change can still be saved.
+"Only" is checked: the output-conflict check still runs (two tags commanding
+one point), the candidate is loaded as a whole project (programs, tags, every
+section: a `load` check), and nothing may change outside `driver:`, `drivers:`
+and `devices:` in the manifest, so a candidate that also edits anything else is
+made in the repository instead:
+
+- **`POST /api/config/save`** with `{"id": "<validated candidate>", "message": "<subject, optional>"}`
+  writes the candidate's files into the checkout and commits exactly those
+  files, as the principal, with the same refusals as a commit (only files the
+  manifest names, never over a file edited since the controller booted).
+  The answer is `{"commit", "branch", "files", "by", "at", "pending": true}`
+  and the candidate then carries who saved it (`saved`). **Nothing running
+  changes**: it applies when the controller next restarts, which stops the scan
+  while it starts again from the committed files. On a redundant pair, restart
+  the standby first, then switch over, then restart the former leader. The
+  controller never restarts itself for this. A save writes only files the
+  manifest already names, so vendor a new profile or driver manifest in the
+  repository first (`naut devices add <profile>`), commit it, then save the
+  change; while a saved change waits for a restart, another save or commit to
+  the same file is refused, so it cannot be undone by accident. A candidate invalid for any other
+  reason is refused (`409`); the journal records `config.save`. A valid
+  candidate is applied and then committed, not saved this way.
+
+The configuration screen shows this as *Save for restart* beside the failed
+check. A device added or removed live, without the restart, is tracked in
+[#1290](https://github.com/joyautomation/nautilus/issues/1290).
 
 A commit saves what runs, so only the candidate whose apply is in force can
 be committed: after a later apply, or an automatic revert, the earlier id is
@@ -1577,6 +1656,22 @@ journalled by the leader that applies it; one a standby answers itself
 (`503` while it holds the lease with its scans stalled, `502` when the
 leader cannot be reached) is journalled by the standby.
 
+### Export as CSV
+
+`GET /api/audit.csv` takes the same filters as `/api/audit` (`from`, `to`,
+`user`, `action`, `target`, `result`) and needs the same permission
+(`audit`, or the token). It answers `text/csv` as a download, oldest first,
+with the columns `ts, seq, id, user, source, action, target, result,
+before, after, from, session, detail` (`before`, `after` and `detail` as
+JSON text). There is **no row limit** unless you send `limit`: an export is
+the whole range. With the journal on disk it reads the journal's files, one
+line at a time, so a range reaches back past the recent entries
+`/api/audit` holds, as far as the files are kept (`audit.keep-days`); without
+one (the playground) it is those recent entries. A cell that starts with
+`=`, `+`, `-` or `@` gets a leading `'` so a spreadsheet shows it as text.
+The kit's `AuditTable` has an Export CSV button that sends the filter in
+the toolbar.
+
 ### When the journal cannot be written
 
 Setting a force or changing the program must never happen unrecorded, so
@@ -1661,7 +1756,7 @@ variable empty stops `naut run` at start, naming the variable.
 - **Several controllers share one database.** Rows carry a `controller`
   column: the project's name, plus `NAUTILUS_NODE` on a redundant pair or
   `POD_NAME` in a cluster (run it as a StatefulSet, so the name and the
-  journal's volume stay with the replica).
+  journal's volume stay with the controller).
 - **It never writes over itself.** The copy is only ever added to. If the
   journal no longer matches what the copy holds (a copied line changed,
   lines cut off the end, or a line that doesn't chain on from the copy's
@@ -1787,7 +1882,7 @@ own status codes come back unchanged.
 | `500` | `server.historian` is not a valid URL | `bad historian url: …` |
 | `502` | The historian did not answer | `historian unavailable: …` |
 
-## On a standby replica
+## On a standby
 
 With [redundancy](/guides/redundancy/#redundancy), a standby forwards every
 `/api/` request to the leader, except `GET /api/cluster` and

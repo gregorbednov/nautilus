@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sort"
 	"sync"
@@ -85,6 +86,11 @@ type Multi struct {
 	// gates are the write gates installed so far (SetWriteGate, then any
 	// SetPlainGate), in order, replayed onto a child Replace brings in.
 	gates []func(Driver)
+
+	// unclaimed are the keys a WriteOutputs held that no child takes, each
+	// logged the first time (WriteOutputs). Under unclaimedMu.
+	unclaimedMu sync.Mutex
+	unclaimed   map[string]bool
 }
 
 // NewMulti composes drivers into one. Every child must be named, the names
@@ -288,13 +294,16 @@ func (m *Multi) OutputNames() []string {
 	return out
 }
 
-// ReadInputs is the plain-Driver read: a fresh merged map each call.
+// ReadInputs is the plain-Driver read: a fresh merged map each call. On a
+// *PartialReadError the map holds what the healthy children delivered.
 func (m *Multi) ReadInputs() (Values, error) {
 	dst := Values{}
-	if err := m.ReadInputsInto(dst); err != nil {
+	err := m.ReadInputsInto(dst)
+	var pe *PartialReadError
+	if err != nil && !errors.As(err, &pe) {
 		return nil, err
 	}
-	return dst, nil
+	return dst, err
 }
 
 // ReadInputsInto fans the read out and merges the deliveries, honouring the
@@ -304,60 +313,99 @@ func (m *Multi) ReadInputs() (Values, error) {
 // to ReadInputs. Afterwards dst describes THIS delivery — a key no child
 // delivered any more is removed.
 //
-// A failing child fails the whole read, the same way a single driver's
-// failed poll does: the runtime holds last-known values and the error names
-// the child, so "which bus?" is never a debugging step. Values other
-// children delivered in the same call stay merged into dst but unused —
-// per-child partial delivery is a quality story (Stale via Quality()), not
-// a partial-read story.
+// A failing child fails only its own inputs (#1502): dst still holds every
+// healthy child's values, and the result is a *PartialReadError naming
+// each failed child, listing its inputs (held at their last value by the
+// runtime, Stale) and its online companions (written FALSE by the
+// runtime), so one bus that cannot read never freezes the others. That
+// holds when every child fails too: each companion still goes FALSE. A
+// child that is itself a composite and delivers in part adds what it
+// delivered and its own held and offline lists.
 func (m *Multi) ReadInputsInto(dst Values) error {
 	m.set.RLock()
 	defer m.set.RUnlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var errs []error
+	var held, offline []string
 	delivered := make(map[string]struct{}, len(dst))
+	take := func(vals Values) {
+		for k, v := range vals {
+			dst[k] = v
+			delivered[k] = struct{}{}
+		}
+	}
+	failed := func(c NamedDriver, err error, vals Values) {
+		errs = append(errs, fmt.Errorf("driver %q: %w", c.Name, err))
+		var pe *PartialReadError
+		if errors.As(err, &pe) {
+			take(vals) // an inner composite's healthy children
+			held = append(held, pe.held...)
+			offline = append(offline, pe.offline...)
+			return
+		}
+		if owner, ok := c.Driver.(tagOwner); ok {
+			held = append(held, owner.InputNames()...)
+		}
+		offline = append(offline, OnlineTagsOf(c.Driver)...)
+	}
 	for i, c := range m.children {
 		if br, ok := c.Driver.(BatchReader); ok {
 			if m.scratch[i] == nil {
 				m.scratch[i] = Values{}
 			}
 			if err := br.ReadInputsInto(m.scratch[i]); err != nil {
-				errs = append(errs, fmt.Errorf("driver %q: %w", c.Name, err))
+				failed(c, err, m.scratch[i])
 				continue
 			}
-			for k, v := range m.scratch[i] {
-				dst[k] = v
-				delivered[k] = struct{}{}
-			}
+			take(m.scratch[i])
 			continue
 		}
 		vals, err := c.Driver.ReadInputs()
 		if err != nil {
-			errs = append(errs, fmt.Errorf("driver %q: %w", c.Name, err))
+			failed(c, err, vals)
 			continue
 		}
-		for k, v := range vals {
-			dst[k] = v
-			delivered[k] = struct{}{}
-		}
+		take(vals)
 	}
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
+	// What no child delivered this time is no part of this delivery: a
+	// failed child's keys from an earlier read included, or the runtime
+	// would take them as delivered again.
 	for k := range dst {
 		if _, ok := delivered[k]; !ok {
 			delete(dst, k)
 		}
 	}
-	return nil
+	if len(errs) == 0 {
+		return nil
+	}
+	return NewPartialReadError(errors.Join(errs...), held, offline)
+}
+
+// OnlineTags is every child's online companions (OnlineTagsOf), so a set
+// inside another set names them exactly too.
+func (m *Multi) OnlineTags() []string {
+	m.set.RLock()
+	defer m.set.RUnlock()
+	var out []string
+	for _, c := range m.children {
+		out = append(out, OnlineTagsOf(c.Driver)...)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // WriteOutputs routes each value to the child whose OutputNames claim it
 // and skips children that own none of this delivery. A value no child
-// claims is dropped silently — the same tolerance a single driver extends
-// to a tag it has no binding for. Errors from several children are joined,
-// each naming its child.
+// claims reaches no device: it is not an error (a declared output tag no
+// driver binds is legal, and an error here would fail every push, the
+// claimed keys' too), but it is never dropped without a word either. The
+// first time a key arrives unclaimed it is logged, naming it, and Unclaimed
+// lists it from then on. (The runtime refuses at start an instance whose
+// to: or both: leaf no driver claims, so a command of a wired instance
+// never gets here.) When any child fails its share, the result is a
+// *PartialWriteError: the children's errors joined, each naming its child,
+// and which keys the other children took.
 func (m *Multi) WriteOutputs(vals Values) error {
 	m.set.RLock()
 	defer m.set.RUnlock()
@@ -365,6 +413,7 @@ func (m *Multi) WriteOutputs(vals Values) error {
 	for k, v := range vals {
 		i, ok := m.outOwner[k]
 		if !ok {
+			m.noteUnclaimed(k)
 			continue
 		}
 		if perChild[i] == nil {
@@ -379,9 +428,85 @@ func (m *Multi) WriteOutputs(vals Values) error {
 		}
 		if err := m.children[i].Driver.WriteOutputs(sub); err != nil {
 			errs = append(errs, fmt.Errorf("driver %q: %w", m.children[i].Name, err))
+			perChild[i] = nil // not taken
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) == 0 {
+		return nil
+	}
+	taken := map[string]bool{}
+	for _, sub := range perChild {
+		for k := range sub {
+			taken[k] = true
+		}
+	}
+	return NewPartialWriteError(errors.Join(errs...), taken)
+}
+
+// PartialWriteError is the error of a push that some of a composite
+// driver's children failed while the others took their share
+// (Multi.WriteOutputs). The runtime counts what was taken as handed over
+// (#1497), so an event: command a healthy child took is not handed to it
+// again, and only the failing children's commands are retried.
+//
+// Experimental: the shape may change while struct wiring (#1458) settles.
+type PartialWriteError struct {
+	err   error
+	taken map[string]bool
+}
+
+// NewPartialWriteError is a PartialWriteError for err, whose taken keys
+// were handed over to a child that took them. A key not in taken counts
+// as not handed, so a composite that cannot tell fails safe: its commands
+// are retried.
+func NewPartialWriteError(err error, taken map[string]bool) *PartialWriteError {
+	return &PartialWriteError{err: err, taken: taken}
+}
+
+func (e *PartialWriteError) Error() string {
+	if e.err == nil {
+		return "some children of a composite driver failed their share of a push"
+	}
+	return e.err.Error()
+}
+
+func (e *PartialWriteError) Unwrap() error { return e.err }
+
+// Taken says whether key was in the share of a child that took its write.
+// An unknown key, and every key of the zero value, is not taken.
+func (e *PartialWriteError) Taken(key string) bool { return e.taken[key] }
+
+// noteUnclaimed logs key the first time a write holds it and no child
+// claims it.
+func (m *Multi) noteUnclaimed(key string) {
+	m.unclaimedMu.Lock()
+	defer m.unclaimedMu.Unlock()
+	if m.unclaimed[key] {
+		return
+	}
+	if m.unclaimed == nil {
+		m.unclaimed = map[string]bool{}
+	}
+	m.unclaimed[key] = true
+	names := make([]string, len(m.children))
+	for i, c := range m.children {
+		names[i] = c.Name
+	}
+	slog.Warn("multi-driver: a write reaches no driver: no driver in the set takes this output, so its value goes nowhere",
+		"key", key, "drivers", names)
+}
+
+// Unclaimed lists, sorted, every key a WriteOutputs held that no child
+// claimed (each is logged once, when first seen).
+func (m *Multi) Unclaimed() []string {
+	m.unclaimedMu.Lock()
+	defer m.unclaimedMu.Unlock()
+	out := make([]string, 0, len(m.unclaimed))
+	for k := range m.unclaimed {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Quality merges the children's reports. Ownership is disjoint, so the
@@ -434,8 +559,9 @@ func (m *Multi) BeginScan() {
 	}
 }
 
-// InputsReady is true when every child that can say so is ready: a
-// takeover runs on the whole delivery, so it waits for the slowest child.
+// InputsReady is true when every child that can say so is ready: a first
+// scan (a start or a takeover) runs on the whole delivery, so it waits
+// for the slowest child.
 // Every such child is asked (each may look at its write gate). A set with
 // no such child is always ready.
 func (m *Multi) InputsReady() bool {
@@ -448,6 +574,20 @@ func (m *Multi) InputsReady() bool {
 		}
 	}
 	return ready
+}
+
+// InputsPending names the children whose inputs have not arrived, in set
+// order (io.InputsPending).
+func (m *Multi) InputsPending() []string {
+	m.set.RLock()
+	defer m.set.RUnlock()
+	var out []string
+	for _, c := range m.children {
+		if r, ok := c.Driver.(InputsReadier); ok && !r.InputsReady() {
+			out = append(out, c.Name)
+		}
+	}
+	return out
 }
 
 // Start fans out to every child with its own loop to launch (eip's poll
@@ -504,7 +644,11 @@ func (m *Multi) SetSendGate(gate SendGate) {
 // PlainGated is a driver whose write gate is only a gate. Open, it acts
 // exactly as with no gate; closed, it sends nothing of its own (no
 // re-assert, no queued command); reopened, it forgets what it sent and
-// asks for every output (OutputsRequester). Such a driver can take a gate
+// asks for every output (OutputsRequester), or, for event commands that
+// must never go out twice, takes the next value handed over as a baseline
+// (hw.Base, a Redfish reset or an SNMP SET; there a command queued before
+// the gate closed waits, and goes out on reopen while younger than its
+// source's stale-after). Such a driver can take a gate
 // that has nothing to do with redundancy. `naut run` gives it one in
 // every project, open while the scans are live, so a hung scan stops its
 // keep-alives (#625). A driver that reads "a gate is installed" as "I am
@@ -562,7 +706,29 @@ var (
 	_ QualityReporter  = (*Multi)(nil)
 	_ OutputsRequester = (*Multi)(nil)
 	_ InputsReadier    = (*Multi)(nil)
+	_ InputsPending    = (*Multi)(nil)
 
 	_ interface{ SetWriteGate(func() bool) } = (*Multi)(nil)
 	_ SendGated                              = (*Multi)(nil)
 )
+
+// OutputForgetter is a driver that sends an output only when its value
+// differs from what it last sent. ForgetOutput makes it forget that for one
+// output, so the next value handed over is sent even if it repeats the
+// last. The runtime calls it for a struct wiring both: member's new command
+// (#1458 slice 12): the peer may have moved off the value since, and the
+// command must go out though the value is the one last sent.
+type OutputForgetter interface {
+	ForgetOutput(name string)
+}
+
+// ForgetOutput passes the output to the child that owns it.
+func (m *Multi) ForgetOutput(name string) {
+	m.set.RLock()
+	defer m.set.RUnlock()
+	if i, ok := m.outOwner[name]; ok {
+		if f, ok := m.children[i].Driver.(OutputForgetter); ok {
+			f.ForgetOutput(name)
+		}
+	}
+}

@@ -46,6 +46,8 @@ import (
 	"github.com/joyautomation/nautilus/lang/st"
 	"github.com/joyautomation/nautilus/runtime"
 	"github.com/joyautomation/nautilus/server"
+	"github.com/joyautomation/nautilus/wirebind"
+	"github.com/joyautomation/nautilus/wiring"
 )
 
 // ManifestName is the file that marks a directory as a manifest project.
@@ -91,6 +93,14 @@ type Manifest struct {
 	// server, check) sees one composed tag list.
 	TagFiles []string    `yaml:"tag-files"`
 	Tags     []TagConfig `yaml:"tags"`
+	// Wirings, Instances and WiringFiles are struct wiring (#1458,
+	// docs/design/one-struct-model.md): where each member of a plain TYPE
+	// comes from, and the tags of those types (composeWiring). WiringFiles
+	// is the include file: each holds wirings: and instances: and is
+	// resolved inside the project like tag-files:.
+	Wirings     []wiring.Wiring   `yaml:"wirings"`
+	Instances   []wiring.Instance `yaml:"instances"`
+	WiringFiles []string          `yaml:"wiring-files"`
 	// TagMeta layers HMI documentation onto tags declared elsewhere — keyed
 	// by tag name, or by a dotted path (`P101.Speed`) for one field of a
 	// UDT tag. Documentation only; it cannot change a tag's role or seed.
@@ -109,11 +119,29 @@ type Manifest struct {
 	// ids with `plant:`. Absent, nothing changes.
 	PlantFile string           `yaml:"plant"`
 	Devices   []devbind.Device `yaml:"devices"`
+	// DeviceCommands is how the rows make a writable point's command:
+	// "tags" (the default for now) a command tag beside the device's struct
+	// tag (PUMP_ControlWord), "members" a member of the struct (PUMP.Cmd.
+	// ControlWord) with the read-back beside it, the rows produced as
+	// struct wiring (docs/design/one-struct-model.md §12).
+	DeviceCommands string `yaml:"device-commands"`
 	// devices is Devices resolved against profiles/ (ReadManifest).
-	devices   *devbind.Set     `yaml:"-"`
-	plant     *plant.Plant     `yaml:"-"`
-	Sparkplug *SparkplugConfig `yaml:"sparkplug"`
-	OPCUA     *OPCUAConfig     `yaml:"opcua"`
+	devices *devbind.Set `yaml:"-"`
+	// wired is the struct wiring resolved (composeWiring); nil when the
+	// manifest has none.
+	wired *wirebind.Set `yaml:"-"`
+	// exprShadows are the expr: members that read a sibling where a
+	// project tag of the same name exists (composeWiring): warnings.
+	exprShadows []string `yaml:"-"`
+	// wiringWarnings: what naut check says about the instances'
+	// connections (wiredWarnings).
+	wiringWarnings []string `yaml:"-"`
+	// wiredAlarms are the instances' alarms and comms-loss alarms
+	// (wiredAlarmsOf); nil without instances.
+	wiredAlarms *wiredAlarmSet   `yaml:"-"`
+	plant       *plant.Plant     `yaml:"-"`
+	Sparkplug   *SparkplugConfig `yaml:"sparkplug"`
+	OPCUA       *OPCUAConfig     `yaml:"opcua"`
 	// Channels are the communication channels the programs' READ and
 	// WRITE blocks name by ID (IEC 61131-5): one peer each, reached by one
 	// protocol. A driver moves the same tags every scan; a channel moves
@@ -494,10 +522,8 @@ type RedundancyConfig struct {
 	// their sum must stay under a quarter of the lease. Pair only.
 	NetDelay   Duration `yaml:"net-delay"`
 	SendMargin Duration `yaml:"send-margin"`
-	// Experimental opts in to a pair before state streaming (#710 step
-	// 4): until then a takeover starts from the new leader's own retained
-	// values, so a setpoint the old leader took is lost. A pair without it
-	// is refused. It goes away when step 4 lands.
+	// Experimental was the pair's opt-in while #710 was open. A pair no
+	// longer needs it; it is still read, so a manifest that has it loads.
 	Experimental bool `yaml:"experimental"`
 	// PublicURLs are the pair's controllers as a browser reaches them, by
 	// node name ({a: https://plc-a.plant.lan, b: …}): where a standby
@@ -603,10 +629,6 @@ func checkPublicURLs(urls map[string]string) error {
 	return nil
 }
 
-// PairColdTakeover is what an experimental pair says at every start: what
-// a takeover keeps, hot (#710 S2) or cold.
-const PairColdTakeover = "a takeover goes on hot from the leader's newest state image when the standby is in sync with it (timers, counters, SFC steps and state tags continue; FIRST_SCAN() is still TRUE on its first scan), and is cold otherwise (program state restarts from the field, the retained values kept); either way a setpoint written in the last stream interval before a crash (up to a lease before an isolation) is lost"
-
 // DefaultStreamBudget is the state stream's bytes a second when the
 // manifest names none (1 MB/s).
 const DefaultStreamBudget = 1_000_000
@@ -693,7 +715,7 @@ func checkRedundancy(r *RedundancyConfig) error {
 		case r.StateDir != "":
 			return errors.New("redundancy.state-dir needs peers:; the Kubernetes Lease mode keeps no voter state")
 		case r.Experimental:
-			return errors.New("redundancy.experimental applies to a redundant pair (peers:); the Kubernetes Lease mode is not experimental")
+			return errors.New("redundancy.experimental applies to a redundant pair (peers:), which no longer needs it either: remove the key")
 		case r.NetDelay != 0 || r.SendMargin != 0:
 			return errors.New("redundancy.net-delay and send-margin apply to a redundant pair (peers:): they set its write gate's fence margin")
 		case r.PublicURLs != nil:
@@ -712,9 +734,6 @@ func checkRedundancy(r *RedundancyConfig) error {
 			return errors.New("redundancy.failback is for a redundant pair (peers:): there is no other controller to fail back to")
 		}
 		return nil
-	}
-	if !r.Experimental {
-		return errors.New("redundancy.peers: a redundant pair is experimental for now: " + PairColdTakeover + ". Set redundancy.experimental: true to run it knowing that")
 	}
 	for name := range r.Peers {
 		if name != "a" && name != "b" {
@@ -1104,6 +1123,10 @@ type TagConfig struct {
 	// must be inside (#718).
 	Min *float64 `yaml:"min"`
 	Max *float64 `yaml:"max"`
+
+	// instance makes the tag an instance of a wired type (composeWiring):
+	// its members' kinds. Not a manifest key; a tags: row cannot set it.
+	instance *runtime.InstanceDef `yaml:"-"`
 }
 
 // MetaConfig is HMI documentation for a tag, kept separate from the tag's
@@ -1214,6 +1237,18 @@ type DriverConfig struct {
 	// it on the Modbus driver, and on each OPC UA device's own driver);
 	// not a manifest key.
 	devices *devbind.Set `yaml:"-"`
+	// wired are the project's instances; the Modbus driver their sources
+	// name carries their bindings (withWired). Not a manifest key.
+	wired *wirebind.Set `yaml:"-"`
+	// wiredByType: this is the driver a source's driver: modbus or
+	// opcua-client (the type, not an entry's name) resolves to.
+	wiredByType bool `yaml:"-"`
+	// wiredConn is the instance connection an opcua-client driver Load made
+	// for a source with its own endpoint (wirebind.Conn.ID), and
+	// wiredFrom names the drivers: section it was made from ("" for none);
+	// not manifest keys.
+	wiredConn string `yaml:"-"`
+	wiredFrom string `yaml:"-"`
 	// opcuaDevice is the OPC UA device an opcua-client driver Load made
 	// for a devices: row is; not a manifest key.
 	opcuaDevice string `yaml:"-"`
@@ -1302,6 +1337,13 @@ type Project struct {
 	sparkplug *SparkplugConfig
 	drivers   []nio.NamedDriver // the configured drivers, named; nil for the implicit memory loopback
 	devices   *devbind.Set      // devices: resolved; nil when none
+	wired     *wirebind.Set     // struct wiring resolved; nil when none
+	// exprShadows: an expr: member's sibling hides a project tag (warnings).
+	exprShadows []string
+	// wiringWarnings: how the instances' connections connect (warnings).
+	wiringWarnings []string
+	// wiredAlarms: the instances' alarms and comms-loss alarms.
+	wiredAlarms *wiredAlarmSet
 	// Plant is the plant model (plant:), nil when the manifest has none.
 	Plant *plant.Plant
 
@@ -1359,7 +1401,10 @@ type Project struct {
 	// alarms.notify: ones: what a controller composes in (the cameras'
 	// snapshot on alarm, #724).
 	AlarmNotifiers []alarm.Notifier
-	checkout       any // the sheet, see CheckoutSheet
+	// PairAlarm, set by `naut run` on a pair member, is the no-leader
+	// alarm it raises on an engine of its own (#1436, alarms_pair.go).
+	PairAlarm *PairAlarm
+	checkout  any // the sheet, see CheckoutSheet
 
 	// Retain/Redundancy carry the manifest's sections for `naut run`
 	// to wire; Load itself constructs nothing — check, build, and the LSP
@@ -1435,6 +1480,19 @@ func (p *Project) Drivers() []nio.NamedDriver { return p.drivers }
 // Devices is the project's devices: resolved against profiles/; nil when
 // it declares none.
 func (p *Project) Devices() *devbind.Set { return p.devices }
+
+// Wired is the project's struct wiring resolved: its instances; nil when it
+// has none.
+func (p *Project) Wired() *wirebind.Set { return p.wired }
+
+// ExprShadows are the warnings for expr: members whose bare name reads a
+// sibling member where a project tag of the same name exists: the sibling
+// wins (one-struct-model §6), as a local does over a tag.
+func (p *Project) ExprShadows() []string { return p.exprShadows }
+
+// WiringWarnings are what naut check says about the instances'
+// connections: security None, a node read by namespace index alone.
+func (p *Project) WiringWarnings() []string { return p.wiringWarnings }
 
 func (p *Project) RetainNames() (configMap, file string) {
 	configMap, file = p.Name+"-retain", "retain.json"
@@ -1554,7 +1612,18 @@ func readManifest(fsys fs.FS, name string, noSheet bool) (*Manifest, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: devices: %w", name, err)
 		}
+		switch m.DeviceCommands {
+		case "", devbind.CommandsTags:
+		case devbind.CommandsMembers:
+			if err := set.UseMembers(); err != nil {
+				return nil, fmt.Errorf("%s: device-commands: members: %w", name, err)
+			}
+		default:
+			return nil, fmt.Errorf("%s: device-commands %q is not one of %s, %s", name, m.DeviceCommands, devbind.CommandsTags, devbind.CommandsMembers)
+		}
 		m.devices = set
+	} else if m.DeviceCommands != "" {
+		return nil, fmt.Errorf("%s: device-commands: %s, and the project has no devices:", name, m.DeviceCommands)
 	}
 	if m.PlantFile != "" {
 		pf, err := projectPath(m.PlantFile)
@@ -1586,6 +1655,9 @@ func readManifest(fsys fs.FS, name string, noSheet bool) (*Manifest, error) {
 	if err := composeTags(fsys, &m, name); err != nil {
 		return nil, err
 	}
+	if err := composeWiring(fsys, &m, name, raw); err != nil {
+		return nil, err
+	}
 	if err := composeAlarms(fsys, &m); err != nil {
 		return nil, err
 	}
@@ -1598,8 +1670,8 @@ func readManifest(fsys fs.FS, name string, noSheet bool) (*Manifest, error) {
 	if m.authPolicy, err = compileAuth(m.Auth); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	if m.Auth != nil && m.Auth.OIDC != nil && m.Redundancy != nil {
-		return nil, fmt.Errorf("%s: %w", name, errOIDCPair)
+	if m.Auth != nil && m.Auth.OIDC != nil && m.Redundancy != nil && !m.Redundancy.Pair() {
+		return nil, fmt.Errorf("%s: %w", name, errOIDCLease)
 	}
 	if m.Server.TLS != nil && m.Server.TLS.SelfSigned && m.Redundancy != nil {
 		return nil, fmt.Errorf("%s: %w", name, errSelfSignedPair)
@@ -1972,10 +2044,6 @@ func Load(fsys fs.FS, name string) (*Project, error) {
 			return nil, errors.New("redundancy.failback needs a retain: section: whether failback is suspended (and by whom) is kept in the retain store, so a takeover keeps an operator's suspend")
 		}
 	}
-	if m.Redundancy.Pair() && m.Sparkplug != nil {
-		// #798: both controllers would publish as the same edge node.
-		return nil, errors.New("sparkplug: a redundant pair can't run a Sparkplug edge node yet: both controllers would publish as the same edge node, fighting over its session (#798). Remove sparkplug: from this project, or run the edge on one controller outside the pair")
-	}
 	if opts.Channels, err = buildChannels(m); err != nil {
 		return nil, err
 	}
@@ -2100,6 +2168,10 @@ func Load(fsys fs.FS, name string) (*Project, error) {
 		substitutes:     substitutes,
 		drivers:         drivers,
 		devices:         m.devices,
+		wired:           m.wired,
+		exprShadows:     m.exprShadows,
+		wiringWarnings:  m.wiringWarnings,
+		wiredAlarms:     m.wiredAlarms,
 		Plant:           m.plant,
 		OPCUA:           m.OPCUA,
 		Retain:          m.Retain,
@@ -2466,15 +2538,19 @@ func tagDefs(tags []TagConfig) ([]runtime.TagDef, error) {
 			meta = append(meta, runtime.Range(t.Min, t.Max))
 		}
 		var def runtime.TagDef
+		if t.instance != nil {
+			defs = append(defs, runtime.InstanceTag(t.Name, t.Type, *t.instance, meta...))
+			continue
+		}
 		switch strings.ToLower(t.Role) {
 		case "input":
 			if t.Init != nil {
-				meta = append(meta, runtime.Init(normalize(t.Init)))
+				meta = append(meta, runtime.Init(t.Init))
 			}
 			def = runtime.Input(t.Name, meta...)
 		case "output":
 			if t.Init != nil {
-				meta = append(meta, runtime.Init(normalize(t.Init)))
+				meta = append(meta, runtime.Init(t.Init))
 			}
 			def = runtime.Output(t.Name, meta...)
 		case "setpoint":
@@ -2485,12 +2561,12 @@ func tagDefs(tags []TagConfig) ([]runtime.TagDef, error) {
 			if t.Init == nil && t.Type == "" {
 				return nil, fmt.Errorf("tag %s: a setpoint needs init or type (its value from scan one)", t.Name)
 			}
-			def = runtime.Setpoint(t.Name, normalize(t.Init), meta...)
+			def = runtime.Setpoint(t.Name, t.Init, meta...)
 		case "state":
 			if t.Init == nil && t.Type == "" {
 				return nil, fmt.Errorf("tag %s: state needs init or type", t.Name)
 			}
-			def = runtime.State(t.Name, normalize(t.Init), meta...)
+			def = runtime.State(t.Name, t.Init, meta...)
 		default:
 			return nil, fmt.Errorf("tag %s: role must be input, output, setpoint, or state (got %q)", t.Name, t.Role)
 		}
@@ -2551,17 +2627,12 @@ func applyTagMeta(defs []runtime.TagDef, tm map[string]MetaConfig) map[string]ru
 }
 
 // normalize maps yaml's integer literals onto float64 (yaml decodes 65 as
-// int, 65.0 as float64). BOOL and string pass through. This is only the
-// fallback shape: runtime.expandTags seeds a scalar tag against the type the
-// programs declare it as (VAR_EXTERNAL), and ir.SeedFromInit turns an
-// integral float back into an INT there — so `init: 0` on a `Counter : DINT`
-// seeds an integer, and only a tag no program declares seeds a REAL from a
-// number.
-//
-// It does NOT recurse into a struct tag's nested init map: a member's
-// target kind (REAL vs INT vs BOOL) is only known once the tag's `type:`
-// resolves against the compiled TYPE table, so ir.SeedFromInit does that
-// conversion itself, per member, once expandTags has the type in hand.
+// int, 65.0 as float64). BOOL and string pass through. A tag's init is
+// NOT normalized (#1432): a float64 holds no integer above 2^53 exactly,
+// so the init reaches runtime.expandTags as YAML decoded it, and
+// ir.SeedFromInit converts it to the type the tag has (`type:`, or a
+// program's VAR_EXTERNAL) exactly; a tag nothing types seeds a REAL from
+// an int as from a float64 (runtime irValue).
 func normalize(v any) any {
 	switch x := v.(type) {
 	case int:
@@ -2581,18 +2652,9 @@ func normalize(v any) any {
 // included, since a Sparkplug device is named after its driver — and
 // none for the implicit memory loopback.
 func buildDrivers(fsys fs.FS, m Manifest) (nio.Driver, []nio.NamedDriver, error) {
-	configs := m.Drivers
-	if !reflect.DeepEqual(m.Driver, DriverConfig{}) {
-		if len(configs) > 0 {
-			return nil, nil, fmt.Errorf("%s: driver: and drivers: are both set — drivers: is the plural of the same section, so move the single driver into the list", ManifestName)
-		}
-		configs = []DriverConfig{m.Driver}
-	}
-	if m.devices.Len() > 0 {
-		var err error
-		if configs, err = withDevices(configs, m.devices); err != nil {
-			return nil, nil, err
-		}
+	configs, err := composeDriverConfigs(&m)
+	if err != nil {
+		return nil, nil, err
 	}
 	names := driverNames(configs)
 	switch len(configs) {
@@ -2624,11 +2686,53 @@ func buildDrivers(fsys fs.FS, m Manifest) (nio.Driver, []nio.NamedDriver, error)
 		labelCuts(d, name, true)
 		named = append(named, nio.NamedDriver{Name: name, Driver: d})
 	}
+	if d, ok := oneSimulated(named); ok {
+		return d, named, nil
+	}
 	multi, err := nio.NewMulti(named...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("drivers: %w", err)
 	}
 	return multi, named, nil
+}
+
+// composeDriverConfigs is the drivers the manifest builds, before naming:
+// its driver:/drivers: entries, with the devices: rows' drivers and the
+// instances' connections composed in (an instance's own OPC UA session
+// finds its template in the entries as written). buildDrivers builds from
+// it and driverConfigs (the live I/O view, naut check's warnings) reads it,
+// so the two cannot drift apart.
+func composeDriverConfigs(m *Manifest) ([]DriverConfig, error) {
+	configs := m.Drivers
+	if !reflect.DeepEqual(m.Driver, DriverConfig{}) {
+		if len(configs) > 0 {
+			return nil, fmt.Errorf("%s: driver: and drivers: are both set — drivers: is the plural of the same section, so move the single driver into the list", ManifestName)
+		}
+		configs = []DriverConfig{m.Driver}
+	}
+	raw := configs
+	if m.devices.Len() > 0 && !m.devices.Members() {
+		var err error
+		if configs, err = withDevices(configs, m.devices); err != nil {
+			return nil, err
+		}
+	}
+	out, err := withWired(configs, raw, m.wired)
+	if err != nil {
+		return nil, err
+	}
+	if m.devices.Members() {
+		// The rows' Modbus sources joined the driver as instances (withWired),
+		// not through withDevices: the one-connection rule holds all the same.
+		for _, c := range out {
+			if strings.EqualFold(c.Type, "modbus") && c.wired != nil {
+				if err := liveOnOneConnection(c, m.devices); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 // labelCuts tells a driver its name for the writes-cut counter (#710,

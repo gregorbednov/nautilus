@@ -105,7 +105,7 @@ With an `auth:` block, reading needs the `read` permission (every built-in role 
 
 | | `200 ok` | `503 not ready` |
 |---|---|---|
-| `GET /healthz` | the controller serves HTTP (every replica) | never |
+| `GET /healthz` | the controller serves HTTP (a standby too) | never |
 | `GET /readyz` | a controller without redundancy, or the leader | a standby, no leader known, or a leader whose scans have stopped |
 
 Point a liveness probe at `/healthz` (a standby answers it, so it is never restarted for standing by) and a load balancer or floating address that should reach only the leader at `/readyz`. The deployment `naut new --deploy` generates probes `/healthz`.
@@ -182,6 +182,27 @@ auth:
     # redirect-url: https://plc1.plant.lan:8443/auth/oidc/callback
 ```
 
+### Registering the controller at the provider
+
+Do this once per provider. In both, the redirect URI is `https://<the controller's host>/auth/oidc/callback`, exactly as the browser reaches the controller (https, the port if it has one, no trailing slash). Set `redirect-url` to the same string when the host is not one the controller trusts. Keep the client secret out of the manifest and out of chat: put it in your password manager and hand it to the controller as `NAUTILUS_OIDC_SECRET`.
+
+**Microsoft Entra ID**
+
+1. Entra admin centre > Identity > Applications > App registrations > New registration. Name it; supported account types: *this organizational directory only* (single tenant); Redirect URI: platform **Web**, the URI above. Register.
+2. Copy *Application (client) ID* and *Directory (tenant) ID* from the Overview page.
+3. Certificates & secrets > New client secret. Copy the **Value** column (not *Secret ID*) at once: Entra shows it only until you leave the page.
+4. The default `User.Read` permission is enough (`openid`, `profile` and `email` are sign-in scopes, not API permissions). Leave the implicit grant boxes unticked.
+5. `issuer: https://login.microsoftonline.com/<tenant id>/v2.0`, `client-id:` the application id. The default username claim, `preferred_username`, is the person's sign-in address. For a first test grant by `users:`. To grant by `groups:` (object ids), add the claim first: Token configuration > Add groups claim > Security groups (ID token), ideally *Groups assigned to the application*, since Entra leaves the claim out when a person is in too many groups and the sign-in is then refused.
+
+**Google** (Google Cloud console)
+
+1. Create a project. APIs & Services > OAuth consent screen (called Google Auth Platform in newer consoles): choose **Internal** for a Google Workspace organization (only its people can sign in, and no Google verification is needed); otherwise External, with yourself under Test users (an External app left in Testing is limited to those users).
+2. Credentials > Create credentials > OAuth client ID > **Web application**; under Authorized redirect URIs add the URI above; leave the JavaScript origins empty.
+3. Copy the client ID and the client secret when the dialog shows them.
+4. `issuer: https://accounts.google.com`, `client-id:` the id. Google sends no `preferred_username` and no groups: set `username-claim: email` and grant by `users:` (the address).
+
+After the first sign-in, `naut users list` shows the pinned account. Entra and Google are not yet tested against a real tenant here (Keycloak is).
+
 - **The redirect URI.** Register `https://<the controller's host>/auth/oidc/callback` at the provider. `naut run` prints the one to register when it starts. Without `redirect-url` the controller builds it from the address the browser used, but only for a host it trusts (`localhost`, an IP address, or a name in `NAUTILUS_ALLOWED_HOSTS`); any other is refused.
 - **The sign-in page** shows "Sign in with <provider>" beside the password form (only the button when no local user is granted anything). Same transport rule as passwords: HTTPS, or the controller's own loopback.
 - **Who is signed in.** A person acts as `oidc:<name>`, the username claim lowercased (ASCII letters, digits and `- _ . @ + '`; any other character is refused, never folded into a look-alike). Their roles come from `auth.oidc.groups` (each group id the token carries) and `auth.oidc.users` (their name), never from `auth.users`: `oidc:akhan` and `user:akhan` are two people.
@@ -194,7 +215,7 @@ auth:
 - **No tokens for OIDC names.** `naut users token` refuses an OIDC name: a personal access token would outlive the account's removal at the provider. Scripts and VS Code use a local user's token or a service token.
 - **Offline sites.** The provider must be reachable to sign in, not afterwards. Keep a local user (or `NAUTILUS_TOKEN`) for when it isn't.
 - **Upgrading.** A controller now takes the users lock (`.users.lock` in the state directory) at a name's first sign-in. One left owned by root by an older `sudo naut users` makes those sign-ins fail, with a message naming the `chown`; the next `sudo naut users` gives it back.
-- **Not on a redundant pair yet.** The pins are written by the box that signs a person in, and a pair doesn't share them yet (#710), so `auth.oidc` is refused with `redundancy:`. Use local users on a pair.
+- **On a redundant pair** each controller signs in at the provider itself, with its own copy of the block: deploy the same project to both and set `NAUTILUS_OIDC_SECRET` on each. Leave `redirect-url` empty and register both controllers' callback addresses at the provider, or set it to the pair's one floating address. A name's pin goes to the other controller with the sign-in (see [A redundant pair](#a-redundant-pair)).
 - **Tested against Keycloak** (`tools/keycloak/run.sh` runs the sign-in and the confirmation at the provider against a real Keycloak), in Chrome and Firefox. Entra ID, Google and Safari are not tested yet.
 
 The hops, for a proxy or firewall rule:
@@ -292,9 +313,22 @@ With `auth:`, an OPC UA client writes only as someone the block names. Both ways
   naut opcua trust 9f86d081884c7d65 --as scada:operator@receiving
   ```
 
-  `--as <name>:<role>[@<area>,...]` writes the `opcua-certificates` entry into `nautilus.yaml` and changes nothing else in the file. Before it moves the certificate, it checks the name, role and area. It refuses a project with no `auth:` block (run `naut auth init` first) and a name or certificate already mapped. The client can connect at once, read-only; restart `naut run` for the grant. On a box `naut deploy` set up there is no `nautilus.yaml` beside the store: `--as` prints the lines to add in the project's checkout, then deploy it.
+  `--as <name>:<role>[@<area>,...]` writes the `opcua-certificates` entry into `nautilus.yaml` and changes nothing else in the file. Before it moves the certificate, it checks the name, role and area. It refuses a project with no `auth:` block (run `naut auth init` first) and a name or certificate already mapped. The client can connect at once (it reads as anonymous until the grant is loaded); restart `naut run` for the grant. On a box `naut deploy` set up there is no `nautilus.yaml` beside the store: `--as` prints the lines to add in the project's checkout, then deploy it.
 
-A trusted certificate the block does not map is **read-only**: its client signs in with a user name to write. `opcua.anonymous-writes` can't be used with `auth:` (the load refuses it). Either way, the tag must also be open in `opcua.writable`. Without `auth:`, a trusted certificate writes what `opcua.writable` opens, as before.
+A trusted certificate the block does not map **writes nothing**: its client signs in with a user name to write. It reads as anonymous (below). `opcua.anonymous-writes` can't be used with `auth:` (the load refuses it). Either way, the tag must also be open in `opcua.writable`. Without `auth:`, a trusted certificate writes what `opcua.writable` opens, as before.
+
+### OPC UA reads
+
+An OPC UA session reads, browses and subscribes under the same rule as the HTTP API: it needs `read`, and `read` covers the whole controller (an area does not limit it). Who the session is:
+
+- **A user** (UserName token) reads as that user; **a mapped certificate** reads as its `auth.opcua-certificates` name.
+- **Anyone else** (the None endpoint, a certificate the block does not map) reads as anonymous: what `auth.anonymous` grants. With `anonymous: viewer` that is everything, as before `auth:` existed. With `anonymous: none` (the default) it is nothing.
+
+A session without `read` is refused `Bad_UserAccessDenied` on a Read of the project's nodes (every attribute, a node's name included), on a Call of one of their methods, and on each item it tries to monitor. Browse and BrowseNext refuse them, and the project's folder is not listed under Objects; TranslateBrowsePaths finds nothing. The server's own nodes (its status, its namespace array) stay readable: they carry no tag data, though they do show the project's name.
+
+It is checked at every request, and a subscription is checked again at every sweep: a user removed, disabled or given a new password, a role without `read`, or a certificate no longer trusted or expired stops reading at once. A subscription that loses `read` tells each item `Bad_UserAccessDenied` once, then sends nothing, and sends the current value again if `read` comes back. A certificate that is no longer valid is never read as anonymous, as an invalid token never is on the HTTP API.
+
+**Adding `auth:` to a project with an OPC UA server and `anonymous: none` stops its anonymous clients reading.** `naut check` and `naut run` say so. To let them read, set `anonymous: viewer`, or have the client sign in with a UserName token, or map its certificate under `auth.opcua-certificates`. Reads are not journalled, as on the HTTP API.
 
 ## Sparkplug
 
@@ -331,20 +365,21 @@ Every command write is journalled, written or refused: action `tag.write`, sourc
 
   Without `public-urls` the `503` names no address: the `peers:` addresses are the pair's own and are never shown to a browser.
 - **Behind a load balancer or a Kubernetes Service**, a browser lands on the standby on about half its connections and gets the `503`. Give the balancer a health check on [`/readyz`](#probes) so it sends browsers only to the leader. `public-urls` names the pair's controllers `a` and `b`. The two-replica Deployment `naut new --deploy` generates has no stable pod names for it, so there the `503` names no leader and the `/readyz` health check is the way in. Its Service still sends token clients to either pod: a standby forwards their requests to the leader.
-- **A failover signs browser users out.** The new leader doesn't know the old one's sessions, so its users sign in again there. The old leader ends its sessions as soon as it is a standby, so they don't come back if it leads again (journalled as `auth.sessions-ended`).
+- **A takeover on a pair (`peers:`) keeps browser users signed in** when they use one address for the pair (a floating address or a proxy): each sign-in, password or OIDC, goes to the other controller through the operator log (see [the redundancy guide](/guides/redundancy/)). Through each controller's own address the browser has no cookie for the new leader, so the person signs in again there. An elevated action asks for the password, or the provider, again. Under the Kubernetes Lease mode a failover signs browser users out, and the old leader ends its sessions as soon as it is a standby (journalled as `auth.sessions-ended`).
+- **An OIDC name's pin goes with the sign-in.** The other controller pins the name to the same account when it takes the sign-in from the operator log (or at the session's first use there, if its copy of the log was still catching up), so while that session lasts no other account can take the name there after a takeover. A name already pinned there to another account keeps that pin: the session does not act there, and the journal's `auth.pin` entry says to run `naut users unpin <name>` on both controllers. Run `naut users unpin` on both controllers in any case: each keeps its own pins file. A name is not pinned on a controller that never held one of its sessions: one signed in while the operator log could not commit, or signed in and out (or expired) while that controller was down. There the next sign-in pins it, as on a single controller.
+- **Not with the Kubernetes Lease mode.** Its replicas share no operator log, so `auth.oidc` is refused with `redundancy:` without `peers:`.
 - **During an election** a controller that knows no leader refuses a new sign-in (`503`, try again shortly). Sessions it issued still work there and can be signed out. If it then leads again without ever having seen another leader, those sessions carry on: no failover happened as far as it knows.
 - **`naut users signout` reaches one box.** Sessions live on the leader, so run it there.
 - **Sign-out needs the leader.** If no leader is reachable, signing out can't revoke the session. It ends at the next failover or when it expires.
 - **A standby never reads for a browser.** A browser's read reaching a standby gets the same `503` with the leader's address, even for `/api/cluster` and `/api/history`, which the standby otherwise answers itself.
 - **A view of both controllers** (each one's `/api/cluster`, read from one page) needs a token or `anonymous: viewer`: a browser's session cookie belongs to one controller and is never sent to the other.
-- **One address for the pair** (a floating address, so a browser never has to be sent anywhere) is #716. `/readyz` tells it which controller leads.
+- **One address for the pair** is the optional [floating address](/guides/redundancy/#redundancy) (`redundancy.floating-ip`), so a browser never has to be sent anywhere. `/readyz` tells which controller leads.
 
 ## Limits
 
 - **A pair's controllers trust each other's journal names.** A change passed between them through the operator-intent log carries who made it. A peer that holds the cluster token is trusted to say so truthfully, just as it is trusted with the change itself.
 - **A Sparkplug command is not authenticated.** Its principal, `sparkplug:<host>`, is a label: anyone who can publish to the broker has `sparkplug:`'s grants (see [Sparkplug](#sparkplug)). The broker's own access control decides who may publish.
-- **OPC UA reads are not gated by `auth:` yet.** Reading, browsing and subscribing stay open to every session, anonymous ones included. OPC UA writes are covered (see [OPC UA](#opc-ua)). `naut run` prints a warning saying so whenever `auth:` is set.
 - **`naut historian`'s own port is not covered.** It answers its archive by `localhost`, an IP address or an allowed name, or with `NAUTILUS_TOKEN`, as before, with no roles. Reads through the controller's `/api/history` need `read`; keep the historian's port off networks that shouldn't read the archive.
 - **A standby answers some reads from its own users file.** `/api/cluster` and `/api/history` are answered by the standby itself, so a token revoked or a user disabled only on the leader can still read them there until the users file is copied to the standby.
 - **Sessions live on the leader.** On a redundant pair a failover signs browser users out (see [A redundant pair](#a-redundant-pair)).
-- **Not behind a load balancer that spreads requests over replicas.** A replica that isn't leading refers a signed-in browser to the leader. Point browsers at the leader (`/readyz`), or wait for the pair's floating address (#716).
+- **Not behind a load balancer that spreads requests over controllers.** A controller that isn't leading refers a signed-in browser to the leader. Point browsers at the leader (`/readyz`), or give the pair a [floating address](/guides/redundancy/#redundancy).

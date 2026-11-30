@@ -162,6 +162,9 @@ func (t *Tags) substituteLocked(addr string, v any, e subEntry) (Substitution, *
 	if tv.v.Kind == ir.TypeFB {
 		return Substitution{}, nil, fmt.Errorf("tag %s is a function-block instance: it has no value to substitute", root)
 	}
+	if tv.computed {
+		return Substitution{}, nil, fmt.Errorf("tag %s is computed by the runtime, the AND of its instance's connection companions: substitute a connection's companion instead", root)
+	}
 	ss := t.subs[root]
 	base := t.liveLocked(root, tv)
 	rootT := t.types[ir.NameKey(root)]
@@ -379,8 +382,8 @@ func (r *Runtime) substitute(addr string, req SubstituteRequest) (Substitution, 
 	if _, _, whole := r.tags.lookupName(addr); whole {
 		root = addr
 	}
-	if !r.isInput(root) {
-		return Substitution{}, nil, fmt.Errorf("substitute %s: only a driver-bound input can be substituted", addr)
+	if !r.substitutableAt(addr, root) {
+		return Substitution{}, nil, fmt.Errorf("substitute %s: only a driver-bound input, or a member an instance reads from a device, can be substituted", addr)
 	}
 	if !r.substitutable(root) {
 		return Substitution{}, nil, fmt.Errorf("substitute %s: %s is not substitutable (no substitutes: rule names it), so it has no %s flag for the logic to interlock on", addr, root, SubstitutedSuffix)

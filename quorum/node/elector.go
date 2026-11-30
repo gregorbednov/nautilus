@@ -91,6 +91,12 @@ type Options struct {
 	// peer's (#708, report only): EventUsersDiffer, EventTLSDiffers.
 	// Nil: neither part.
 	Credentials func() Credentials
+	// LeaderlessWord, when set, says whether this controller's no-leader
+	// alarm reaches people: its sends are not failing (#1436). Read when
+	// answering a hello while it raises the alarm, so the peer need not
+	// page it twice (leaderlessalarm.go). Nil: this controller raises no
+	// such alarm (no alarms: section), and its hello says nothing.
+	LeaderlessWord func() bool
 	// Box is the fingerprint of the box this controller runs on
 	// (BoxFingerprint), stamped in the state file. A file written on
 	// another box is treated as lost (box.go, #1029). "": no check.
@@ -113,6 +119,10 @@ type Options struct {
 	Log *slog.Logger
 	// OnEvent, when set, gets every Event, in order, from one goroutine.
 	OnEvent func(Event)
+	// StateWrite, when set, writes the state file's bytes in place of
+	// (*os.File).Write, before its fsync: for tests of a slow disk (#710,
+	// the lost switchover campaign). Nil in every build that runs a plant.
+	StateWrite func(*os.File, []byte) (int, error)
 
 	// For tests: the clock (quorum.Now), the HTTP client, and the state
 	// file's write.
@@ -378,6 +388,17 @@ type Status struct {
 	// two processes behind the peer's name.
 	ConfigDiffers   bool
 	HelloDuplicates uint64
+	// StateWriteLast and StateWriteMax are how long this controller's
+	// voter state writes took, from the ask to on disk, its queue behind
+	// a write in flight included: the last and the slowest this boot.
+	// StateWriteBudget is what this lease needs them under
+	// (quorum.Config.WriteBudget, #1436). LateGrants counts the votes its
+	// voter granted only after the asker had stopped waiting.
+	StateWriteLast, StateWriteMax, StateWriteBudget time.Duration
+	LateGrants                                      uint64
+	// Leaderless: this controller has seen no leader for a while, and
+	// what it can name of why (#1436); nil otherwise.
+	Leaderless *Leaderless
 }
 
 // Elector is a controller's side of the vote: its voter, its candidate and
@@ -468,11 +489,22 @@ type Elector struct {
 	// tookOver: the last leadership acquired is a takeover (IsTakeover).
 	peerLeaseSeen bool
 	tookOver      atomic.Bool
+	// resignAt: when this controller's voter last took its peer's RESIGN
+	// afresh (serveVote), resignHeard once it has; byResign: the last
+	// leadership acquired began within resignWindow of one, so it is a
+	// planned switchover's, not a failover's (FromResign). A note beside
+	// the vote path, never read by it (#798 follow-up).
+	resignAt    quorum.Instant
+	resignHeard bool
+	byResign    atomic.Bool
 
 	gate    atomic.Pointer[gateState]
 	counted atomic.Uint64 // the witness incarnation the candidate counts (CountedIncarnation)
 	adopted atomic.Uint64 // the witness incarnation this controller adopted (AdoptedIncarnation)
-	wake    chan struct{}
+	// unboundNext is the earliest quorum.Instant unboundWitnessReply may
+	// close the kept connections again (0: any time): once a lease.
+	unboundNext atomic.Int64
+	wake        chan struct{}
 	// helloNow asks the hello loop for a hello at once, from the fast
 	// start: the link to the peer came up, or the peer's votes carry a new
 	// boot nonce (it restarted). peerDown and peerVoteNonce, under mu, are
@@ -483,10 +515,41 @@ type Elector struct {
 
 	w       *writer
 	running atomic.Bool
-	ctx     context.Context // Run's: sends end with it
-	events  chan Event
-	decided chan struct{}
-	once    sync.Once
+
+	// The slow-write and no-leader reports (leaderless.go, #1436), under
+	// mu. writes: this controller's voter's write times. leaderAt: when a
+	// leader was last seen (the start before one is); ll: the standing
+	// no-leader report since llSince, nil while a leader is seen or not
+	// long gone; llLogged, llLogAt: its last log. drops: campaign replies
+	// the driver dropped before the candidate saw them; answers: when each
+	// voter last answered a call at all.
+	writes   writeNote
+	leaderAt quorum.Instant
+	ll       *Leaderless
+	llSince  quorum.Instant
+	llLogged bool
+	llLogAt  quorum.Instant
+	drops    map[quorum.NodeID]quorum.Word
+	answers  map[quorum.NodeID]quorum.Instant
+	// The no-leader alarm (leaderlessalarm.go): llRaise and llEpisode are
+	// read lock-free (LeaderlessAlarm); llRaising latches it for the
+	// spell that began at llStart; peerRaises, peerRaiseAt: the peer's
+	// word at its last hello answer.
+	llRaise     atomic.Bool
+	llEpisode   atomic.Uint64
+	llRaising   bool
+	llStart     quorum.Instant
+	peerRaises  bool
+	peerRaiseAt quorum.Instant
+	// witPeerFrom..witPeerUntil: the witness's replies have named a
+	// running promise to the peer without a gap since witPeerFrom
+	// (witPeer: one runs now, or did at the last reply).
+	witPeer                   bool
+	witPeerFrom, witPeerUntil quorum.Instant
+	ctx                       context.Context // Run's: sends end with it
+	events                    chan Event
+	decided                   chan struct{}
+	once                      sync.Once
 }
 
 // gateState is what the write gate is judged on, published after every
@@ -550,7 +613,7 @@ func New(o Options) (*Elector, error) {
 	}
 	e := &Elector{
 		o: o, log: o.Log.With("cluster", o.Cluster, "node", string(o.Self)), now: now,
-		file: &State{Path: o.StatePath, Owner: o.Self, Cluster: o.Cluster, Box: o.Box, write: o.write},
+		file: &State{Path: o.StatePath, Owner: o.Self, Cluster: o.Cluster, Box: o.Box, write: firstWrite(o.write, o.StateWrite)},
 		call: caller{client: client, token: o.Token, lease: o.Lease, members: members(o.Self, o.Peer)},
 		peer: baseURL(o.PeerAddr, o.TLS != nil), wit: baseURL(o.WitnessAddr, o.TLS != nil), nonce: drawNonce(),
 		waiters: map[waitKey]chan quorum.Reply{}, written: make(chan struct{}), mismatch: map[string]string{}, links: map[string]string{},
@@ -596,7 +659,7 @@ func New(o Options) (*Elector, error) {
 				return nil, err
 			}
 			e.free = free
-			e.w = newWriter(e.file.Save, e.persisted)
+			e.w = newWriter(e.file.Save, e.persisted, e.now)
 			e.publish(t)
 			return e, nil
 		}
@@ -630,7 +693,8 @@ func New(o Options) (*Elector, error) {
 		return nil, err
 	}
 	e.free = free
-	e.w = newWriter(e.file.Save, e.persisted)
+	e.w = newWriter(e.file.Save, e.persisted, e.now)
+	e.leaderAt = t
 	e.publish(t)
 	return e, nil
 }
@@ -797,6 +861,18 @@ func (e *Elector) Term() uint64 { return e.gate.Load().epoch }
 // runtime.TakeoverKnower). FALSE before any.
 func (e *Elector) IsTakeover() bool { return e.tookOver.Load() }
 
+// resignWindow, in leases, is how soon after its voter took the peer's
+// RESIGN a leadership this controller acquires counts as the planned
+// switchover's: the campaign is at once and wins within a lease or so; a
+// lead taken later is a failover's.
+const resignWindow = 2
+
+// FromResign reports whether the leadership acquired last began from its
+// peer's RESIGN (a planned switchover, a failback or a hand-back), not
+// from a lease that ran out (a failover). A label for operators: nothing
+// decides on it (#798 follow-up).
+func (e *Elector) FromResign() bool { return e.byResign.Load() }
+
 // Decided is closed once this controller leads, or has seen the peer
 // leading.
 func (e *Elector) Decided() <-chan struct{} { return e.decided }
@@ -946,6 +1022,7 @@ func (e *Elector) look() time.Duration {
 		probe.Promise = e.v.Relay(now)
 	}
 	e.after(now)
+	e.noteLeaderless(now, healthy, ls, hasLog)
 	next := e.c.NextLook().Sub(now)
 	e.mu.Unlock()
 
@@ -966,8 +1043,11 @@ func (e *Elector) look() time.Duration {
 }
 
 // route delivers replies the voter released: to its own candidate, or to
-// the waiting request of the peer. Under mu.
-func (e *Elector) route(now quorum.Instant, rs []quorum.Reply) {
+// the waiting request of the peer. Under mu. It returns the late grants:
+// how many askers had none of theirs answered, as they had stopped
+// waiting (lateGrants).
+func (e *Elector) route(now quorum.Instant, rs []quorum.Reply) int {
+	var missed, hit map[quorum.NodeID]bool
 	for _, r := range rs {
 		if r.To == e.o.Self {
 			e.noteMark(r)
@@ -977,8 +1057,18 @@ func (e *Elector) route(now quorum.Instant, rs []quorum.Reply) {
 		if ch, ok := e.waiters[keyFor(r)]; ok {
 			delete(e.waiters, keyFor(r))
 			ch <- r
+			if hit == nil {
+				hit = map[quorum.NodeID]bool{}
+			}
+			hit[r.To] = true
+		} else if r.Granted {
+			if missed == nil {
+				missed = map[quorum.NodeID]bool{}
+			}
+			missed[r.To] = true
 		}
 	}
+	return lateGrants(missed, hit)
 }
 
 // after drains the handshake's events and publishes the gate. Under mu.
@@ -1019,6 +1109,8 @@ func (e *Elector) after(now quorum.Instant) {
 		// a whole-pair power-up starts, a standby that followed a live
 		// leader takes over.
 		e.tookOver.Store(e.acquired > 1 || e.peerLeaseSeen || mut("every_acquisition_a_takeover"))
+		e.byResign.Store(e.resignHeard && now.Sub(e.resignAt) <= resignWindow*e.o.Lease && !mut("cause_resign_unnoted"))
+		e.resignHeard = false // one RESIGN names one leadership
 		e.log.Info("redundancy: this controller leads", "term", t)
 	}
 	e.publish(now)
@@ -1086,13 +1178,22 @@ func (e *Elector) emit(ctx context.Context) {
 	}
 }
 
-// persisted is the writer's report of the write of seq.
-func (e *Elector) persisted(seq uint64, err error) {
+// persisted is the writer's report of the write of seq, which took took
+// from the oldest ask it served.
+func (e *Elector) persisted(seq uint64, err error, took time.Duration) {
 	var fix *quorum.Persist // a failed spare write's correction (#1144 review)
 	e.mu.Lock()
 	now := e.now()
 	replies, msgs := e.a.Persisted(now, seq, err == nil || mut("controller_write_ignored"))
-	e.route(now, replies)
+	late := e.route(now, replies)
+	if warn, n, worst := e.writes.took(now, took, e.o.Lease); warn {
+		e.log.Warn(slowWriteMsg("redundancy", n, worst, e.o.Lease), "file", e.o.StatePath)
+	}
+	for range late {
+		if warn, n := e.writes.lateGrant(now); warn {
+			e.log.Warn(lateGrantMsg("redundancy: this controller's voter", n, took, e.o.Lease), "file", e.o.StatePath, "lease", e.o.Lease)
+		}
+	}
 	switch {
 	case err != nil && e.writeErr == "":
 		e.writeErr = err.Error()
@@ -1135,20 +1236,19 @@ func (e *Elector) vote(to quorum.NodeID, base string, r quorum.Request) {
 	b, _ := r.MarshalBinary()
 	go func() {
 		body, hdr, cn, err := e.call.callCert(ctx, e.o.Lease/8, http.MethodPost, base+Prefix+e.o.Cluster+"/vote", b)
-		if to == e.o.Witness && e.call.tls && !witnessOpOK(cn, e.adopted.Load()) && !mut("witness_refusals_unbound") {
-			// A refusal or a reply under witness@0, or under an incarnation
-			// this controller does not count, raises and clears nothing
-			// (#710 2b): only a reply bound to its certificate goes on, to
-			// witnessBound and, unadopted, to the adoption alone.
-			if err == nil && body != nil {
-				var rep quorum.Reply
-				if rep.UnmarshalBinary(body) == nil && rep.From == to {
-					e.witnessReplyCounts(to, cn, rep)
-				}
-			}
+		var se *statusError
+		unbound := to == e.o.Witness && e.call.tls && !witnessOpOK(cn, e.adopted.Load())
+		if (err == nil || (errors.As(err, &se) && se.code == http.StatusConflict)) && (!unbound || mut("answered_unbound")) {
+			// It is reachable and its voter runs, whatever it said: a
+			// campaign it leaves unanswered waits on its write (#1436).
+			// Not a witness under a certificate this controller does
+			// not count: that one may be another copy.
+			e.answered(to)
+		}
+		if unbound && !mut("witness_refusals_unbound") {
+			e.unboundWitnessReply(to, cn, body, err)
 			return
 		}
-		var se *statusError
 		if errors.As(err, &se) && se.code == http.StatusConflict {
 			switch se.reason {
 			case "lease":
@@ -1207,6 +1307,44 @@ func (e *Elector) witnessReplyCounts(to quorum.NodeID, cn string, rep quorum.Rep
 	return false
 }
 
+// unboundWitnessReply takes a vote's answer from the witness under
+// witness@0, or under an incarnation this controller does not count: it
+// raises and clears nothing (#710 2b). Only a reply bound to its
+// certificate goes on, to witnessBound and, unadopted, to the adoption
+// alone; witnessBound closes the kept connections when it is not bound.
+// Any other answer that came under a certificate (a refusal by status, a
+// 409 lease or term-jump, or a body that does not parse as the witness's
+// reply) has nothing to bind, and closes them too: a kept connection
+// would otherwise keep the uncounted certificate for as long as the
+// witness only refuses, and its refusals would never be heard (#1120: a
+// renewal in flight across CloseIdleConnections kept a connection under
+// another incarnation's certificate, and the lease report was never
+// raised).
+//
+// No answer at all (a timeout, a reset, a refused dial: no certificate)
+// closes nothing: there is no certificate to drop, and a witness having
+// trouble must not turn every vote into new handshakes. And it closes at
+// most once a lease: the client is shared with the peer's votes, and a
+// witness that really runs another incarnation refuses every vote until
+// an operator acts, for hours maybe. Its own call's connection is back in
+// the pool by now, so one close is the new handshake the next vote needs.
+func (e *Elector) unboundWitnessReply(to quorum.NodeID, cn string, body []byte, err error) {
+	if err == nil && body != nil {
+		var rep quorum.Reply
+		if rep.UnmarshalBinary(body) == nil && rep.From == to {
+			e.witnessReplyCounts(to, cn, rep)
+			return
+		}
+	}
+	if mut("unbound_refusal_keeps_conn") || (cn == "" && !mut("unbound_close_on_no_answer")) {
+		return
+	}
+	now, next := int64(e.now()), e.unboundNext.Load()
+	if mut("unbound_close_uncapped") || (now >= next && e.unboundNext.CompareAndSwap(next, now+int64(e.o.Lease))) {
+		e.call.client.CloseIdleConnections() // the next vote dials again
+	}
+}
+
 // unadoptedWitness hands a reply from a witness incarnation this
 // controller has not adopted (bound to its own certificate) to the
 // adoption alone (#710 2b): it is evidence that the incarnation answers,
@@ -1218,6 +1356,7 @@ func (e *Elector) witnessReplyCounts(to quorum.NodeID, cn string, rep quorum.Rep
 func (e *Elector) unadoptedWitness(rep quorum.Reply) {
 	e.mu.Lock()
 	now := e.now()
+	e.noteDropLocked(e.o.Witness, rep, fmt.Sprintf("it answered as witness incarnation %d, which this controller has not adopted (it adopted %d)", rep.Incarnation, e.adopted.Load()))
 	e.a.OnWitness(now, rep)
 	e.after(now)
 	e.mu.Unlock()
@@ -1240,6 +1379,7 @@ func (e *Elector) witnessBound(to quorum.NodeID, cn string, rep quorum.Reply) bo
 	if ok && inc != 0 && inc == rep.Incarnation {
 		return true
 	}
+	e.noteDrop(to, rep, fmt.Sprintf("its reply's incarnation %d is not the one its certificate names (%s)", rep.Incarnation, nonEmptyCN(cn)))
 	if !mut("bound_reply_keeps_conn") {
 		e.call.client.CloseIdleConnections() // the next vote dials again: a pair's first vote rode witness@0
 	}
@@ -1254,6 +1394,7 @@ func (e *Elector) reply(from quorum.NodeID, r quorum.Reply) {
 	e.mu.Lock()
 	now := e.now()
 	if e.v.FencedReply(r) {
+		e.noteDropLocked(from, r, "its state is fenced: from before an operator replaced it")
 		e.mu.Unlock()
 		return // a fenced state's voter: nothing it says counts (#1029 3c-3c-1b)
 	}
@@ -1266,6 +1407,9 @@ func (e *Elector) reply(from quorum.NodeID, r quorum.Reply) {
 	if !mut("reply_relay_dropped") {
 		e.v.Hear(now, from, 0, r.Promise)
 		e.noteDuplicates()
+	}
+	if from == e.o.Witness {
+		e.noteWitnessRelay(now, r.Promise)
 	}
 	e.noteMark(r) // a probe's reply too: how a marked name hears it cleared
 	spareP := e.noteHeld(now, r)
@@ -1581,6 +1725,7 @@ func (e *Elector) serveVote(w http.ResponseWriter, r *http.Request) {
 	if req.Resign && e.v.ResignTook() && !mut("resign_waits_for_look") {
 		// The peer resigned and this voter took it afresh (a duplicate's
 		// answer does nothing): campaign at this very poke (#710 d1).
+		e.resignAt, e.resignHeard = now, true // only noted: FromResign
 		e.c.LookNow(now)
 		if !mut("resign_keeps_own_hold") {
 			// A switchover back: this controller's own resign hold was
@@ -1829,6 +1974,7 @@ func (e *Elector) serveHello(w http.ResponseWriter, r *http.Request) {
 		e.heard(pi)
 	}
 	self := e.selfInfo()
+	self.Raises = e.raisesWord()
 	if r.URL.Query().Get("log") == "1" {
 		self.Log = e.selfLog() // outside mu
 	}
@@ -1843,7 +1989,7 @@ func (e *Elector) serveHello(w http.ResponseWriter, r *http.Request) {
 		cs = credUnreadable
 	}
 	_ = json.NewEncoder(w).Encode(helloAnswer{Node: string(e.o.Self), MAC: tokenMAC(e.o.Token, c, e.o.Peer, e.o.Self, e.o.ClientToken),
-		Config: self.Config, Nonce: strconv.FormatUint(self.Nonce, 16), Caps: self.Caps, Log: self.Log, API: self.API,
+		Config: self.Config, Nonce: strconv.FormatUint(self.Nonce, 16), Caps: self.Caps, Log: self.Log, API: self.API, Raises: self.Raises,
 		InfoMAC: infoMAC(e.o.Token, c, e.o.Peer, e.o.Self, self),
 		Users:   us, UsersMAC: credMAC(e.o.Token, c, e.o.Peer, e.o.Self, "users", us, cr.Users),
 		TLS: credOK, TLSMAC: credMAC(e.o.Token, c, e.o.Peer, e.o.Self, "tls", credOK, cr.TLS),
@@ -1964,16 +2110,19 @@ func (e *Elector) checkToken(ctx context.Context) bool {
 	body, err := e.call.call(ctx, max(e.o.Lease, time.Second), http.MethodGet, e.peer+Prefix+e.o.Cluster+"/hello?"+q.Encode(), nil)
 	if err != nil {
 		e.credentialsUnknown() // the check can't run: no stale banner
+		e.heardRaise(false)
 		return false
 	}
 	var h helloAnswer
 	if json.Unmarshal(body, &h) != nil {
 		e.credentialsUnknown()
+		e.heardRaise(false)
 		return false
 	}
 	if h.Node != string(e.o.Peer) {
 		e.log.Error("redundancy: the peer's address answers as another node", "addr", e.o.PeerAddr, "want", e.o.Peer, "got", h.Node)
 		e.credentialsUnknown()
+		e.heardRaise(false)
 		return false
 	}
 	pi, verified := e.answerVerified(c, h)
@@ -1981,6 +2130,7 @@ func (e *Elector) checkToken(ctx context.Context) bool {
 		e.heard(pi)
 		e.heardAPI(pi.API)
 	}
+	e.heardRaise(verified && pi.Raises == "1")
 	e.checkCredentials(c, h, verified)
 	got := TokenDiffers
 	if sameMAC(h.MAC, tokenMAC(e.o.Token, c, e.o.Self, e.o.Peer, e.o.ClientToken)) {
@@ -2080,7 +2230,7 @@ func (e *Elector) answerVerified(c string, h helloAnswer) (peerInfo, bool) {
 	if err != nil || n == 0 {
 		return peerInfo{}, false
 	}
-	pi := peerInfo{Config: h.Config, Nonce: n, Caps: h.Caps, Log: h.Log, API: h.API}
+	pi := peerInfo{Config: h.Config, Nonce: n, Caps: h.Caps, Log: h.Log, API: h.API, Raises: h.Raises}
 	return pi, sameMAC(h.InfoMAC, infoMAC(e.o.Token, c, e.o.Self, e.o.Peer, pi))
 }
 
@@ -2335,6 +2485,11 @@ func (e *Elector) Status() Status {
 		RecommissionNeeded: e.needOp && st.Incarnation == 0, ClientToken: e.token, Users: e.users, TLS: e.tls, Contacts: e.contacts,
 		StateWriteError: e.writeErr, Acquisitions: e.acquired, Duplicates: e.dupSeen,
 		ConfigDiffers: e.cfgDiffers, HelloDuplicates: e.helloDups, BoxChanged: e.boxChanged, BoxPending: e.boxPending,
+		StateWriteLast: e.writes.last, StateWriteMax: e.writes.max, StateWriteBudget: writeBudget(e.o.Lease), LateGrants: e.writes.late,
+	}
+	if e.ll != nil && !e.spare.Load() {
+		ll := *e.ll
+		s.Leaderless = &ll
 	}
 	g := e.gate.Load()
 	s.Leading = g.open && g.end.Sub(now) > e.Fence()

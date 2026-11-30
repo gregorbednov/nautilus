@@ -94,6 +94,9 @@ func (t *Tags) readOnlyLocked(path string) error {
 	if ok && tv.releases {
 		return fmt.Errorf("tag %s releases the takeover hold: only the program sets it: %w", key, ErrReadOnly)
 	}
+	if ok && tv.computed {
+		return fmt.Errorf("tag %s is computed by the runtime, the AND of its instance's connection companions: %w", key, ErrReadOnly)
+	}
 	return nil
 }
 
@@ -134,6 +137,10 @@ func (t *Tags) WriteAs(ops []WriteOp, by string) []error {
 			errs[i] = err
 			continue
 		}
+		if err := t.instanceWritable(op.Path, op.Value); err != nil {
+			errs[i] = err
+			continue
+		}
 		if err := t.rangeCheck(op); err != nil {
 			errs[i] = err
 			continue
@@ -141,10 +148,9 @@ func (t *Tags) WriteAs(ops []WriteOp, by string) []error {
 		errs[i] = t.setPathLocked(op.Path, op.Value, true)
 		if errs[i] == nil && t.paramNote != nil {
 			// The value as the store now holds it, for the attribution to
-			// tell later a program's write from this one.
-			if tv, name, ok := t.lookupLocked(op.Path); ok {
-				t.paramNote(op.Path, by, plainNumeric(t.liveLocked(name, tv)))
-			}
+			// tell later a program's write from this one: a tag's, or each
+			// instance member parameter the write reached.
+			t.noteParamWriteLocked(op.Path, op.Value, by)
 		}
 	}
 	return errs
@@ -169,9 +175,9 @@ type SetOutcome struct {
 // lock, as the store holds them (To after conversion), so they cannot
 // disagree with what the controller holds.
 //
-// Ops must name distinct whole scalar tags (a parameter): two members of one
-// tag would both be planned from the pre-write value, and a composite value
-// is not compared. The import route guarantees this.
+// Ops name distinct parameters: whole scalar tags, or scalar members of an
+// instance by path, each planned on its tag as the ops before it left it. A
+// composite value is not compared. The import route guarantees this.
 func (t *Tags) WriteSet(ops []WriteOp, by string, dry bool) []SetOutcome {
 	return t.WriteSetGuarded(ops, nil, by, dry)
 }
@@ -192,10 +198,44 @@ func (t *Tags) WriteSetGuarded(ops []WriteOp, expect map[string]any, by string, 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	refused := false
+	// A member path ("P102.SpeedSP", an instance's member parameter) is
+	// planned on its tag as the ops before it in this set left it, so two
+	// members of one instance both land; From and To are the member's.
+	planned := map[string]ir.Value{}
+	type member struct {
+		key  string
+		segs []string
+		base ir.Value
+	}
+	memberOf := func(path string) (member, bool) {
+		if _, _, flat := t.lookupLocked(path); flat {
+			return member{}, false
+		}
+		root, segs := ir.SplitAddress(path)
+		cur, key, ok := t.lookupLocked(root)
+		if !ok || len(segs) == 0 {
+			return member{}, false
+		}
+		base, had := planned[key]
+		if !had || mutRuntime("writeset_members_from_store") {
+			base = t.writeBase(key, cur)
+		}
+		return member{key, segs, base}, true
+	}
+	leaf := func(m member, v ir.Value) (any, bool) {
+		lv, _, err := ir.FieldAt(v, t.types[ir.NameKey(m.key)], m.segs, m.key)
+		if err != nil {
+			return nil, false
+		}
+		return plainNumeric(lv), true
+	}
 	for i, op := range ops {
 		out[i].Path = op.Path
+		mem, isMember := memberOf(op.Path)
 		if cur, key, ok := t.lookupLocked(op.Path); ok {
 			out[i].From = plainNumeric(t.liveLocked(key, cur))
+		} else if isMember {
+			out[i].From, _ = leaf(mem, mem.base)
 		}
 		if err := t.switchingLocked(); err != nil {
 			out[i].Err = err
@@ -205,8 +245,19 @@ func (t *Tags) WriteSetGuarded(ops []WriteOp, expect map[string]any, by string, 
 			out[i].Err = &ForcedError{Path: op.Path, Force: f}
 		} else if err := t.readOnlyLocked(op.Path); err != nil {
 			out[i].Err = err
+		} else if err := t.instanceWritable(op.Path, op.Value); err != nil {
+			out[i].Err = err
 		} else if err := t.rangeCheck(op); err != nil {
 			out[i].Err = err
+		} else if isMember {
+			if nv, err := t.planFieldLocked(mem.key, mem.base, mem.segs, op.Value, true); err != nil {
+				out[i].Err = err
+			} else {
+				plans[i] = plan{mem.key, nv}
+				planned[mem.key] = nv
+				out[i].To, _ = leaf(mem, nv)
+				out[i].Unchanged = paramEq(out[i].From, out[i].To)
+			}
 		} else if key, nv, err := t.planPathLocked(op.Path, op.Value, true); err != nil {
 			out[i].Err = err
 		} else {
@@ -226,11 +277,14 @@ func (t *Tags) WriteSetGuarded(ops []WriteOp, expect map[string]any, by string, 
 			continue
 		}
 		t.writeLocked(plans[i].key, plans[i].nv)
+		t.markPathWrittenLocked(op.Path, op.Value, true)
 		if t.paramNote != nil {
 			if tv, name, ok := t.lookupLocked(op.Path); ok {
 				out[i].To = plainNumeric(t.liveLocked(name, tv))
-				t.paramNote(op.Path, by, out[i].To)
+			} else if v, ok := t.readPathLocked(op.Path); ok {
+				out[i].To = v
 			}
+			t.noteParamWriteLocked(op.Path, op.Value, by)
 		}
 	}
 	return out

@@ -154,6 +154,12 @@ case caught it. A mutation joins the nightly run in the PR that builds the rule 
 | a peer still short of the leader's log after the resend rounds counts as having stored the entry (`behind_counted`) | design §1, only a synced replica counts | 3b-4a (#1050 review) |
 | a follower marks itself synced from a request that proves its log only below the commit index (`synced_before_commit`) | design §1, only a synced replica counts | 3b-4a (#1050 review) |
 | an unsynced leader counts its own log in its catch-up (`unsynced_self_counted`) | design §1, only a synced replica counts | 3b-4a (#1050 review) |
+| a batch of entries the log takes is written but not synced before it is acknowledged (`batch_not_synced`), or, its write or sync failed, stays in memory for the next answer to count (`batch_kept_on_sync_failure`) | design §1, an acknowledged entry is on disk | #1455 |
+| a follower's catch-up, now taken page by page, commits as each page arrives, so a lapse and the entries it names can be applied apart (`catchup_commit_per_page`) | design §1, lapse | #1455 (#1466) |
+| a leader's catch-up takes the chosen copy's later pages without checking it still counts and is unchanged, so a copy that lost its log mid-read syncs the leader on a short log (`leader_catchup_pages_unchecked`), or goes on after a newer term was seen (`leader_catchup_term_unchecked`) | design §1, only a synced replica counts | #1455 (Fable review) |
+| a replaced suffix whose rewrite failed stays in memory while the file holds the old one (`rewrite_failure_kept`) | design §1, an acknowledged entry is on disk | #1455 (Fable review) |
+| a follower commits as far as a replication proved, short of the leader's commit index, so a resend chunk ends between a lapse and what it names and the follower carries out what the leader lapsed (`follower_commit_mid_range`) | design §1, lapse | #1466 |
+| a follower answers its last entry as held, past what the replication proved, so a stale tail of an old term counts as holding the leader's write (`have_past_proved`) | design §1, a write is on a majority | #1472 |
 | an unsynced standby campaigns over a reachable, synced peer that may campaign (`campaign_ignores_sync`) | design §1, an unsynced controller leads for control | 3b-4b |
 | an unsynced leader whose catch-up failed never hands over to a synced, able peer (`unsynced_leader_keeps_lead`) | design §1, an unsynced controller leads for control | 3b-4b |
 | a leader yields again within 10 minutes (`yield_undamped`) | design §1, the yield is damped | 3b-4b |
@@ -240,6 +246,7 @@ case caught it. A mutation joins the nightly run in the PR that builds the rule 
 | sockets closed with FIN, not RST, on fence | design §3.4, RST on fence | 3b-3a (`fence_fin`) |
 | the peer listener trusts a Host instead of requiring the peer token | design §6.1 | 3a (`peer_host_trusted`) |
 | a peer token under 32 characters keys peer TLS (`peer_tls_short_token`); a peer listener asks for no client certificate (`peer_tls_server_any_client`); a peer call accepts any server key (`peer_tls_client_any_server`) | design §6.1, peer TLS | peer TLS PR 1 (#710) |
+| a witness refusal (a 409 by status) under a certificate of an incarnation the pair does not count keeps its connection, so while the witness only refuses, the controller never hears it under the right certificate and never raises its lease report (`unbound_refusal_keeps_conn`); the close runs on every vote, not once a lease, though the client is shared with the peer's votes (`unbound_close_uncapped`); a witness call with no answer at all (a timeout) closes too (`unbound_close_on_no_answer`) | design §6.1, peer TLS | #1120 (#1384 review) |
 | a pair and a witness run plain HTTP unless peer TLS is asked for (`peer_tls_default_off`); the log's calls ignore peer TLS (`peer_tls_log_plain`) | design §6.1, peer TLS | peer TLS PR 1 (#710) |
 | a voter that speaks the other protocol, or holds another key, raises nothing (`peer_tls_mismatch_unnamed`) | design §6.1, mismatches are named | peer TLS PR 1 (#710) |
 | a standby names the leader's tag API as the peer's host at its OWN port (`peer_api_guessed`); the announced API is outside the hello's MAC (`peer_api_unbound`); a peer announcing this controller's own API is proxied to (`peer_api_self`) | design §6.1, the tag API addresses | proxy API address (#710 demo finding 1) |
@@ -308,18 +315,29 @@ case caught it. A mutation joins the nightly run in the PR that builds the rule 
 | a write counts an adoption while a proposal is pending (#1014 review) | design §3.1, nothing counts while a proposal is in flight | 2 (handshake) |
 | a failed adoption write leaves the hold-off measured from boot | design §3.1, when a switch is proposed | 2 (handshake) |
 | leases timed on `CLOCK_MONOTONIC`, which stops across a suspend | design §3.1, clocks | 2 |
+| a pending campaign is never asked again, so with every write slower than `lease/8` no campaign hears its grants and the pair never elects (#710, the lost switchover campaign) | design §3.1, asking a campaign again | #710 |
+| a campaign's re-ask asks a new term, which needs a new write at each voter | design §3.1, asking a campaign again | #710 |
+| a campaign won on a re-ask's grants leases from its first send, so on a slow link its first renewal lands after the lease | design §3.1, asking a campaign again | #710 |
+| a campaign's lease runs from its latest ask, though a grant answers an earlier one | design §3.1, asking a campaign again | #710 |
+| an unheard campaign backs off from its first send, not its last re-ask, so a deaf candidate's re-asks can starve the reachable controller | design §3.1, one-way partitions and the back-off | #710 |
+| a voter's grant of an earlier ask, landing after its grant of a re-ask, moves the lease's start back | design §3.1, asking a campaign again | #710 |
+| a re-ask declined (its window run out, the controller unhealthy, another leader seen) leaves its look in the past, so a driver's timer fires again and again | design §3.1, asking a campaign again | #710 |
+| a campaign is asked again only up to `3·lease/4`, so a voter write between that and `7·lease/8` never wins though the round has time left (#1436) | design §3.1, asking a campaign again | #1436 |
 | the override opens the gate before its journal fsync | I8 | 5 |
 | the override survives hearing a peer | design §7 | 5 |
 
 **The runner (2c).** Every PR-2 rule has a switch in package `quorum`. It exists only in a
 build with the `quorum_mut` tag, and `QUORUM_MUT=<name>` turns one on; a normal build compiles a
 constant false, so the checks cost nothing. `go run ./tools/quorum-mutants` does the following:
-- it runs `go test ./quorum/...` once per mutation;
+- it runs the tests named for each mutation, once per mutation (`./quorum/...` unless the row
+  names its packages);
 - it requires the named tests to go red;
 - it counts a build or setup failure as a failure, and says so when a test panicked (which
   hides the tests after it);
-- it checks the baseline (the tag on, no mutation) is green first;
-- it prints a Markdown table and exits non-zero on any survivor.
+- it checks the baseline (the tag on, no mutation, the same tests) is green first;
+- it prints a Markdown table and exits non-zero on any survivor;
+- `-shard k/n` runs every nth row: the nightly splits the table over 8 jobs (#1096; the whole
+  table is about an hour on one runner).
 
 Its own table test checks those verdicts, and that every mutation in `quorum/mut_on.go` has a
 row. All 17 are caught, in about 50 s. The handshake adds eight (`no_quiet`, `no_floor`,
@@ -611,7 +629,7 @@ T4 where only hardware can.
 | F22 | **Clock-rate skew**: ±0.1%, ±0.5%, ±1% (= ρ) between any two voters | T2: per-node clock rate. T3: a `quorumtest` build tag that scales the elector's monotonic clock (containers share one kernel clock). | I1 holds up to ρ. At 2× ρ, T2 shows where the margin breaks, and the guide states the limit. | ✓ | ✓ | |
 | F22b | **Stopped leader clock**: a VM paused or live-migrated, a host suspend | T2: the leader's clock frozen while others run. T3: `incus pause` of a VM leader for 0.5–3 × lease, and a guest suspend. | **Host suspend:** safe, because leases run on `CLOCK_BOOTTIME`. **VM pause:** an expected I1 breach, measured. The guide lists pausable or migratable VMs as unsupported for controllers (design §3.1). The resumed leader writes, so the case is excluded from I1, I2, I2-PN and I3 by name. | ✓ | ✓ | |
 | F23 | Wall-clock steps: ±1 h jumps, NTP slewing | T3: the pair in two incus VMs, `date -s` in one. T4: `date -s` on one box. | No effect: only monotonic durations are used. The VMs share no monotonic clock, so the recorder (I2) arbitrates I1 here. | ✓ | ✓ | ✓ |
-| F24 | **Slow disk**: fsync at 10 ms, 100 ms, lease/2 and over lease, on the voter state, retain and the journal | T2: simulated disk. T3: a dm-delay device in the rig VM. | A voter whose fsync has not finished has not answered, so the grant is late but never early. A slow retain save does not stall the scan. **Liveness bound:** a lease won renews at once with no write (design §3.1), so the pair keeps a leader while fsync stays under about `lease(1−ρ) − 2·RTT` (1.9 s at a 2 s lease). Slower, a voter the majority needs can't grant in time, and no lease is won while it is needed (measured, not failed). | ✓ | ✓ | |
+| F24 | **Slow disk**: fsync at 10 ms, 100 ms, lease/2 and over lease, on the voter state, retain and the journal | T2: simulated disk. T3: a dm-delay device in the rig VM. | A voter whose fsync has not finished has not answered, so the grant is late but never early. A slow retain save does not stall the scan. **Liveness bound:** a lease won renews at once with no write (design §3.1), so the pair keeps a leader while fsync stays under about `lease(1−ρ) − 2·RTT` (1.9 s at a 2 s lease). Slower, a voter the majority needs can't grant in time, and no lease is won while it is needed (measured, not failed). **Writes slower than a vote's wait (`lease/8`)** (#710, the lost switchover campaign): a campaign's first ask times out at the candidate though the voters granted it, and the candidate asks the same term again (design §3.1, asking a campaign again), so the pair elects, switches over and fails over while a voter's write, with any queued ahead of it, finishes within `7·lease/8`, the end of the last re-ask's wait (#1436, measured at 500 ms and 1 s leases: cold elections to within 10 ms of it, switchovers to within 20 ms; T3 at 0.8 lease, past the old `3·lease/4`: `TestLoopbackWritesNearTheBudgetElectSwitchAndHold`). T2's network delivers a late reply whatever its age, so the simulator can't show this; T3: every state write delayed past `lease/8` in the loopback cluster (`TestLoopbackEveryWriteSlowStillElectsAndSwitches`), through `naut run` in the rig (`TestPairSlowDisksStillSwitchAndFailOver`), and on the container bench (`QUORUM_WRITE_DELAY`, a `quorum_mut` build). | ✓ | ✓ | ✓ (next hardware bench: each controller's own state write time on its eMMC or SD card, p50/p99/max, against `7·lease/8`) |
 | F25 | Disk full, EIO | T3: a size-limited tmpfs; T2: injected | A voter that cannot persist does not grant. Alarm. The leader's fate follows from the votes. | ✓ | ✓ | |
 | F26 | Torn state files: the voter file, retain and the journal truncated at every byte offset | T2, and T1 for the decoders | The torn tail is dropped, and a voter that cannot read its state waits one lease. | ✓ | | |
 | F27 | **I/O lost on the leader only** (#626) | nftables leader↔recorder | On a polled device, the leader hands over after the hold-off, because the standby is strictly better (design §3.2), and the standby's inputs are already live. On a no-session device (EtherNet/IP, IO-Link, OptoMMP with a watchdog), nothing hands over: a driver fault is raised, and the recorder's watchdog trips. | ✓ | ✓ | ✓ |

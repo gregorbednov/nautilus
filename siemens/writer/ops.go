@@ -303,6 +303,9 @@ func (pw *progWriter) latch(b *strings.Builder, c *st.CallExpr, l local, def lat
 			pw.diag("siemens/call", line, fmt.Sprintf("%s has no output %s", l.typ, o.Name))
 			return
 		}
+		if pw.refusedTimerWrite(o.Target, line) {
+			return
+		}
 		pw.emit(b, at, "%s%s := %s;\n", in, pw.expr(o.Target, 0), q)
 		pw.assigned(b, in, at, o.Target)
 	}
@@ -319,20 +322,4 @@ func bitIndex(member string) (int, bool) {
 	}
 	n, err := strconv.Atoi(m)
 	return n, err == nil && n >= 0 && m[0] != '+'
-}
-
-// bitAccess writes a bit of an integer or bit string, read or written,
-// as TIA's slice access .%Xn: bit 0 is the least significant, as in
-// nautilus (whose lowering already checked n against the width).
-func (pw *progWriter) bitAccess(e *st.MemberExpr, n int) string {
-	t := pw.typ(e.Object)
-	if !intOrBits(t) {
-		pw.gap("siemens/partial", e.Pos.Line, gapOther, "bit access on "+orUnknown(t), "")
-		return ""
-	}
-	wide := pw.wide
-	pw.wide = false
-	s := pw.expr(e.Object, unaryPrec+1)
-	pw.wide = wide
-	return s + ".%X" + strconv.Itoa(n)
 }

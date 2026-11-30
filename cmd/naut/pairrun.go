@@ -86,7 +86,11 @@ type pairMember struct {
 	// ioStatus is the field drivers' status (GET /api/drivers' rows): a
 	// switchover's standby must have healthy I/O (pairswitch.go). Set by
 	// setIOStatus; none reads as healthy.
-	ioStatus   atomic.Pointer[func() []server.DriverStatus]
+	ioStatus atomic.Pointer[func() []server.DriverStatus]
+	// peerEdge is the last edge node session the peer's images named
+	// (runtime.Image.EdgeSession: its Sparkplug bdSeq plus one), 0 before
+	// one did (#798).
+	peerEdge   atomic.Uint64
 	stream     *pairStream
 	streamStop context.CancelFunc
 	streamDone chan struct{}
@@ -128,6 +132,9 @@ type pairMember struct {
 	journal     atomic.Pointer[audit.Recorder]
 	// hold is the takeover hold (pairhold.go), nil without one.
 	hold *pairHold
+	// pairAlarms is the no-leader alarm's own engine (pairleaderless.go),
+	// nil until the alarms are built, and without an alarms: section.
+	pairAlarms atomic.Pointer[project.PairAlarms]
 	// failback is redundancy.failback (pairfailback.go, #710 d2), nil
 	// without one.
 	failback *pairFailback
@@ -172,6 +179,12 @@ type pairDeps struct {
 // refused for a late network would spend the unit's start limit and leave
 // the controller down for good (#1230 review).
 const bindEveryDefault = time.Second
+
+// testStateWrite, when set, writes every voter state file of this
+// process, the controller's and the witness's, before its fsync: a test's
+// slow disk (#710, the lost switchover campaign), or a bench build's
+// (mut_on.go, QUORUM_WRITE_DELAY). Nil in a release.
+var testStateWrite func(*os.File, []byte) (int, error)
 
 func osPairDeps() pairDeps {
 	return pairDeps{getenv: os.Getenv, listen: func(addr string) (net.Listener, error) { return net.Listen("tcp", addr) }, box: hostBox}
@@ -298,6 +311,7 @@ func newPairMember(r *project.RedundancyConfig, apiAddr, dir string, d pairDeps)
 	}
 	m := &pairMember{peers: r.Peers, box: boxFn, getenv: d.getenv, restart: make(chan struct{}), peerTLS: pt, pins: pins, logTLS: logTLS}
 	o.OnEvent = m.onEvent // events start with the election's Run, after m.q is set
+	o.LeaderlessWord = m.leaderlessWord
 	// The election first: it locks the state file, so a second process of
 	// this controller stops here, before it binds anything.
 	q, err := leader.NewQuorum(o)
@@ -305,6 +319,10 @@ func newPairMember(r *project.RedundancyConfig, apiAddr, dir string, d pairDeps)
 		return nil, err
 	}
 	m.q, m.o = q, o
+	// How fast the state disk writes, against what this lease needs: a
+	// report only, never a refusal (#1436). After the election locked the
+	// state file: a second process of this controller stopped above.
+	node.ProbeAndLog(slog.Default(), "redundancy", filepath.Dir(o.StatePath), o.Lease, testStateWrite)
 	el.Store(q.Node())
 	if pt != nil {
 		q.SetPeerKeys(func() *leader.PeerKeys { return peerKeys(pt) })
@@ -535,6 +553,8 @@ func pairOptions(r *project.RedundancyConfig, apiAddr, dir string, getenv func(s
 		// The peer's tag API is the one its hello announces, never this
 		// port on its host: the two need not match (#710 demo finding 1).
 		SelfAPI: apiOn(r.Peers[self], apiAddr),
+		// Nil but in tests and bench builds of a slow disk.
+		StateWrite: testStateWrite,
 	}
 	var pto *peertls.Options
 	if !peerTLSIsOff(r.PeerTLS) {
@@ -971,7 +991,7 @@ func (m *pairMember) startLog(rt *runtime.Runtime, wait time.Duration, eng *alar
 	_, markErr := os.Stat(filepath.Join(dir, pairLogMark))
 	preMark := statErr == nil && errors.Is(markErr, os.ErrNotExist)
 	identity, pending := m.logIdentity(filepath.Join(dir, pairLogMark))
-	n, err := oplog.New(oplog.Options{
+	lo := oplog.Options{
 		Self: self, Peers: peers,
 		Leadership: pairLeadership{q: m.q, peers: m.peers},
 		File:       file, Mark: filepath.Join(dir, pairLogMark),
@@ -1000,7 +1020,16 @@ func (m *pairMember) startLog(rt *runtime.Runtime, wait time.Duration, eng *alar
 		// runtime ends the old history's substitutes at once, leading or
 		// not (driveLog repeats it).
 		OnSuperseded: func(oplog.Lineage) { m.endSuperseded() },
-	})
+		// Compaction (#1455): this build's keep rules, the keep decision
+		// and the base hook. The leader compacts once all three copies run
+		// them (the witness's log sets the same version), and the first
+		// time 7 days after that (docs/design/oplog-compaction.md).
+		CompactRules: logCompactRules("pair_compaction_off"),
+		Compact:      server.NewKeeper().Decide,
+		Base:         sl.Base,
+	}
+	testLogOptions("pair", &lo)
+	n, err := oplog.New(lo)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("operator-intent log: %w", err)
 	}
@@ -1104,6 +1133,7 @@ func (m *pairMember) driveLog(ctx context.Context) {
 		m.logConditions()
 		m.endSuperseded()
 		m.supersedeRestart()
+		m.divergedRestart()
 	}
 }
 
@@ -1167,12 +1197,13 @@ func (m *pairMember) supersedeWhy(to oplog.Lineage) string {
 	pl, ok := m.q.Node().PeerLog()
 	leading := m.q.IsLeader() || m.rt != nil && m.rt.Leading()
 	supervised := m.getenv("INVOCATION_ID") != "" || m.getenv("NOTIFY_SOCKET") != ""
-	return supersedeRule(leading, pl, ok, to, supervised, m.log.SupersededAtStart())
+	return supersedeRule(leading, pl, ok, to, supervised, m.log.SupersededAtStart(), "a superseded log")
 }
 
 // supersedeRule is supersedeWhy's decision (ruling 20d), "" when the
-// controller restarts itself.
-func supersedeRule(leading bool, pl node.PeerLog, heard bool, to oplog.Lineage, supervised, restartedForOne bool) string {
+// controller restarts itself; what names the log it restarts for (a
+// diverged one restarts under the same rule, divergedRestart).
+func supersedeRule(leading bool, pl node.PeerLog, heard bool, to oplog.Lineage, supervised, restartedForOne bool, what string) string {
 	switch {
 	case leading && !mutNaut("restart_while_leading"):
 		return "it leads: it never restarts itself while leading; restart naut on it once the other controller leads"
@@ -1181,7 +1212,7 @@ func supersedeRule(leading bool, pl node.PeerLog, heard bool, to oplog.Lineage, 
 	case !supervised && !mutNaut("restart_unsupervised"):
 		return "no supervisor would start it again (not run by systemd): restart naut on it"
 	case restartedForOne && !mutNaut("restart_loops"):
-		return "it already restarted once for a superseded log since it started: restart naut on it"
+		return "it already restarted once for " + what + " since it started: restart naut on it"
 	}
 	return ""
 }
@@ -1220,6 +1251,52 @@ func (m *pairMember) supersedeRestart() {
 		}
 		close(m.restart)
 	})
+}
+
+// divergedRestart raises the diverged condition and restarts this
+// controller once under the supersede rule (ruling 20d): standby, the
+// other controller leading synced at this log's own history, under a
+// supervisor, and not already restarted for a diverged log since it
+// started. A diverged log (a committed compaction did not fit it, #1455)
+// is moved aside only at a start, as a superseded one is. Journalled as
+// redundancy.oplog-diverged-restart.
+func (m *pairMember) divergedRestart() {
+	st := m.log.Status()
+	own, _ := m.log.History()
+	pl, ok := m.q.Node().PeerLog()
+	leading := m.q.IsLeader() || m.rt != nil && m.rt.Leading()
+	supervised := m.getenv("INVOCATION_ID") != "" || m.getenv("NOTIFY_SOCKET") != ""
+	msg, restart := divergedDecision(st.Diverged, own, pl, ok, leading, supervised, m.log.DivergedAtStart())
+	m.q.SetCondition("oplog-diverged", msg)
+	if !restart {
+		return
+	}
+	m.restartOnce.Do(func() {
+		slog.Error("redundancy: restarting naut to move the diverged operator-intent log aside and sync it again", "why", st.Diverged)
+		if j := m.journal.Load(); j != nil {
+			_, _ = (*j).Record(audit.Entry{
+				User: "system", Source: audit.SourceSystem,
+				Action: "redundancy.oplog-diverged-restart", Target: string(m.o.Self),
+				Detail: map[string]any{"diverged": st.Diverged,
+					"why": "standby, the other controller leads synced at this log's history, under a supervisor: exits for the supervisor to start it again, moving the diverged log aside before it is replayed"},
+				Result: audit.ResultOK,
+			})
+		}
+		close(m.restart)
+	})
+}
+
+// divergedDecision is divergedRestart's: the oplog-diverged condition
+// ("" when the log has not diverged) and whether to restart now.
+func divergedDecision(diverged string, own oplog.Lineage, pl node.PeerLog, heard, leading, supervised, atStart bool) (string, bool) {
+	if diverged == "" || mutNaut("diverged_condition_dropped") {
+		return "", false
+	}
+	msg := "this controller's operator-intent log diverged from the other copies' (" + diverged + "): it counts for nothing until naut restarts here, which moves the log aside and syncs it again"
+	if why := supersedeRule(leading, pl, heard, own, supervised, atStart && !mutNaut("diverged_restart_loops"), "a diverged log"); why != "" {
+		return msg + "; " + why, false
+	}
+	return msg + "; restarting now", true
 }
 
 // RestartRequested is closed when this controller asks naut run to exit
@@ -1269,13 +1346,7 @@ func (m *pairMember) stuck() bool {
 // the banner: a lost log, an unsynced one.
 func (m *pairMember) logConditions() {
 	st := m.log.Status()
-	lost, unsynced := "", ""
-	switch {
-	case st.Lost != "":
-		lost = "this controller's operator-intent log was lost (kept at " + st.Lost + "): it counts for nothing, and while this controller leads substitutes, alarm acknowledgements and shelves are refused, until it has synced from the other controller and the witness; if neither holds the log, a person accepts its loss: naut redundancy vouch, then naut redundancy vouch --accept-lost-log=<digest>"
-	case st.Unsynced && st.SupersedeTo == 0:
-		unsynced = "this controller's operator-intent log is not synced: it counts for nothing, and while this controller leads substitutes, alarm acknowledgements and shelves are refused, until it has synced from the other controller and the witness, or a person vouches for it (naut redundancy vouch)"
-	}
+	lost, unsynced := syncConditions(st)
 	m.q.SetCondition("oplog-lost", lost)
 	m.q.SetCondition("oplog-unsynced", unsynced)
 	forked := ""
@@ -1297,10 +1368,54 @@ func (m *pairMember) logConditions() {
 		}
 	}
 	m.q.SetCondition("oplog-read-only", readOnly)
+	disk, behind, blocked, refused := compactConditions(st, time.Now())
+	m.q.SetCondition("oplog-compaction-disk", disk)
+	m.q.SetCondition("oplog-peer-behind-base", behind)
+	m.q.SetCondition("oplog-compaction-blocked", blocked)
+	m.q.SetCondition("oplog-compaction-refused", refused)
 	if !st.Unsynced {
 		m.q.SetCondition("oplog-yield", "")
 		m.q.SetCondition("oplog-vouch-refused", "")
 	}
+}
+
+// syncConditions are oplog-lost and oplog-unsynced, "" each when clear. A
+// diverged log is unsynced too, but oplog-diverged says what to do there
+// (a restart), never a vouch.
+func syncConditions(st oplog.Status) (lost, unsynced string) {
+	switch {
+	case st.Lost != "":
+		lost = "this controller's operator-intent log was lost (kept at " + st.Lost + "): it counts for nothing, and while this controller leads substitutes, alarm acknowledgements and shelves are refused, until it has synced from the other controller and the witness; if neither holds the log, a person accepts its loss: naut redundancy vouch, then naut redundancy vouch --accept-lost-log=<digest>"
+	case st.Unsynced && st.SupersedeTo == 0 && (st.Diverged == "" || mutNaut("diverged_says_vouch")):
+		unsynced = "this controller's operator-intent log is not synced: it counts for nothing, and while this controller leads substitutes, alarm acknowledgements and shelves are refused, until it has synced from the other controller and the witness, or a person vouches for it (naut redundancy vouch)"
+	}
+	return lost, unsynced
+}
+
+// compactBlockedAfter is how long a wanted compaction may wait before
+// oplog-compaction-blocked is raised (#1455 §3).
+const compactBlockedAfter = 7 * 24 * time.Hour
+
+// compactConditions are the log compaction's conditions (#1455), "" each
+// when clear: too little free disk for the rewrite; a copy behind the base
+// on a build from before compaction; a wanted compaction waiting more than
+// 7 days (since when, the log says: a restart never resets it); the keep
+// decision's own check refusing (a bug: its evidence is in the text).
+func compactConditions(st oplog.Status, now time.Time) (disk, behind, blocked, refused string) {
+	if st.CompactRefused != "" {
+		disk = "this controller's operator-intent log can't be compacted on disk: " + st.CompactRefused
+	}
+	if len(st.BehindBase) > 0 {
+		behind = "the operator-intent log can't be sent to a copy: " + strings.Join(st.BehindBase, "; ")
+	}
+	since := time.UnixMilli(st.CompactBlockedSince)
+	if st.CompactBlocked != "" && (now.Sub(since) > compactBlockedAfter || mutNaut("blocked_at_once")) {
+		blocked = fmt.Sprintf("the operator-intent log's compaction has waited %d days, so the log keeps growing: %s", int(now.Sub(since).Hours()/24), st.CompactBlocked)
+	}
+	if st.CompactDecisionRefused != "" {
+		refused = "the operator-intent log is not compacted: the decision of what to keep did not check out, so nothing was dropped (a bug in naut; report it with this text): " + st.CompactDecisionRefused
+	}
+	return disk, behind, blocked, refused
 }
 
 func nonEmpty(s, or string) string {
@@ -1308,6 +1423,22 @@ func nonEmpty(s, or string) string {
 		return or
 	}
 	return s
+}
+
+// compactRules is the keep-rules version of this build's operator-intent
+// logs, the pair's and the witness's (#1455 PR 2b-2, the switch-on; 0
+// would leave compaction off). Any change to a keep rule or an Entry
+// field bumps it: a copy on newer rules holds every compaction back until
+// the others run them (oplog.Options.CompactRules).
+const compactRules = 1
+
+// logCompactRules is compactRules, or 0 under the named mutant (that log
+// left without a rules version).
+func logCompactRules(mut string) int {
+	if mutNaut(mut) {
+		return 0
+	}
+	return compactRules
 }
 
 // logIdentity is this controller's log identity: cluster, node and box,
@@ -1372,6 +1503,7 @@ func (m *pairMember) logStatus() *leader.LogStatus {
 		ls.Vouch = &leader.LogVouch{By: v.By, At: time.UnixMilli(v.At).UTC(), LastTerm: v.LastTerm, LastSeq: v.LastSeq}
 	}
 	ls.History, ls.HistoryBy, ls.SupersedeTo, ls.Superseded = st.History, st.HistoryBy, st.SupersedeTo, st.Superseded
+	ls.CompactedThrough = st.CompactThrough
 	for _, f := range st.Forked {
 		ls.Forked = append(ls.Forked, f.Peer)
 	}

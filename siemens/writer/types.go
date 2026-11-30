@@ -102,8 +102,31 @@ var instMembers = map[string]map[string]string{
 }
 
 // typ returns an expression's type class, or "" when the subset cannot
-// tell (the caller refuses where it matters).
+// tell (the caller refuses where it matters). An enumeration is its
+// integer type (enums.go); rawTyp keeps its name.
 func (pw *progWriter) typ(e st.Expression) string {
+	return pw.w.enumType(pw.rawTyp(e))
+}
+
+// rawTyp is typ with an enumeration named as declared (upper-cased),
+// a bare member included.
+func (pw *progWriter) rawTyp(e st.Expression) string {
+	t := pw.typ0(e)
+	if id, ok := e.(*st.IdentExpr); ok && t == "" {
+		names := pw.w.lib.enumMembers[strings.ToLower(id.Name)]
+		if len(names) == 1 {
+			return strings.ToUpper(names[0])
+		}
+		for _, n := range names {
+			if strings.EqualFold(n, pw.enumHint) {
+				return strings.ToUpper(n)
+			}
+		}
+	}
+	return t
+}
+
+func (pw *progWriter) typ0(e st.Expression) string {
 	switch e := e.(type) {
 	case *st.NumberLit:
 		if e.Base == 10 || e.Base == 0 {
@@ -125,31 +148,44 @@ func (pw *progWriter) typ(e st.Expression) string {
 			return l.typ
 		}
 		if g, ok := pw.w.globals[strings.ToLower(e.Name)]; ok {
-			return strings.ToUpper(strings.TrimSpace(g.Type))
+			return pw.w.canonArray(strings.ToUpper(strings.TrimSpace(g.Type)), nil)
 		}
 		if d, ok := pw.w.lib.constDecls[strings.ToLower(e.Name)]; ok {
 			return strings.ToUpper(strings.TrimSpace(d.Datatype))
 		}
 	case *st.MemberExpr:
-		ot := pw.typ(e.Object)
-		if _, ok := bitIndex(e.Member); ok && intOrBits(ot) {
-			return "BOOL"
+		if obj, w, _, ok := partOf(e); ok && intOrBits(pw.typ(obj)) {
+			return partType(w)
 		}
+		ot := pw.typ(e.Object)
 		if ms, ok := instMembers[ot]; ok {
 			return ms[strings.ToUpper(e.Member)]
 		}
 		// A pin or static of the project's block: its declared type.
 		if p := pw.w.userFB(ot); p != nil {
 			if pn, ok := p.pins()[strings.ToUpper(e.Member)]; ok {
-				return pn.typ
+				// An array pin's bounds as its block folds them.
+				return pw.w.canonArray(pn.typ, pw.w.localConsts(p.vbs))
 			}
 			return ""
 		}
 		// A struct's member: its declared type (#1299).
 		if sd := pw.w.structOf(pw.typ(e.Object)); sd != nil {
 			if f, ok := sd.fieldOf(e.Member); ok {
-				return strings.ToUpper(strings.TrimSpace(f.Datatype))
+				return pw.w.canonArray(strings.ToUpper(strings.TrimSpace(f.Datatype)), nil)
 			}
+		}
+	case *st.IndexExpr:
+		// An element: the array's element type, or the rest of the array
+		// for a partial index of more dimensions (arrays.go).
+		a, _ := pw.arrayOf(pw.rawTyp(e.Array))
+		if a == nil {
+			return ""
+		}
+		if n := len(e.Indices); n < len(a.dims) {
+			return a.typeString(n)
+		} else if n == len(a.dims) {
+			return strings.ToUpper(strings.TrimSpace(a.elem))
 		}
 	case *st.UnaryExpr:
 		t := pw.typ(e.Operand)
@@ -208,6 +244,12 @@ func (pw *progWriter) typ(e st.Expression) string {
 			return "BOOL"
 		}
 		args, _ := pw.positional(e)
+		if _, ok := stringFuncs[name]; ok {
+			if name == "LEN" || name == "FIND" {
+				return "INT" // 0 … 254: TIA's Int holds every value
+			}
+			return "STRING"
+		}
 		if _, to, ok := strings.Cut(name, "_TO_"); ok {
 			return to
 		}
@@ -233,6 +275,22 @@ func (pw *progWriter) typ(e st.Expression) string {
 		}
 		if to, ok := strings.CutPrefix(name, "TO_"); ok {
 			return to
+		}
+		if name == "ABS" && len(args) == 1 {
+			// nautilus types ABS of an integer as computed (lang/ir
+			// builtins.go): ABS of an INT at -32768 is 32768, cut back
+			// only by its store, like integer arithmetic.
+			if t := pw.typ(args[0]); isIntish(t) || t == tWide {
+				return tWide
+			}
+		}
+		if name == "ATAN2" {
+			for _, a := range args {
+				if pw.typ(a) == "LREAL" {
+					return "LREAL"
+				}
+			}
+			return "REAL"
 		}
 		if mathFuncs[name] || name == "EXPT" {
 			if len(args) > 0 && pw.typ(args[0]) == "LREAL" {

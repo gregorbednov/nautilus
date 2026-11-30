@@ -83,6 +83,10 @@ export default defineConfig({
           ],
         },
         {
+          label: 'The whole stack',
+          items: [{ slug: 'guides/whole-stack' }],
+        },
+        {
           label: 'Programming',
           items: [
             { slug: 'guides/first-program' },
@@ -97,12 +101,14 @@ export default defineConfig({
             { slug: 'guides/forcing' },
             { slug: 'guides/online-edits' },
             { slug: 'guides/program-history' },
+            { slug: 'guides/parameters' },
           ],
         },
         {
           label: 'I/O and protocols',
           items: [
             { slug: 'guides/modbus' },
+            { slug: 'guides/struct-wiring' },
             { slug: 'guides/opcua-server' },
             { slug: 'guides/opcua-client' },
             { slug: 'guides/ethernet-ip' },
@@ -112,6 +118,8 @@ export default defineConfig({
             { slug: 'guides/io-link' },
             { slug: 'guides/it-hardware' },
             { slug: 'guides/substitutes' },
+            { slug: 'guides/virtual-devices' },
+            { slug: 'guides/live-io-configuration' },
           ],
         },
         {

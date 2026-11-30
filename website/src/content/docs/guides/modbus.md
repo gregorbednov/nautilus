@@ -354,6 +354,15 @@ registers since is left alone. Not so for a `rewrite:` binding: it
 re-asserts its last commanded value on connect and on every period, so it
 overwrites the other master's value anyway.
 
+An **event** command is the exception: a BOOL struct-wiring member with
+`event: true` (a reset, a start pulse) raised while the source is down is
+dropped when the source reconnects, never sent late. A Start pressed while
+the device could not be reached must not fire minutes later. The drop is
+logged once per command per outage, naming it, and counted as
+`droppedEvents` on the device row. Press it again once the device answers.
+Its release (FALSE) still goes out on the reconnect, so a device that
+took the press before the link broke is never left asserted.
+
 **An exception to a write depends on whether the write ran.** When the
 device itself refuses a write (0x02 illegal data address, 0x03 illegal
 data value, or any exception other than the three below), the write is
@@ -426,11 +435,13 @@ is exception-marked. The driver state climbs `connecting` → `error`
 (nothing answers) → `degraded` (a source dark, or any block refused) →
 `connected`, plus `waiting` when every source is parked by its enable tag.
 Metrics: `sources` (`connected / total`), `blocks`, `reads`, `writes`,
-`errors`, and `queued writes` when any command is parked.
+`errors`, `queued writes` when any command is parked, and
+`late commands dropped` once an event command has been dropped at a
+reconnect.
 
 `Extra["sources"]` carries the structured twin of the rows — `id`, `addr`,
 `state` (`connected | connecting | error | parked`), `sinceMs`, `blocks`,
-`badBlocks`, `queuedWrites`, `rttMs` (an EWMA of request round-trip),
+`badBlocks`, `queuedWrites`, `droppedEvents`, `rttMs` (an EWMA of request round-trip),
 `retries`, `exceptions`. That is the shape `DriverStatusPanel` and
 `DriverStatusCard` already render for an `eip` driver, so a Modbus project's
 comms status needs zero HMI changes.
@@ -505,17 +516,17 @@ which is exactly what makes it unroutable next to another driver.
 With a `redundancy:` section, the driver's write gate is wired to leadership
 — commands leave the driver only on the leader, and a `SetWriteGate` func
 can compose a "logic healthy" signal into the same condition. Leadership
-is checked again when queued commands go out: a replica that lost it
+is checked again when queued commands go out: a controller that lost it
 during an outage drops what it queued, and so do the writes a broken
 flush put back. It is checked again before each write of a flush, so a
 long flush through a slow gateway stops sending once the gate closes.
 
 **When the gate reopens, every output goes out again.** While it was
-closed another replica may have led and written the same registers, so
-nothing this replica sent before is trusted to still be there. On the
+closed another controller may have led and written the same registers, so
+nothing this controller sent before is trusted to still be there. On the
 first scan after the driver sees the gate reopen, every output is sent
 once with the program's current value, including one that has not changed
-since this replica last led. A replica that regains leadership pushes
+since this controller last led. A controller that regains leadership pushes
 because it took over; a gate that reopens without a takeover (logic
 healthy again) pushes because the driver asks the runtime for the outputs
 when it sees the gate reopen. Commands the gate dropped go out in the same
@@ -523,13 +534,13 @@ push. Until that push, a `rewrite:` binding re-asserts nothing, so the
 value from the previous term is never sent: the keep-alive restarts with
 the program's value.
 
-**A replica that has been a standby has no baseline.** Once the driver has
-seen the write gate closed, the start-up baseline is off: a replica that
+**A controller that has been a standby has no baseline.** Once the driver has
+seen the write gate closed, the start-up baseline is off: a controller that
 starts as a standby commands every output with its first push as leader,
-as the new primary of a hot-standby PLC pair drives its outputs at once. A
+as the new active controller of a hot-standby PLC pair drives its outputs at once. A
 plain start, leader from the first scan and never gated, keeps the
 baseline: `naut run` starts the driver only after the redundancy elector
-has made its first decision, so a replica that acquires the lease at once
+has made its first decision, so a controller that acquires the lease at once
 never sees the gate closed. A driver restarted after it saw the gate
 closed is still a standby. A standby's reconnect re-asserts no `rewrite:`
 binding.
@@ -554,10 +565,10 @@ source is parked.
 
 **A closed gate stops the `rewrite:` re-asserts too, by design.** A device
 whose keep-alive word goes quiet trips its own fail-safe, which is exactly
-what must happen when this replica is not the leader or its logic is
+what must happen when this controller is not the leader or its logic is
 faulted. A hung controller that kept refreshing a stale command would mask
 the fault instead, leaving the device happily executing a setpoint nobody
-computes any more. Reads are unaffected on both replicas.
+computes any more. Reads are unaffected on both controllers.
 
 **A hung scan closes the gate, with or without `redundancy:`.** `naut run`
 gates the driver on live scans in every project. When one scan has been in

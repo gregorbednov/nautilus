@@ -50,6 +50,9 @@ var namedFuncs = map[string][]string{
 func (pw *progWriter) expr(e st.Expression, parent int) string {
 	switch e := e.(type) {
 	case *st.NumberLit:
+		if f, long := longReal(e, "LREAL"); long && pw.lreal {
+			return lrealBits(f)
+		}
 		return number(e)
 	case *st.BoolLit:
 		if e.Value {
@@ -57,7 +60,7 @@ func (pw *progWriter) expr(e st.Expression, parent int) string {
 		}
 		return "FALSE"
 	case *st.StringLit:
-		return st.QuoteString(e.Value)
+		return pw.stringLit(e.Value, e.Pos.Line)
 	case *st.TimeLit:
 		return pw.timeLit(e.Raw, e.Pos.Line)
 	case *st.TypedLit:
@@ -67,22 +70,33 @@ func (pw *progWriter) expr(e st.Expression, parent int) string {
 			return ""
 		}
 		if !elementary[u] {
-			pw.gap("siemens/enum", e.Pos.Line, gapStructured, "enumerations ("+e.TypeName+"#…)", "")
+			if id, ok := e.Inner.(*st.IdentExpr); ok && pw.w.enumOf(e.TypeName) != nil {
+				return pw.enumMember(e.TypeName, id.Name, e.Pos.Line)
+			}
+			pw.gap("siemens/enum", e.Pos.Line, gapOther, "the typed literal "+e.TypeName+"#…", "")
 			return ""
+		}
+		switch u {
+		case "LREAL": // the literal is an LREAL whatever its context (#1429)
+			if f, long := longReal(e, "LREAL"); long {
+				return lrealBits(f)
+			}
+		case "REAL":
+			return pw.inLREAL(false, func() string { return u + "#" + pw.expr(e.Inner, unaryPrec) })
 		}
 		return pw.widen(u, u+"#"+pw.expr(e.Inner, unaryPrec))
 	case *st.IdentExpr:
 		return pw.widen(pw.typ(e), pw.ident(e.Name, e.Pos.Line))
 	case *st.MemberExpr:
-		if n, ok := bitIndex(e.Member); ok {
-			return pw.bitAccess(e, n)
-		}
-		if strings.HasPrefix(e.Member, "%") {
-			pw.gap("siemens/partial", e.Pos.Line, gapOther, "the partial access ."+e.Member, "bit access (.3, .%X3) is written")
-			return ""
+		if _, _, _, ok := partOf(e); ok {
+			return pw.partAccess(e)
 		}
 		member := e.Member
 		ot := pw.typ(e.Object)
+		if timers[ot] && timerOut(member) {
+			// The latch, never the timer itself (timers.go).
+			return pw.widen(pw.typ(e), pw.lastPath(e))
+		}
 		if sd := pw.w.structOf(ot); sd != nil {
 			if f, ok := sd.fieldOf(member); ok {
 				member = f.Name // as the TYPE spells it
@@ -108,17 +122,24 @@ func (pw *progWriter) expr(e st.Expression, parent int) string {
 		}
 		return pw.widen(pw.typ(e), pw.expr(e.Object, unaryPrec+1)+"."+sclName(member))
 	case *st.IndexExpr:
-		pw.gap("siemens/type", e.Pos.Line, gapStructured, "arrays", "")
-		return ""
+		return pw.widen(pw.typ(e), pw.index(e))
 	case *st.UnaryExpr:
 		return pw.unary(e, parent)
 	case *st.BinaryExpr:
 		return pw.binary(e, parent)
 	case *st.CallExpr:
+		// A call's arguments are in their own width, except where SEL,
+		// MIN, MAX or LIMIT pass integer arithmetic through to a 64-bit
+		// caller: then they are computed at 64 bits too, and the caller
+		// wraps the result.
 		wide := pw.wide
-		pw.wide = false
+		through := wide && wideGeneric[strings.ToUpper(e.Name)] && pw.typ(e) == tWide
+		pw.wide = through
 		s := pw.call(e, false)
 		pw.wide = wide
+		if through {
+			return s
+		}
 		return pw.widen(pw.typ(e), s)
 	}
 	pw.gap("siemens/expression", lineAt(e), gapOther, fmt.Sprintf("the expression %T", e), "")
@@ -186,11 +207,17 @@ func (pw *progWriter) wideRefused(line int) {
 }
 
 func (pw *progWriter) binary(e *st.BinaryExpr, parent int) string {
+	if ctx := pw.realContext(pw.typ(e.Left), pw.typ(e.Right)); ctx != pw.lreal {
+		return pw.inLREAL(ctx, func() string { return pw.binary(e, parent) })
+	}
 	op := strings.ToUpper(e.Op)
 	p, ok := precedence[op]
 	if !ok {
 		pw.gap("siemens/operator", e.Pos.Line, gapOther, "the operator "+e.Op, "")
 		return ""
+	}
+	if h := pw.sideHint(e.Left, e.Right); h != "" {
+		defer pw.hint(h)()
 	}
 	lt, rt := pw.typ(e.Left), pw.typ(e.Right)
 	if op == "&" {
@@ -276,7 +303,7 @@ func nonZeroConstant(e st.Expression) bool {
 func (pw *progWriter) call(c *st.CallExpr, stmt bool) string {
 	line := c.Pos.Line
 	if c.Callee != nil {
-		pw.gap("siemens/type", line, gapStructured, "calls through an array of instances", "")
+		pw.gap("siemens/type", line, gapOther, "calls through an array of instances", "")
 		return ""
 	}
 	name := strings.ToUpper(c.Name)
@@ -328,6 +355,13 @@ func (pw *progWriter) call(c *st.CallExpr, stmt bool) string {
 			parts = append(parts, fmt.Sprintf("%s := %s", pin, pw.expr(a.Value, 0)))
 		}
 		for _, o := range c.OutputBindings {
+			if timers[l.typ] {
+				// Assignments from the latch after the call (CallStmt).
+				break
+			}
+			if pw.refusedTimerWrite(o.Target, line) {
+				return ""
+			}
 			pin := strings.ToUpper(o.Name)
 			if src, dst := members[pin], pw.typ(o.Target); src == "LINT" && narrow(dst) {
 				pw.gap("siemens/int-width", line, gapOther, fmt.Sprintf("%s => %s", pin, exprShort(o.Target)), fmt.Sprintf("the counter's %s is nautilus's 64-bit int; until then, bind it to a LINT, or assign it in a statement so it wraps as nautilus stores it", pin))
@@ -341,6 +375,12 @@ func (pw *progWriter) call(c *st.CallExpr, stmt bool) string {
 			// used"); nautilus keeps the value the instance holds, which
 			// is what this passes.
 			parts = append(parts, pin+" := #"+sclName(l.name)+"."+pin)
+		}
+		if timers[l.typ] {
+			// The call itself fills the latch: Q and ET as this call
+			// computed them, read nowhere else (timers.go).
+			last := "#" + sclName(pw.last[strings.ToLower(l.name)])
+			parts = append(parts, "Q => "+last+".Q", "ET => "+last+".ET")
 		}
 		return "#" + sclName(l.name) + "(" + strings.Join(parts, ", ") + ")"
 	}
@@ -361,15 +401,44 @@ func (pw *progWriter) call(c *st.CallExpr, stmt bool) string {
 		pw.gap("siemens/call", line, gapOther, c.Name+" with named arguments other than its IEC inputs ("+strings.Join(ir.FormalNames(name, len(c.NamedArgs)), ", ")+")", "")
 		return ""
 	}
+	if _, ok := stringFuncs[name]; ok {
+		// Before the wide check: a length or position may be integer
+		// arithmetic, which strArg computes at 64 bits.
+		return pw.stringCall(c, name, argExprs)
+	}
+	// A conversion of integer arithmetic converts its 64-bit value, as
+	// nautilus does (lang/ir conversions.go: from LINT, an int-to-int
+	// conversion wraps).
+	if len(argExprs) == 1 && pw.typ(argExprs[0]) == tWide {
+		if out, ok := pw.wideConversion(name, argExprs[0], line); ok {
+			return out
+		}
+	}
+	// SEL, MIN, MAX and LIMIT return their 64-bit value unwrapped in
+	// nautilus; where the caller computes at 64 bits (a store, a
+	// comparison), the arguments do too, and the caller wraps.
+	wideOK := pw.wide && wideGeneric[name] && pw.intValueArgs(name, argExprs)
 	for _, a := range argExprs {
-		if pw.typ(a) == tWide {
+		if pw.typ(a) == tWide && !wideOK {
 			pw.wideRefused(line)
 			return ""
 		}
 	}
+	// A call that returns an LREAL takes LREAL arguments (a literal there is
+	// an LREAL); one that returns a REAL takes REALs.
+	argCtx := pw.lreal
+	switch pw.typ(c) {
+	case "LREAL":
+		argCtx = true
+	case "REAL":
+		argCtx = false
+	}
+	if from, _, ok := strings.Cut(name, "_TO_"); ok && from != "" {
+		argCtx = from == "LREAL" // a conversion's argument is of its source type
+	}
 	args := make([]string, len(argExprs))
 	for i, a := range argExprs {
-		args[i] = pw.expr(a, 0)
+		args[i] = pw.inLREAL(argCtx, func() string { return pw.expr(a, 0) })
 	}
 	switch {
 	case name == "TRUNC":
@@ -392,6 +461,23 @@ func (pw *progWriter) call(c *st.CallExpr, stmt bool) string {
 			pw.divergesAs(ConversionRangeRule, line, name, "the value exceeds "+to+"'s range (or is NaN)", "TRUNC_"+to+" sets ENO FALSE")
 		}
 		return "TRUNC_" + to + "(" + args[0] + ")"
+	case name == "ABS" && len(args) == 1 && pw.wide && pw.typ(c) == tWide:
+		// Integer ABS at 64 bits; the caller wraps. A constant is folded
+		// (TIA would type a lone literal by its value, -128 as SINT, and
+		// overflow). TIA's ABS of a LINT: see the B2 bench row for
+		// LINT's least value.
+		if n, ok := pw.fold(argExprs[0]); ok {
+			if n == -1<<63 {
+				return "(LINT#-9223372036854775807 - 1)" // Go: -min is min
+			}
+			if n < 0 {
+				n = -n
+			}
+			return "LINT#" + strconv.FormatInt(n, 10)
+		}
+		return "ABS(" + args[0] + ")"
+	case name == "ATAN2":
+		return pw.atan2(argExprs, args, line)
 	case mathFuncs[name]:
 		if len(args) != 1 {
 			pw.diag("siemens/call", line, fmt.Sprintf("%s takes one argument", name))
@@ -457,9 +543,21 @@ func (pw *progWriter) call(c *st.CallExpr, stmt bool) string {
 			pw.diag("siemens/call", line, fmt.Sprintf("%s takes one argument", name))
 			return ""
 		}
+		if en := pw.w.enumOf(to); en != nil {
+			return pw.toEnum(en, argExprs[0], args[0], name, line)
+		}
+		if en := pw.w.enumOf(pw.rawTyp(argExprs[0])); en != nil && !isInt(to) {
+			// nautilus converts an enumeration as its integer; TO_STRING
+			// and the rest are not checked against the runtime yet.
+			pw.gap("siemens/conversion", line, gapOther, name+" of the enumeration "+en.Name, "TO_<integer> is written")
+			return ""
+		}
 		from := pw.typ(argExprs[0])
 		if from == to {
 			return args[0]
+		}
+		if (from == "STRING" || to == "STRING") && from != "" {
+			return pw.conversion(from+"_TO_"+to, from, to, argExprs[0], args, line)
 		}
 		if !elementary[from] {
 			if from == "STRING" || to == "STRING" {
@@ -478,12 +576,73 @@ func (pw *progWriter) call(c *st.CallExpr, stmt bool) string {
 	return ""
 }
 
+// wideGeneric are the functions whose integer arithmetic argument a
+// 64-bit caller may pass through.
+var wideGeneric = map[string]bool{"SEL": true, "MIN": true, "MAX": true, "LIMIT": true, "ABS": true}
+
+// intValueArgs reports whether every value argument of the call (SEL's
+// selector aside) is an integer or integer arithmetic.
+func (pw *progWriter) intValueArgs(name string, args []st.Expression) bool {
+	if name == "SEL" && len(args) == 3 {
+		args = args[1:]
+	}
+	for _, a := range args {
+		if t := pw.typ(a); t != tWide && (!isInt(t) || t == "ULINT") && t != tAnyInt {
+			return false // ULINT: refused at 64 bits everywhere else too
+		}
+	}
+	return len(args) > 0
+}
+
+// wideConversion writes a conversion of integer arithmetic: nautilus
+// converts its 64-bit value (a LINT). To an integer or bit string it wraps
+// exactly as a store does; A_TO_B wraps to A first, then converts A to B;
+// to anything else it is LINT_TO_<type>. ok is false for a name that is
+// not a conversion the writer knows.
+func (pw *progWriter) wideConversion(name string, arg st.Expression, line int) (string, bool) {
+	if to, ok := strings.CutPrefix(name, "TO_"); ok && pw.w.enumOf(to) == nil {
+		if isInt(to) || isBits(to) {
+			return pw.store(arg, to, line), true
+		}
+		if !elementary[to] {
+			return "", false
+		}
+		if to == "BOOL" { // nautilus: the 64-bit value is not zero
+			wide := pw.wide
+			pw.wide = true
+			v := pw.expr(arg, 0)
+			pw.wide = wide
+			return "(" + v + ") <> 0", true
+		}
+		if to == "TIME" || to == "LTIME" || strings.HasPrefix(to, "DATE") || to == "TOD" || to == "DT" || strings.HasPrefix(to, "TIME_OF") {
+			pw.gap("siemens/time", line, gapTime, name+" of integer arithmetic", "nautilus's TIME is 64-bit milliseconds, TIA's 32-bit")
+			return "", true
+		}
+		wide := pw.wide
+		pw.wide = true
+		v := pw.expr(arg, 0)
+		pw.wide = wide
+		return pw.conversion("LINT_TO_"+to, "LINT", to, arg, []string{v}, line), true
+	}
+	if from, to, ok := strings.Cut(name, "_TO_"); ok && from != "" && (isInt(from) || isBits(from)) {
+		return pw.conversion(name, from, to, arg, []string{pw.store(arg, from, line)}, line), true
+	}
+	return "", false
+}
+
 // conversion writes the explicit conversion name, from one elementary
 // type to another.
 func (pw *progWriter) conversion(name, from, to string, arg st.Expression, args []string, line int) string {
 	if from == "LTIME" || to == "LTIME" {
 		pw.gap("siemens/ltime", line, gapTime, "LTIME conversions", "nautilus's LTIME is milliseconds, TIA's nanoseconds")
 		return ""
+	}
+	if (from == "STRING" || to == "STRING") && (elementary[from] || elementary[to] || from == to) {
+		if len(args) != 1 {
+			pw.diag("siemens/call", line, fmt.Sprintf("%s takes one argument", name))
+			return ""
+		}
+		return pw.stringConversion(name, from, to, args, line)
 	}
 	if !elementary[from] || !elementary[to] {
 		pw.gap("siemens/function", line, functionGap(name), name, "")
@@ -506,6 +665,30 @@ func (pw *progWriter) conversion(name, from, to string, arg st.Expression, args 
 		}
 		return wrap(toLINT(from, args[0]), to)
 	}
+	// TIA V21 has no REAL or LREAL conversion to or from TIME (compiled
+	// 2026-11-25: "Tag REAL_TO_TIME not defined"; every integer and bit
+	// string one compiles). Its TIME is a DINT of milliseconds, so the
+	// conversion goes through DINT. REAL_TO_DINT rounds half to even, as
+	// nautilus's REAL_TO_TIME does (TIA's documentation; the rounding is
+	// not measured on the CPU). The REAL side is TIA's 32-bit REAL, as for
+	// every REAL the writer declares. Beyond 32-bit milliseconds nautilus
+	// still has the right TIME and the CPU cannot hold it: a constant is
+	// refused like a time literal that does not fit, anything else warned.
+	if isReal(from) && to == "TIME" {
+		if isNumberConst(arg) {
+			if !realConstFits(arg, "DINT", math.RoundToEven) {
+				pw.gap("siemens/time", line, gapTime, name+" of a value beyond the CPU's TIME", "TIA's TIME holds 32-bit milliseconds, about 24.8 days either way")
+				return ""
+			}
+		} else {
+			pw.w.warnings = append(pw.w.warnings, Diag{Rule: ConversionRangeRule, Path: pw.path, Line: line,
+				Message: fmt.Sprintf("%s can differ if the value is beyond the CPU's TIME (32-bit milliseconds, about 24.8 days either way): nautilus stores up to 64-bit milliseconds (and faults the scan on NaN or beyond); on Siemens %s_TO_DINT sets ENO FALSE, the scan carries on, and what it stores is not measured", name, from)})
+		}
+		return "DINT_TO_TIME(" + from + "_TO_DINT(" + args[0] + "))"
+	}
+	if from == "TIME" && isReal(to) {
+		return "DINT_TO_" + to + "(TIME_TO_DINT(" + args[0] + "))"
+	}
 	// Both round half to even (lang/ir conversions.go; TIA's CONVERT and
 	// ROUND by its documentation): only the out-of-range case differs.
 	if isReal(from) && isInt(to) && !realConstFits(arg, to, math.RoundToEven) {
@@ -520,6 +703,16 @@ func first(args []st.Expression) st.Expression {
 		return nil
 	}
 	return args[0]
+}
+
+// isNumberConst reports a decimal number literal, signed or not: what
+// realConstFits can judge.
+func isNumberConst(e st.Expression) bool {
+	if u, ok := e.(*st.UnaryExpr); ok && u.Op == "-" {
+		e = u.Operand
+	}
+	n, ok := e.(*st.NumberLit)
+	return ok && (n.Base == 10 || n.Base == 0)
 }
 
 // realConstFits reports a REAL constant that round takes into integer

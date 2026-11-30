@@ -56,6 +56,9 @@ import (
 // source that has never delivered a value, and an HMI binding shows the
 // reason instead of an unexplained blank.
 func (r *Runtime) Quality() map[string]nio.Quality {
+	// readOK before anything reads held (heldInto, driverSaid): the scan
+	// stores held first (#1502).
+	readOK := r.readOK.Load()
 	var out map[string]nio.Quality
 	if qr, ok := r.driver.(nio.QualityReporter); ok {
 		for name, q := range qr.Quality() {
@@ -85,13 +88,27 @@ func (r *Runtime) Quality() map[string]nio.Quality {
 			}
 		}
 	}
-	if !r.readOK.Load() && len(r.inputs) > 0 {
+	if !readOK && len(r.inputs) > 0 {
 		if out == nil {
 			out = make(map[string]nio.Quality, len(r.inputs))
 		}
 		for _, name := range r.inputs {
 			if _, said := out[name]; !said {
 				out[name] = nio.Stale
+			}
+		}
+	}
+	out = r.heldInto(out) // a partial read's held inputs (#1502)
+	if len(r.tags.instList) > 0 {
+		out = r.instanceQualities(out, standby, readOK)
+	}
+	if !standby && len(r.tags.instList) > 0 {
+		for _, name := range r.tags.instanceSubstitutedNames() {
+			if q, said := out[name]; !said || q == nio.Good {
+				if out == nil {
+					out = make(map[string]nio.Quality)
+				}
+				out[name] = nio.Substituted
 			}
 		}
 	}
@@ -132,6 +149,11 @@ func (r *Runtime) TagQuality(name string) nio.Quality {
 		}
 	}
 	standby := r.standby()
+	if in := r.tags.instanceOf(root); in != nil {
+		// An instance answers per member, substitutes included.
+		_, segs := ir.SplitAddress(name)
+		return r.instanceTagQuality(in, segs, standby)
+	}
 	q := r.liveQuality(root, standby)
 	if standby {
 		return q
@@ -151,10 +173,21 @@ func (r *Runtime) TagQuality(name string) nio.Quality {
 // substitutes: what the delivery is worth. Substitutes reports it beside
 // each substitute.
 func (r *Runtime) liveQuality(root string, standby bool) nio.Quality {
+	// readOK before held: the scan stores held first, so a read counted
+	// good is never seen without what it held back (#1502).
+	readOK := r.readOK.Load()
+	held := false
+	if hp := r.held.Load(); hp != nil {
+		_, held = hp.names[root] // a partial read did not deliver it
+	}
 	if qr, ok := r.driver.(nio.QualityReporter); ok {
+		q, said := qr.Quality()[root]
+		if held && (!said || q == nio.Good || q == nio.Substituted) {
+			return nio.Stale // a held value is never Good, whatever was said
+		}
 		// On a standby the driver's Good does not stand (see Quality), and
 		// nor does its Substituted.
-		if q, said := qr.Quality()[root]; said && (q != nio.Good || !standby) {
+		if said && (q != nio.Good || !standby) {
 			if standby && q == nio.Substituted {
 				return nio.Stale
 			}
@@ -164,12 +197,15 @@ func (r *Runtime) liveQuality(root string, standby bool) nio.Quality {
 	if standby && r.isScanFed(root) {
 		return nio.Stale
 	}
-	if !r.readOK.Load() {
+	if !readOK {
 		for _, in := range r.inputs {
 			if in == root {
 				return nio.Stale
 			}
 		}
+	}
+	if held {
+		return nio.Stale
 	}
 	return nio.Good
 }
@@ -187,7 +223,7 @@ func (r *Runtime) ReportsQuality() bool {
 	if _, ok := r.driver.(nio.QualityReporter); ok {
 		return true
 	}
-	return r.coord != nil || len(r.inputs) > 0
+	return r.coord != nil || len(r.inputs) > 0 || len(r.instances) > 0
 }
 
 // standby reports whether this replica's scan-fed tags are frozen: it has
@@ -207,6 +243,9 @@ func (r *Runtime) standby() bool {
 // measured-dt tags. A name may come more than once.
 func (r *Runtime) scanFed(fn func(name string)) {
 	for _, name := range r.inputs {
+		fn(name)
+	}
+	for _, name := range r.instances {
 		fn(name)
 	}
 	r.forEachProgram(func(p *Program) {
@@ -232,6 +271,11 @@ func (r *Runtime) isScanFed(root string) bool {
 		return true
 	}
 	for _, name := range r.inputs {
+		if ir.SameName(name, root) {
+			return true
+		}
+	}
+	for _, name := range r.instances {
 		if ir.SameName(name, root) {
 			return true
 		}

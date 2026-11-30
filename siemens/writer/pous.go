@@ -3,8 +3,10 @@ package writer
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/joyautomation/nautilus/lang/ir"
 	"github.com/joyautomation/nautilus/lang/st"
 )
 
@@ -73,6 +75,8 @@ type pou struct {
 	lines    []int
 	lib      bool
 	libLines bool
+	// builtin is nautilus's PID (pid.go): its body is fixed SCL.
+	builtin bool
 }
 
 // what names the block in a message.
@@ -141,7 +145,24 @@ func (lib *library) addPOU(p *pou) {
 
 // userFB is the project's FUNCTION_BLOCK a declared type names, or nil.
 func (w *writer) userFB(typ string) *pou {
-	if c := w.lib.pous[strings.ToLower(strings.TrimSpace(typ))]; len(c) > 0 && c[0].kind == kindFB {
+	k := strings.ToLower(strings.TrimSpace(typ))
+	if _, _, ok := ir.Lookup(ir.FBs, k); ok {
+		// nautilus resolves its own blocks (TON, PID, …) before the
+		// project's (lang/st resolveType), so a project block of such a
+		// name is never the instance's type. PID is written as a block of
+		// its own (pid.go), registered on its first use in place of any
+		// project block of that name; the rest are TIA instructions.
+		if k != strings.ToLower(pidName) {
+			return nil
+		}
+		if c := w.lib.pous[k]; len(c) == 1 && isPID(c[0]) {
+			return c[0]
+		}
+		p := pidPOU()
+		w.lib.pous[k] = []*pou{p}
+		return p
+	}
+	if c := w.lib.pous[k]; len(c) > 0 && c[0].kind == kindFB {
 		return c[0]
 	}
 	return nil
@@ -256,7 +277,10 @@ func (w *writer) writePOUs(out *Output, claim func(name, what string) bool) (ord
 		pf := written[k]
 		p := w.lib.pous[k][0]
 		what := "the project's function block " + p.name
-		if p.kind == kindFC {
+		switch {
+		case p.builtin:
+			what = "nautilus's " + p.name
+		case p.kind == kindFC:
 			what = "the project's function " + p.name
 		}
 		if !claim(strings.TrimSuffix(pf.file.Path, ".scl"), what) {
@@ -311,7 +335,7 @@ func (w *writer) structInputAliases(written map[string]*pouFile, order []string)
 		}
 		input := ""
 		for _, in := range p.inputs() {
-			if w.structOf(in.typ) != nil {
+			if w.structOf(in.typ) != nil || isArrayType(in.typ) {
 				input = in.name
 				break
 			}
@@ -345,13 +369,13 @@ func (w *writer) structInputAliases(written map[string]*pouFile, order []string)
 		if tag == "" {
 			continue
 		}
-		what := "writes the STRUCT tag " + tag
+		what := "writes the STRUCT or ARRAY tag " + tag
 		if !strings.EqualFold(via, p.name) {
 			what += " (through FUNCTION " + via + ")"
 		}
 		s := w.needed[k]
-		w.diag("siemens/var", s.path, s.line, gapMessage(gapStructured, fmt.Sprintf("%s, which takes the STRUCT input %s and %s", p.what(), input, what),
-			"TIA hands a function its STRUCT input by reference, so a caller passing that tag would have the function read its own write; nautilus reads the copy it was handed"))
+		w.diag("siemens/var", s.path, s.line, gapMessage(gapOther, fmt.Sprintf("%s, which takes the STRUCT or ARRAY input %s and %s", p.what(), input, what),
+			"TIA hands a function a STRUCT or ARRAY input by reference, so a caller passing that tag would have the function read its own write; nautilus reads the copy it was handed"))
 	}
 }
 
@@ -366,6 +390,9 @@ func where(p *pou) string {
 // own line in a program file; a library block's at the use, naming the
 // block and its library line.
 func (w *writer) writeOne(p *pou, s site) *pouFile {
+	if p.builtin {
+		return w.pidFile(p, s)
+	}
 	path := p.path
 	if p.lib {
 		path = s.path
@@ -386,6 +413,16 @@ func (w *writer) writeOne(p *pou, s site) *pouFile {
 		}
 	} else {
 		header, footer = "FUNCTION_BLOCK "+name+"\n", "END_FUNCTION_BLOCK"
+	}
+	// A block's own EN input or ENO output (a ladder-style user block,
+	// lang/st lower_eneno.go): in SCL, EN and ENO name TIA's own execution
+	// control, so the pins cannot keep their names.
+	for _, vb := range p.vbs {
+		for _, v := range vb.Variables {
+			if (vb.Kind == "VAR_INPUT" && strings.EqualFold(v.Name, "EN")) || (vb.Kind == "VAR_OUTPUT" && strings.EqualFold(v.Name, "ENO")) {
+				pw.gap("siemens/var", p.lineOf(), gapOther, p.name+"'s own "+strings.ToUpper(v.Name)+" pin", "in SCL, EN and ENO are TIA's own execution control")
+			}
+		}
 	}
 	ok := len(w.diags) == mark && pw.block(header, footer, p.vbs, p.stmts)
 	for i := mark; i < len(w.diags); i++ {
@@ -504,12 +541,19 @@ func (pw *progWriter) fbCall(b *strings.Builder, c *st.CallExpr, l local, p *pou
 			pw.diag("siemens/call", line, fmt.Sprintf("%s has no input %s", p.what(), a.Name))
 			return
 		case pn.kind == "VAR_INPUT":
+			// An argument is hinted by its pin's type, as nautilus
+			// lowers it, never by the enclosing assignment.
+			restore := pw.hint(pn.typ)
 			v := pw.store(a.Value, pn.typ, line)
+			restore()
 			if v == "" {
 				return
 			}
 			parts = append(parts, sclName(pn.name)+" := "+v)
 		case pn.kind == "VAR_IN_OUT":
+			if pw.refusedTimerWrite(a.Value, line) || pw.refusedPartWrite(a.Value, line) {
+				return
+			}
 			parts = append(parts, sclName(pn.name)+" := "+pw.expr(a.Value, 0))
 			inouts = append(inouts, a.Value)
 		default:
@@ -517,9 +561,21 @@ func (pw *progWriter) fbCall(b *strings.Builder, c *st.CallExpr, l local, p *pou
 			return
 		}
 	}
+	faults := pw.w.canFault(p)
+	if faults && len(inouts) > 0 {
+		// nautilus copies an in-out back only when the block finishes; TIA
+		// passes it by reference, so a write before a fault would stay.
+		pw.gap("siemens/call", line, gapOther, "an in-out bound to "+p.what()+", which can fault the scan", "nautilus copies the in-out back only when the block finishes; TIA passes it by reference")
+		return
+	}
 	pw.emit(b, at, "%s#%s(%s);\n", in, sclName(l.name), strings.Join(parts, ", "))
 	for _, t := range inouts {
 		pw.assigned(b, in, at, t)
+	}
+	if faults {
+		// A fault in the block ends this one too, before its outputs are
+		// stored: nautilus stores them only when the block finishes.
+		pw.faultCheck(b, in, at, "#"+sclName(l.name)+"."+faultVar)
 	}
 	for _, o := range c.OutputBindings {
 		pn, ok := pins[strings.ToUpper(o.Name)]
@@ -574,11 +630,22 @@ func (pw *progWriter) fcCall(c *st.CallExpr, p *pou, stmt bool) string {
 			pw.diag("siemens/call", line, fmt.Sprintf("%s takes %d inputs", p.what(), len(ins)))
 			return ""
 		}
+		restore := pw.hint(pn.typ)
 		v := pw.store(args[i], pn.typ, line)
+		restore()
 		if v == "" {
 			return ""
 		}
 		parts[i] = sclName(pn.name) + " := " + v
+	}
+	if pw.w.canFault(p) {
+		// A FUNCTION that can fault hands its fault back through its
+		// output; lift calls it ahead of the statement with a temp for it.
+		if pw.fcFault == "" {
+			pw.diag("siemens/call", line, p.what()+" can fault the scan and is called where the writer did not check it (a writer bug, please report it)")
+			return ""
+		}
+		parts = append(parts, faultVar+" => "+pw.fcFault)
 	}
 	pw.need(p, line)
 	return quote(pw.w.prefix+p.name) + "(" + strings.Join(parts, ", ") + ")"
@@ -590,7 +657,7 @@ func (pw *progWriter) constants(vb st.VarBlock) {
 	for _, v := range vb.Variables {
 		u := strings.ToUpper(strings.TrimSpace(v.Datatype))
 		if pw.w.structOf(v.Datatype) != nil {
-			pw.diag("siemens/var", v.Pos.Line, v.Name+": "+gapMessage(gapStructured, "a STRUCT constant", ""))
+			pw.diag("siemens/var", v.Pos.Line, v.Name+": "+gapMessage(gapOther, "a STRUCT constant", ""))
 			continue
 		}
 		t, why := pw.w.sclType(v.Datatype)
@@ -616,8 +683,11 @@ func (pw *progWriter) constants(vb st.VarBlock) {
 // when it has none, the value of another constant it names, or the
 // literal it is.
 func (pw *progWriter) constInit(e st.Expression, typ string, seen map[string]bool) (string, string) {
+	if v, ok := pw.w.enumValue(typ, e); ok {
+		return v, ""
+	}
 	if e == nil {
-		z, ok := zero(typ)
+		z, ok := pw.w.zeroOf(typ)
 		if !ok {
 			return "", gapMessage(gapOther, "a "+typ+" constant", "")
 		}
@@ -633,7 +703,20 @@ func (pw *progWriter) constInit(e st.Expression, typ string, seen map[string]boo
 			return pw.constInit(d.Initial, strings.ToUpper(strings.TrimSpace(d.Datatype)), seen)
 		}
 	}
-	return constValue(pw.w.lib, e)
+	v, why := constValueOf(pw.w.lib, e, typ)
+	if why != "" && isInt(typ) {
+		// Integer arithmetic on literals and constants (STAGES : INT :=
+		// 2 + 1): folded as nautilus folds it, into one literal.
+		// A project constant's initializer names project constants only.
+		n, ok := pw.fold(e)
+		if len(seen) > 0 {
+			n, ok = pw.w.foldInt(e, nil, map[string]bool{})
+		}
+		if ok && inRange(n, typ) {
+			return strconv.FormatInt(n, 10), ""
+		}
+	}
+	return v, why
 }
 
 // useConst records the project's global constant k (a library's
@@ -661,7 +744,7 @@ func (pw *progWriter) globalConsts() []string {
 		d := pw.w.lib.constDecls[k]
 		u := strings.ToUpper(strings.TrimSpace(d.Datatype))
 		if pw.w.structOf(d.Datatype) != nil {
-			pw.gap("siemens/library", pw.gconsts[k], gapStructured, "the project's STRUCT constant "+d.Name, "")
+			pw.gap("siemens/library", pw.gconsts[k], gapOther, "the project's STRUCT constant "+d.Name, "")
 			continue
 		}
 		t, why := pw.w.sclType(d.Datatype)

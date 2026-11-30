@@ -161,6 +161,9 @@ of the previous scan, and a rung below reads this scan's, as on any PLC. To capt
 variable** at the call site, use the standard's output binding:
 `t2:TON(PT := T#5S, ET => Elapsed)` — the one way ladder stores a
 non-BOOL (coils only assign BOOL). `=>` works in ST and FBD calls too.
+`ET => Elapsed` stores exactly as `Elapsed := t2.ET` would, so it follows the
+assignment's type rules and is refused where the assignment is: a REAL output
+bound to an INT names the same error as `MyInt := pid1.CV`.
 
 An instance is a local of its program, so **another task's program cannot
 name it**: tasks share only tags. `t2.Q` there — or `Owner.t2.Q` through
@@ -246,7 +249,10 @@ Logix controller scope is.
 - **Its type** is the tag's `type:` (any elementary type, a project `TYPE`,
   or an `ARRAY` of either), else the type its `init:` implies (`TRUE` BOOL,
   a number REAL, `T#5s` TIME, other text STRING). A tag with neither cannot
-  be typed; naming it is an error that says to give it a `type:`.
+  be typed; naming it is an error that says to give it a `type:`. A tag
+  typed only by a number `init:` is a REAL, so passing it to an INT input of
+  a block is refused, and the error says so: `tag In has no type:, so it
+  is REAL; give it type: INT`.
 - **`VAR_EXTERNAL` stays legal**, as IEC's explicit form, and must agree with
   a stated `type:` (an error at the declaration otherwise). Two programs
   binding one untyped tag with different types is an error naming both.
@@ -570,7 +576,8 @@ clamp to the string instead of faulting.
 `FIRST_SCAN()` is how a program seeds state from the world once: a ladder
 function contact `FIRST_SCAN() { next := Clock.SECOND }`, or
 `IF FIRST_SCAN() THEN … END_IF;` in ST. Each task's program has its own
-first scan. On a Logix controller it is the status flag `S:FS`.
+first scan. At start it waits for the field drivers' first delivery (up
+to 2 s), so it reads live inputs, not their `init:` values. On a Logix controller it is the status flag `S:FS`.
 
 ### Redundancy
 

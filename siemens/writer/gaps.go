@@ -10,20 +10,16 @@ import "fmt"
 type gap int
 
 const (
-	gapStructured gap = iota // enums, arrays, what structs.go does not write
-	gapPOUs                  // nautilus's blocks with no TIA instruction (PID)
-	gapSFC                   // SFC programs
-	gapString                // STRING and the string functions
+	gapString     gap = iota // STRING and the string functions
+	gapStringConv            // conversions to and from STRING
 	gapTime                  // TIME arithmetic, LTIME, dates
 	gapOther                 // the rest
 )
 
 // gapIssue is the tracking issue of each kind of gap.
 var gapIssue = map[gap]int{
-	gapStructured: 1299,
-	gapPOUs:       1301,
-	gapSFC:        1302,
 	gapString:     1303,
+	gapStringConv: 1375,
 	gapTime:       1304,
 	gapOther:      1305,
 }

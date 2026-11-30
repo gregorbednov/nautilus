@@ -53,6 +53,7 @@ func TestPOUsGolden(t *testing.T) {
 		"Main.st1.High":    `"naut_Main_DB".st1.High`,
 		"Main.st1.db.Q":    `"naut_Main_DB".st1."db".Q`,
 		"Main.st1.db.t.ET": `"naut_Main_DB".st1."db".t.ET`,
+		"Main.st1.db.t.IN": `"naut_Main_DB".st1."db".t.IN`,
 		"main.ST2.total":   `"naut_Main_DB".st2.Total`,
 	} {
 		if got, ok := out.Symbol(path); !ok || got != want {
@@ -156,7 +157,7 @@ func TestOutputsAndInOuts(t *testing.T) {
 // instance holds, which is what nautilus keeps.
 func TestTimerCallsPassPT(t *testing.T) {
 	scl, _ := write(t, "PROGRAM P\nVAR t : TON; f : TOF; p : TP; x : BOOL; END_VAR\nt(IN := x, PT := T#1s);\nt(IN := NOT x);\nf(IN := x);\np(IN := x, PT := T#2s);\nEND_PROGRAM\n")
-	wantLines(t, scl, "\t#t(IN := #x, PT := T#1s);\n", "\t#t(IN := NOT #x, PT := #t.PT);\n", "\t#f(IN := #x, PT := #f.PT);\n", "\t#p(IN := #x, PT := T#2s);\n")
+	wantLines(t, scl, "\t#t(IN := #x, PT := T#1s, Q => #naut_t_last.Q, ET => #naut_t_last.ET);\n", "\t#t(IN := NOT #x, PT := #t.PT, Q => #naut_t_last.Q, ET => #naut_t_last.ET);\n", "\t#f(IN := #x, PT := #f.PT, Q => #naut_f_last.Q, ET => #naut_f_last.ET);\n", "\t#p(IN := #x, PT := T#2s, Q => #naut_p_last.Q, ET => #naut_p_last.ET);\n")
 }
 
 // TestCountersAreIECLCounterMethods (#1338, #1371): TIA refuses the
@@ -240,17 +241,19 @@ func TestSectionsInTIAOrder(t *testing.T) {
 // TestENOnABlockCall: EN/ENO on a call of the project's block is refused
 // (SCL calls a block without them).
 func TestENOnABlockCall(t *testing.T) {
-	_, diags := writePOU(t, "PROGRAM P\nFUNCTION_BLOCK H\nVAR_INPUT x : BOOL; END_VAR\nEND_FUNCTION_BLOCK\nVAR h : H; END_VAR\nh(EN := B, x := TRUE);\nEND_PROGRAM\n")
-	if len(diags) == 0 || diags[0].Line != 6 || !strings.Contains(diags[0].Message, "EN/ENO on a call of FUNCTION_BLOCK H yet (#1305)") {
-		t.Errorf("EN: %v", diags)
+	// EN gates the call as nautilus does (eneno.go, #1305 B2).
+	out, diags := writePOU(t, "PROGRAM P\nFUNCTION_BLOCK H\nVAR_INPUT x : BOOL; END_VAR\nEND_FUNCTION_BLOCK\nVAR h : H; END_VAR\nh(EN := B, x := TRUE);\nEND_PROGRAM\n")
+	if len(diags) > 0 {
+		t.Fatalf("EN: %v", diags)
 	}
+	wantLines(t, fileOf(t, out, "naut_P.scl"), "IF \"naut_Tags\".B THEN\n\t\t#h(x := TRUE);\n\tEND_IF;")
 }
 
 // TestOnlyReachedBlocksAreWritten: a library block nothing calls is not
 // written, and what it uses that the writer does not translate refuses
 // nothing.
 func TestOnlyReachedBlocksAreWritten(t *testing.T) {
-	lib := "FUNCTION_BLOCK Used\nVAR_OUTPUT o : BOOL; END_VAR\no := TRUE;\nEND_FUNCTION_BLOCK\nFUNCTION_BLOCK Unused\nVAR s : STRING; END_VAR\ns := 'x';\nEND_FUNCTION_BLOCK\n"
+	lib := "FUNCTION_BLOCK Used\nVAR_OUTPUT o : BOOL; END_VAR\no := TRUE;\nEND_FUNCTION_BLOCK\nFUNCTION_BLOCK Unused\nVAR s : WSTRING; END_VAR\ns := \"x\";\nEND_FUNCTION_BLOCK\n"
 	out, diags := writePOU(t, "PROGRAM P\nVAR u : Used; END_VAR\nu();\nB := u.o;\nEND_PROGRAM\n", lib)
 	if len(diags) > 0 {
 		t.Fatal(diags)
@@ -266,7 +269,7 @@ func TestOnlyReachedBlocksAreWritten(t *testing.T) {
 // TestProgramFileBlocks: a block declared in the program's own file is
 // written like a library one, its diagnostics at its own lines.
 func TestProgramFileBlocks(t *testing.T) {
-	src := "PROGRAM P\nFUNCTION_BLOCK Own\nVAR s : STRING; END_VAR\ns := 'x';\nEND_FUNCTION_BLOCK\nVAR h : Own; END_VAR\nh();\nEND_PROGRAM\n"
+	src := "PROGRAM P\nFUNCTION_BLOCK Own\nVAR s : WSTRING; END_VAR\ns := \"x\";\nEND_FUNCTION_BLOCK\nVAR h : Own; END_VAR\nh();\nEND_PROGRAM\n"
 	_, diags := writePOU(t, src)
 	if len(diags) == 0 || diags[0].Path != "p.st" || diags[0].Line != 3 || !strings.Contains(diags[0].Message, "STRING yet (#1303)") {
 		t.Errorf("own block: %v", diags)
@@ -284,9 +287,9 @@ func TestProgramFileBlocks(t *testing.T) {
 // refuses is reported where the program first uses the block, naming the
 // block and its line in the library.
 func TestLibraryBlockDiagnostics(t *testing.T) {
-	lib := "(* a library *)\nFUNCTION_BLOCK Lib\nVAR s : STRING; END_VAR\ns := 'x';\nEND_FUNCTION_BLOCK\n"
+	lib := "(* a library *)\nFUNCTION_BLOCK Lib\nVAR s : WSTRING; END_VAR\ns := \"x\";\nEND_FUNCTION_BLOCK\n"
 	_, diags := writePOU(t, "PROGRAM P\nVAR\n  h : Lib;\nEND_VAR\nh();\nEND_PROGRAM\n", lib)
-	if len(diags) == 0 || diags[0].Path != "p.st" || diags[0].Line != 3 || !strings.Contains(diags[0].Message, "in FUNCTION_BLOCK Lib (the project's library, line 3): s: the Siemens writer doesn't translate STRING yet (#1303)") {
+	if len(diags) == 0 || diags[0].Path != "p.st" || diags[0].Line != 3 || !strings.Contains(diags[0].Message, "in FUNCTION_BLOCK Lib (the project's library, line 3): s: the Siemens writer doesn't translate WSTRING yet (#1303)") {
 		t.Errorf("library block: %v", diags)
 	}
 }

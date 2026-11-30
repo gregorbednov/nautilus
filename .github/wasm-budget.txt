@@ -14,7 +14,28 @@
 # 6,769,640 -> 4,692,713 in CI, and naut-hmi.wasm 3,825,162 in CI (it carries
 # its own Go runtime and standard library, so the two sum to more than one
 # module did). Each limit is the CI number + 1%.
+# after the struct wiring format and its checker (#1458 slice 2, package wiring,
+# read by the manifest the playground also loads): naut-wasm 4,833,340 in CI,
+# +40,919 over the old limit; the deps differ by that one leaf package, nothing
+# controller-only leaked. The playground will run wirings, so it stays in.
+# after the instance push rules (#1458 slice 4, runtime/instance_push.go, the
+# core the playground runs): naut-wasm 4,889,441 in CI, +17,441 over main's
+# 4,872,000; the deps are identical to main's, nothing controller-only leaked.
+# #1458 8a: expr: check (purity/cycles/compile), shared check/load code the
+# playground runs; deps = main: naut-wasm 4,964,636 in CI, +26,301 over the old
+# limit (purity about 9 KB, cycles 4, compile 3, parse/rewrite the rest).
+# #1458 9a-1 (#1499): OPC UA client sources; the validation, templates and
+# warnings are !js (that cut +8.4 KB to +2.5 KB local); what stays is the
+# shared session's companion name (onlineTagFor, which must match native so
+# a program compiles in both). deps = main: naut-wasm 5,016,656 in CI, +2,374
+# over the old limit; set to CI + 1% (naut-lead OK, budget-only commit).
+# the Logix-target diagnostics native only (internal/lsp/logix.go !js, #1515):
+# the playground no longer links logix/writer: naut-wasm 4,895,784 in CI, from
+# 5,055,911, -160,127; set to CI + 1%.
+# oplog leaves the playground (wasm diet, server's oplog-bound files and
+# notes/entry.go are !js; the playground keeps notes local): naut-wasm
+# 4,791,638 in CI, from 4,938,416 on main 1802c093 (-146,778); set to CI + 1%.
 #
 # One line per module: <target under ./cmd> <bytes>.
-naut-wasm 4739640
+naut-wasm 4839554
 naut-wasm-hmi 3863413

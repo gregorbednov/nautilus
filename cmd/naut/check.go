@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/joyautomation/nautilus/acceptance"
 	"github.com/joyautomation/nautilus/alarm"
 	"github.com/joyautomation/nautilus/internal/hmibuild"
 	"github.com/joyautomation/nautilus/internal/project"
@@ -30,6 +31,7 @@ import (
 	swriter "github.com/joyautomation/nautilus/siemens/writer"
 	"github.com/joyautomation/nautilus/sparkplug"
 	"github.com/joyautomation/nautilus/virtdev"
+	"github.com/joyautomation/nautilus/wirebind"
 )
 
 // runCheck compiles every program (.st, .ld, .fbd, .sfc) under the given paths (files or
@@ -403,6 +405,32 @@ func runCheck(args []string) int {
 			}
 			fmt.Printf("%s:%d:%d: warning: %s\n", f, line, col, sh.Message())
 		}
+		// A program must not assign a member its wiring reads from a device
+		// or computes (from:, expr:), itself or through a block it passes
+		// the instance to (#1458, design §2.4). The runtime strips such a
+		// write at commit, so without this it would be silently lost.
+		for _, w := range st.InstanceWrites(res.composed, runtime.WiredKinds(tags)) {
+			if w.Pos.Line <= res.preludeLines {
+				// Inside a library: a block that assigns a VAR_EXTERNAL
+				// instance member. Said at the library's own line, once,
+				// like any library error, so `naut check main.st` reports
+				// it even when the library file is not named.
+				// A line no library claims is still said, on the program.
+				if le, ok := libWriteErr(w, res, mapLine); ok {
+					libErrs = append(libErrs, le)
+				} else {
+					markBad(f)
+					fmt.Printf("%s:1:1: %s\n", f, le.msg)
+				}
+				continue
+			}
+			markBad(f)
+			line, col := mapLine(w.Pos.Line-res.preludeLines), w.Pos.Col
+			if lineMap != nil {
+				col = 1
+			}
+			fmt.Printf("%s:%d:%d: error: %s\n", f, line, col, w.Message(blockLocation(w, res, mapLine)))
+		}
 		// Diagram structure (#561): a ladder, FBD or SFC file that compiles
 		// can still draw as a knot. The rules, their IDs and thresholds:
 		// lang/lint and docs/structure-warnings.md.
@@ -583,6 +611,13 @@ func checkManifest(paths []string, manifestName, target string) (errs, warns int
 		fmt.Printf("%s: warning: %s\n", loc.file, w)
 	}
 
+	// A test's skip: ran out its day: the test runs again, and the file
+	// should say so (#1507).
+	for _, w := range expiredSkipWarnings(dir, time.Now()) {
+		warns++
+		fmt.Printf("%s\n", w)
+	}
+
 	// The project's guidance for AI assistants is older than this naut's,
 	// conflicted, or not imported by CLAUDE.md (agents.go; a missing or
 	// home-grown AGENTS.md is deliberately not a warning).
@@ -609,6 +644,82 @@ func checkManifest(paths []string, manifestName, target string) (errs, warns int
 			errs++
 			fmt.Printf("%s: error: %s\n", loc.file, p)
 		}
+	}
+
+	// A device row is realised by the nautilus runtime's drivers and its
+	// adapter, which computes the struct and its derived members. Neither
+	// writer carries them: the type would be written and nothing on the
+	// controller would fill it, so no member (a derived one included) could
+	// be trusted. A gap, named, rather than a device that never updates.
+	if (target == "logix" || target == "siemens") && proj.Devices().Len() > 0 {
+		errs++
+		fmt.Printf("%s: error: %s\n", loc.file, devicesOnTargetMessage(target))
+	}
+
+	// A wired instance (#1458) is filled and commanded by the nautilus
+	// runtime's drivers. Neither writer carries wiring yet: the TYPE would be
+	// written and nothing on the controller would fill its members. Our gap,
+	// named, with the issue that closes it (design §14).
+	// (The Siemens writer's own input refuses it too, so the Siemens
+	// target's rules below report it as well; Logix is said here.)
+	if target == "logix" {
+		if m, err := project.ReadManifest(os.DirFS(dir), manifestName); err == nil {
+			if err := project.WiredOnTarget(m, target); err != nil {
+				errs++
+				fmt.Printf("%s: error: %s\n", loc.file, err)
+			}
+		}
+	}
+
+	// Retained memory members (#1458 slice 6) with no retain: section are
+	// kept by nothing: each starts from its initial value on every restart,
+	// as a setpoint does (design §7, Q3). Said once, naming them.
+	if w := retainedMemoryWarning(proj.Wired(), proj.Retain != nil); w != "" {
+		warns++
+		fmt.Printf("%s: warning: %s\n", loc.file, w)
+	}
+	// A member the wiring leaves out is retained memory (design §1): one
+	// line listing them, so a forgotten entry is seen. Not a warning: it is
+	// how user members on a wired type need no wiring at all.
+	if l := implicitMemoryInfo(proj.Wired()); l != "" {
+		fmt.Printf("%s: info: %s\n", loc.file, l)
+	}
+	// An expr: member's bare name that reads a sibling where a project tag
+	// of that name exists: the sibling wins (one-struct-model §6).
+	for _, w := range proj.ExprShadows() {
+		warns++
+		fmt.Printf("%s: warning: %s\n", loc.file, w)
+	}
+	for _, w := range proj.WiringWarnings() {
+		warns++
+		fmt.Printf("%s: warning: %s\n", loc.file, w)
+	}
+	// A profile's event: point in tags mode is a level command (#1538).
+	for _, w := range proj.Devices().TagsModeWarnings() {
+		warns++
+		fmt.Printf("%s: warning: %s\n", loc.file, w)
+	}
+
+	// The rows still make command tags: say once, with the one to start from,
+	// that Cmd members are the way forward (device-commands: members).
+	if ds := proj.Devices(); ds.Len() > 0 && !ds.Members() && ds.MembersRefusal() == nil && filepath.Base(loc.file) == project.ManifestName {
+		if rs := commandRenames(ds); len(rs) > 0 {
+			warns++
+			fmt.Printf("%s: warning: devices: rows still make command tags (%s); run `naut devices migrate` to use %s\n", loc.file, rs[0].old, rs[0].new)
+		}
+	}
+
+	// Without an alarms: section nothing watches the devices: the profiles'
+	// alarms and every device's comms-loss alarm are alarms like the rest.
+	if proj.Devices().Len() > 0 && proj.Alarms == nil {
+		warns++
+		fmt.Printf("%s: warning: devices: rows are declared but there is no alarms: section, so a device that stops answering raises nothing (add `alarms: {}` to get the devices' comms-loss and profile alarms)\n", loc.file)
+	}
+	// The same for the instances: their connections' comms-loss alarms and
+	// the wirings' alarms are alarms like the rest.
+	if wiredConnections(proj.Wired()) && proj.Alarms == nil {
+		warns++
+		fmt.Printf("%s: warning: instances read devices or their wirings declare alarms, but there is no alarms: section, so nothing is raised (add `alarms: {}` to get the instances' comms-loss and wiring alarms)\n", loc.file)
 	}
 
 	// The Siemens writer's rules, on the project it would write.
@@ -706,6 +817,13 @@ func checkManifest(paths []string, manifestName, target string) (errs, warns int
 			warns++
 			fmt.Printf("%s: warning: %s\n", loc.file, w)
 		}
+	}
+
+	// auth: + an OPC UA server + anonymous: none: clients with no user or
+	// mapped certificate read nothing (#1131).
+	if msg := strings.TrimSpace(opcuaAnonymousReadsNotice(proj)); msg != "" {
+		warns++
+		fmt.Printf("%s: warning: %s\n", loc.file, strings.Join(strings.Fields(strings.TrimPrefix(msg, "auth: ")), " "))
 	}
 
 	// opcua.writable against the tags it is meant to open: a pattern that
@@ -832,6 +950,11 @@ func checkManifest(paths []string, manifestName, target string) (errs, warns int
 		// device. A profile offers every writable point; a project uses
 		// some (device-library.md §3.2).
 		if proj.Devices().IsCommand(d.Name) {
+			continue
+		}
+		// A device's struct tag is an input in tags mode (skipped above) and
+		// holds its commands in members mode: a project may read none of it.
+		if proj.Devices().Members() && proj.Devices().IsDevice(d.Name) {
 			continue
 		}
 		warns++
@@ -1166,6 +1289,10 @@ type checkResult struct {
 	inLib bool
 	lib   libErr
 	prog  *st.Program // the file's own parse, when it compiled
+	// preludeLines is how many lines of composed the library prelude
+	// takes; segs locate each library in it.
+	preludeLines int
+	segs         []stproject.Segment
 	// composed is the library prelude and the file parsed together (prog
 	// when there is no prelude).
 	composed *st.Program
@@ -1239,7 +1366,7 @@ func compileFile(src, prelude string, segs []stproject.Segment, tags []runtime.T
 		}
 		return checkResult{failed: true, msg: msg, pos: pos}
 	}
-	return checkResult{prog: prog, composed: lowerProg, warns: warns}
+	return checkResult{prog: prog, composed: lowerProg, warns: warns, preludeLines: preludeLines, segs: segs}
 }
 
 // inLibDir reports whether f lies under the lib/ directory of a manifest
@@ -1474,3 +1601,119 @@ type sizingStore struct{}
 func (sizingStore) Load() (retain.State, error) { return retain.State{}, nil }
 func (sizingStore) Save(retain.State) error     { return nil }
 func (sizingStore) Kind() string                { return "none" }
+
+// retainedMemoryWarning names the instances whose retained memory members
+// nothing keeps, because the project has no retain: section; "" when it
+// has one or there are none.
+func retainedMemoryWarning(set *wirebind.Set, hasRetain bool) string {
+	if hasRetain {
+		return ""
+	}
+	var parts []string
+	for _, in := range set.InstancesList() {
+		if r := in.Retained(); len(r) > 0 {
+			parts = append(parts, in.Name+" ("+strings.Join(r, ", ")+")")
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "instances " + strings.Join(parts, "; ") + ": these members are retained memory (a member the wiring leaves out is too), " +
+		"but the project has no retain: section, so nothing keeps them and each starts from its initial value on every restart; " +
+		"add `retain: {}` to keep them (it keeps the setpoints too), or mark a member `memory: initial`"
+}
+
+// implicitMemoryInfo lists the members each instance with a source leaves
+// out of its wiring: they are retained memory. "" when there are none.
+func implicitMemoryInfo(set *wirebind.Set) string {
+	var parts []string
+	for _, in := range set.InstancesList() {
+		if len(in.Implicit) > 0 && len(in.Conns) > 0 {
+			parts = append(parts, in.Name+" ("+strings.Join(in.Implicit, ", ")+")")
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "instances " + strings.Join(parts, "; ") + ": the wiring does not name these members, so they are retained memory; " +
+		"if one is the device's, give it an entry"
+}
+
+// devicesOnTargetMessage is the refusal for devices: rows on a target whose
+// writer does not realise them.
+func devicesOnTargetMessage(target string) string {
+	return "devices: rows run on the nautilus runtime (its drivers poll the device and its adapter computes the struct, derived members included); the " +
+		target + " writer does not carry them, so the device's tag would never be filled on the controller. " +
+		"Not supported on this target yet: remove the devices: rows, or run the project on nautilus"
+}
+
+// libWriteErr places a refused write inside the library prelude at its
+// library's own line. ok is false when no library claims the line: le.msg
+// is then the error to say on the program instead, never dropped.
+func libWriteErr(w st.InstanceWrite, res checkResult, mapLine func(int) int) (le libErr, ok bool) {
+	msg := "error: " + w.Message(blockLocation(w, res, mapLine))
+	sg, line, ok := stproject.Locate(res.segs, w.Pos.Line)
+	if !ok {
+		return libErr{msg: "error: in project library files: " + w.Message(blockLocation(w, res, mapLine))}, false
+	}
+	col := w.Pos.Col
+	if sg.Transpiled {
+		line, col = 1, 1
+	}
+	return libErr{path: sg.Path, line: line, col: col, msg: msg}, true
+}
+
+// blockLocation says where the block assignment behind a refused write is:
+// a line of the checked file, or a library's path and line.
+func blockLocation(w st.InstanceWrite, res checkResult, mapLine func(int) int) string {
+	if w.BlockPos.Line == 0 {
+		return ""
+	}
+	if w.BlockPos.Line > res.preludeLines {
+		return fmt.Sprintf("line %d", mapLine(w.BlockPos.Line-res.preludeLines))
+	}
+	if sg, line, ok := stproject.Locate(res.segs, w.BlockPos.Line); ok {
+		if sg.Transpiled {
+			return sg.Path
+		}
+		return fmt.Sprintf("%s:%d", sg.Path, line)
+	}
+	return ""
+}
+
+// wiredConnections says whether any instance reads or writes a device or
+// has a wiring alarm: what an alarms: section would raise.
+func wiredConnections(set *wirebind.Set) bool {
+	for _, in := range set.InstancesList() {
+		if in.FromRow() {
+			continue // a devices: row has its own line
+		}
+		if len(in.Conns) > 0 || len(in.Alarms) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// expiredSkipWarnings lists, as "file:line: warning: ..." lines, the tests
+// whose `skip-until:` day has passed in a project's suites. A suite that
+// does not load is left to `naut test`, which names the problem.
+func expiredSkipWarnings(dir string, today time.Time) []string {
+	fsys := os.DirFS(dir)
+	paths, err := acceptance.DiscoverSuites(fsys)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, p := range paths {
+		s, err := acceptance.LoadSuite(fsys, p)
+		if err != nil {
+			continue
+		}
+		for _, e := range acceptance.ExpiredSkips(s, today) {
+			out = append(out, fmt.Sprintf("%s:%d: warning: the skip on test %q expired on %s (%q), so it runs again: fix the test and remove skip:, or set a later skip-until:",
+				e.Suite, e.Line, e.Test, e.Until, e.Reason))
+		}
+	}
+	return out
+}

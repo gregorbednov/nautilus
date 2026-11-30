@@ -34,7 +34,7 @@ import (
 //	  Setpoint Double  (ns=2;s=Setpoint)   written by the driver
 type testServer struct {
 	srv  *server.Server
-	ns   *server.NodeNameSpace
+	ns   *lockedNS
 	url  string
 	port int
 	vars map[string]*server.Node
@@ -66,7 +66,7 @@ func startServerHooked(t *testing.T, port int, nsURI string, speed float64, befo
 		server.EnableAuthMode(ua.UserTokenTypeAnonymous),
 		server.EndPoint("127.0.0.1", port),
 	)...)
-	ns := server.NewNodeNameSpace(srv, nsURI)
+	ns := newLockedNS(srv, nsURI)
 	plant := ns.AddNode(server.NewFolderNode(ua.NewStringNodeID(ns.ID(), "Plant"), "Plant"))
 	// gopcua routes a Browse by the node's namespace, so the ns=0 Objects
 	// folder (what every client starts from) must reference our folder.
@@ -85,6 +85,7 @@ func startServerHooked(t *testing.T, port int, nsURI string, speed float64, befo
 	add("Run", true, id.Boolean, rd)
 	add("Name", "pump-1", id.String, rd)
 	add("Setpoint", 0.0, id.Double, rw)
+	add("Start", false, id.Boolean, rw) // an event command's node (event_outage_test.go)
 	if before != nil {
 		before(srv)
 	}
@@ -180,6 +181,25 @@ func startDriver(t *testing.T, url string, m Manifest, opts ...Option) *Driver {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	d.Start(ctx)
+	t.Cleanup(func() { cancel(); d.Stop() })
+	return d
+}
+
+// startPaired is startDriver for a driver on a pair: both gates are in
+// place before the first session is dialled. A session dialled before
+// SetSendGate has no socket to reset (it is dialled fenced only when the
+// driver is paired), so a fenced write could never reset it; on a slow
+// runner the driver's first dial beat a SetSendGate called after Start.
+func startPaired(t *testing.T, url string, m Manifest, send nio.SendGate) *Driver {
+	t.Helper()
+	d, err := New(url, m, fastOpts()...)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	d.SetWriteGate(func() bool { return true })
+	d.SetSendGate(send)
 	ctx, cancel := context.WithCancel(context.Background())
 	d.Start(ctx)
 	t.Cleanup(func() { cancel(); d.Stop() })

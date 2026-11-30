@@ -29,6 +29,7 @@
 package webapitest
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -112,7 +113,10 @@ type Server struct {
 	Logins   int // successful Api.Login calls
 
 	loginAttempts int
-	writeError    int // when set, every PlcProgram.Write answers this code
+	writeError    int            // when set, every PlcProgram.Write answers this code
+	browseError   int            // when set, every PlcProgram.Browse answers this code
+	browseErrorOf map[string]int // a PlcProgram.Browse of these symbols answers the code
+	holdWrite     *writeHold
 }
 
 type session struct {
@@ -197,6 +201,54 @@ func (s *Server) FailWrites(code int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writeError = code
+}
+
+type writeHold struct {
+	held, release chan struct{}
+}
+
+// HoldWrites makes the next PlcProgram.Write wait, before the fake takes
+// its lock (so other requests go on), until release is called; held
+// closes once that write is waiting.
+func (s *Server) HoldWrites() (held <-chan struct{}, release func()) {
+	h := &writeHold{held: make(chan struct{}), release: make(chan struct{})}
+	s.mu.Lock()
+	s.holdWrite = h
+	s.mu.Unlock()
+	var once sync.Once
+	return h.held, func() { once.Do(func() { close(h.release) }) }
+}
+
+// FailBrowse makes every later PlcProgram.Browse answer the CPU error
+// code (webapi.CodeSystemIsBusy, say) while reads and writes still work;
+// 0 clears it.
+func (s *Server) FailBrowse(code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.browseError = code
+}
+
+// FailBrowseOf makes a PlcProgram.Browse of sym answer the CPU error code
+// while every other browse works; 0 clears it.
+func (s *Server) FailBrowseOf(sym string, code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.browseErrorOf == nil {
+		s.browseErrorOf = map[string]int{}
+	}
+	if code == 0 {
+		delete(s.browseErrorOf, sym)
+		return
+	}
+	s.browseErrorOf[sym] = code
+}
+
+// SetMode sets the CPU's operating mode ("run" or "stop") while the
+// server runs, as a download that stops the CPU would.
+func (s *Server) SetMode(mode string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Mode = mode
 }
 
 // LoginAttempts counts every Api.Login, successful or not.
@@ -295,17 +347,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// Read before the lock, so a held write (HoldWrites) waits without
+	// holding up the fake's other requests.
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<24))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if bytes.Contains(body, []byte(`"PlcProgram.Write"`)) {
+		s.mu.Lock()
+		h := s.holdWrite
+		s.holdWrite = nil
+		s.mu.Unlock()
+		if h != nil {
+			close(h.held)
+			<-h.release
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.defaults()
 	s.Requests++
 	if s.FailAfter < 0 || s.FailAfter > 0 && s.Requests > s.FailAfter {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, int64(s.MaxBody)+1))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if len(body) > s.MaxBody {
@@ -492,6 +556,12 @@ func (s *Server) dispatch(q rpcReq, token string) rpcResp {
 		if json.Unmarshal(q.Params, &p) != nil || (p.Mode != "children" && p.Mode != "var") {
 			return fail(-32602, "Invalid params")
 		}
+		if s.browseError != 0 {
+			return fail(s.browseError, "browse failed")
+		}
+		if code := s.browseErrorOf[p.Var]; code != 0 {
+			return fail(code, "browse failed")
+		}
 		return s.browse(resp, p.Var, p.Mode)
 	case "DiagnosticBuffer.Browse":
 		if !can("read_diagnostics") {
@@ -584,7 +654,7 @@ func (s *Server) browse(resp rpcResp, v, mode string) rpcResp {
 			name = sym[i+1:]
 		}
 		return map[string]any{"name": strings.Trim(name, `"`), "datatype": x.Datatype,
-			"has_children": x.Datatype == "struct", "read_only": x.ReadOnly}
+			"has_children": x.Datatype == "struct" && s.hasChildren(sym), "read_only": x.ReadOnly}
 	}
 	if mode == "var" {
 		x, found := s.Vars[v]
@@ -617,12 +687,31 @@ func (s *Server) browse(resp rpcResp, v, mode string) rpcResp {
 		}
 	}
 	sort.Strings(syms)
+	if v != "" && len(syms) == 0 {
+		// The bench S7-1500 (FW 3.1) answered a children browse of the
+		// instance DB of a program without statics this way; the fake
+		// answers so for any structure with no members.
+		resp.Error = &rpcErr{202, "Variable is not a structure"}
+		return resp
+	}
 	out := []map[string]any{}
 	for _, sym := range syms {
 		out = append(out, entry(sym, s.Vars[sym]))
 	}
 	resp.Result = out
 	return resp
+}
+
+// hasChildren reports whether any variable sits directly below sym: an
+// empty structure is listed without children, as the CPU lists an empty
+// FB instance (assumed: the bench answered 202 for an empty DB's browse).
+func (s *Server) hasChildren(sym string) bool {
+	for other := range s.Vars {
+		if i := strings.LastIndex(other, "."); i >= 0 && other[:i] == sym {
+			return true
+		}
+	}
+	return false
 }
 
 var intRange = map[string][2]float64{
