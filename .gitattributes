@@ -6,3 +6,6 @@
 *.golden.* -text
 *.L5X -text
 *.ACD binary
+
+# The embedded CJ1 starter is emitted verbatim by the CLI.
+cmd/naut/templates/cj1/program.cxt -text

@@ -261,3 +261,36 @@ func TestOmronLadderDeleteReadOnlyRung(t *testing.T) {
 		})
 	}
 }
+
+// Keep this shared ladder helper in the omron*_test.go set built on Windows.
+// applyLdEdits applies `naut ld edit`'s 1-based, end-exclusive edits,
+// last first (they never overlap).
+func applyLdEdits(src string, edits []ld.TextEdit) string {
+	lines := strings.Split(src, "\n")
+	for i := len(edits) - 1; i >= 0; i-- {
+		e := edits[i]
+		head := lines[e.Line-1][:e.Col-1]
+		tail := ""
+		if e.EndLine-1 < len(lines) {
+			tail = lines[e.EndLine-1][e.EndCol-1:]
+		}
+		merged := strings.Split(head+e.NewText+tail, "\n")
+		rest := []string{}
+		if e.EndLine < len(lines) {
+			rest = lines[e.EndLine:]
+		}
+		lines = append(append(append([]string{}, lines[:e.Line-1]...), merged...), rest...)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestOmronLadderAppliesEditsAtOriginalOffsets(t *testing.T) {
+	source := "RUNG A B\r\nEND\r\n"
+	edits := []ld.TextEdit{
+		{Line: 1, Col: 6, EndLine: 1, EndCol: 7, NewText: "Ready"},
+		{Line: 1, Col: 8, EndLine: 1, EndCol: 9, NewText: "Run"},
+	}
+	if got, want := applyLdEdits(source, edits), "RUNG Ready Run\r\nEND\r\n"; got != want {
+		t.Fatalf("edited source = %q, want %q", got, want)
+	}
+}
