@@ -1,4 +1,10 @@
 { pkgs, packages }:
+let
+  # The locally built VSIX must unpack even without the archive setup hooks.
+  extensionWithoutUnpackHooks = packages.vscode-iec.overrideAttrs {
+    preUnpack = "unpackCmdHooks=()";
+  };
+in
 {
   go = packages.naut.overrideAttrs (old: {
     pname = "nautilus-go-checks";
@@ -25,6 +31,7 @@
   } ''
     ${packages.naut}/bin/naut version | grep '^nautilus '
     node ${./test-extension.cjs} ${packages.vscode-iec}/share/vscode/extensions/joyauto.vscode-iec
+    node ${./test-extension.cjs} ${extensionWithoutUnpackHooks}/share/vscode/extensions/joyauto.vscode-iec
     touch "$out"
   '';
 }
