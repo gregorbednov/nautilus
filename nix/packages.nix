@@ -97,6 +97,10 @@ in rec {
     pname = "joyauto-vscode-iec";
     version = manifest.version;
     src = "${vscode-iec-vsix}/share/vscode-iec.vsix";
+    # Extract our VSIX explicitly; keep the builder's source root and install layout.
+    unpackCmd = ''
+      LANG=en_US.UTF-8 ${pkgs.buildPackages.unzip}/bin/unzip -qq "$curSrc"
+    '';
     vscodeExtPublisher = manifest.publisher;
     vscodeExtName = manifest.name;
     vscodeExtUniqueId = "${manifest.publisher}.${manifest.name}";
