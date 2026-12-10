@@ -33,12 +33,15 @@ Usage:
   naut logix import --project <dir> <file.L5X>
                                        Brownfield: the whole export as a
                                        nautilus project — manifest, tags,
-                                       types, every ladder routine as a
-                                       PROGRAM, every Add-On Instruction as
+                                       types, every ladder, ST and FBD
+                                       routine as a PROGRAM (an FBD main
+                                       routine of JSRs alone as the task
+                                       order), every Add-On Instruction as
                                        a FUNCTION_BLOCK in lib/, and the I/O
-                                       modules as hardware.L5X. Rungs with
-                                       no nautilus form are kept as comments
-                                       and reported, never guessed at.
+                                       modules as hardware.L5X. Rungs and
+                                       FBD sheets with no nautilus form are
+                                       kept as comments and reported, never
+                                       guessed at.
                                        Experimental, with the Logix target.
   naut logix graph <file.L5X|-> [routine]
                                        Emit an RLL routine's ladder render
@@ -46,9 +49,22 @@ Usage:
                                        "naut ld graph" emits for a .ld
                                        file, so the ladder preview and the
                                        revision diff work on Logix rungs.
+                                       A routine written in FBD emits the
+                                       shape "naut fbd graph" emits, one
+                                       network per sheet; one in ST emits
+                                       its text and scope.
                                        "-" reads the export from stdin,
                                        which is how the diff graphs a git
-                                       revision.
+                                       revision. -aois includes the
+                                       routines inside Add-On Instructions.
+  naut logix graph --list <file.L5X|->
+                                       Emit the project outline as JSON:
+                                       tasks, programs, every routine with
+                                       its language, and each Add-On
+                                       Instruction with its routines and
+                                       the tags that are instances of it.
+                                       What the extension's Logix tree
+                                       and routine picker are built from.
   naut logix normalize <file.L5X>  Pin the attributes that move on every
                                        export (ExportDate and friends), so two
                                        exports of unchanged code compare equal.
@@ -88,8 +104,8 @@ to a logixd agent on the licensed Windows machine (tools/logixd):
   naut logix probe                 Is the SDK usable, and if not, which
                                        licensing gate failed?
   naut logix agent                 Agent health and open sessions.
-  naut logix browse                Controllers FactoryTalk Linx can reach,
-                                       and the comm path for each.
+  naut logix browse                Comm paths the agent knows, each marked
+                                       live, STALE or no answer.
   naut logix convert <in> <out>    ACD <-> L5X <-> L5K, either direction.
   naut logix build <project.ACD>   Compile the logic. No controller, no
                                        risk — this is CI for control code.
@@ -100,19 +116,29 @@ to a logixd agent on the licensed Windows machine (tools/logixd):
                                        program the controller is RUNNING.
                                        Takes no project file — it uploads
                                        what is running, edits that, and with
-                                       --accept/--finalize sends it back.
+                                       --finalize sends it back and assembles.
   naut logix download <proj.ACD>   Download a project to a controller.
-                                       STOPS it and resets tags; needs --yes.
+                                       STOPS it and resets tags; needs --yes --confirm <name>
+                                       and --project <dir> whose target.logix names the
+                                       controller and says downloads: allowed
+                                       (its agent and serial, when set, must match);
+                                       records an audit entry in its audit.path.
   naut logix mode [--yes run|program] (<project-dir> | --comm-path <p>)
                                        Read the controller's mode, or
                                        change it (--yes: Program stops the
                                        logic, Run starts it). The project's
-                                       target: logix names the controller.
+                                       target: logix names the controller;
+                                       with its audit.path, a change is
+                                       recorded there (intent, outcome).
   naut logix drift <repo.L5X>      Does the controller still match the
                                        repo? --comm-path names the controller;
                                        --logic compares logic only, never
                                        the tag values a running controller
                                        keeps changing.
+  naut logix upload (<project-dir> | --comm-path <p>) [-o file.L5X]
+                                       What is really in the controller,
+                                       as L5X (stdout by default; --detailed
+                                       for a detailed export). Reads only.
   naut logix deploy [dir]          Write the project's ladder program as a
                                        Logix project, build it, and put it
                                        on the controller named by
@@ -160,6 +186,9 @@ func runLogix(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Print(logixUsage)
+		return 0
 	case "import":
 		return runLogixImport(args[1:])
 	case "graph":
@@ -194,6 +223,8 @@ func runLogix(args []string) int {
 		return runLogixDownload(args[1:])
 	case "drift":
 		return runLogixDrift(args[1:])
+	case "upload":
+		return runLogixUpload(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "naut logix: unknown subcommand %q\n\n%s\n%s",
 			args[0], logixUsage, logixAgentUsage)
@@ -303,12 +334,24 @@ func runLogixImportProject(f *l5x.File, dir string, opts importer.Options) int {
 	if rs := p.Reasons(); len(rs) > 0 {
 		fmt.Println("rungs not carried, by reason:", strings.Join(rs, ", "))
 	}
+	fbdTotal, fbdComplete := 0, 0
+	for _, r := range p.RoutineResults {
+		if r.Language == "fbd" && r.File != "" {
+			fbdTotal++
+			if r.Complete {
+				fbdComplete++
+			}
+		}
+	}
+	if fbdTotal > 0 {
+		fmt.Printf("%s, %d complete\n", plural(fbdTotal, "FBD routine"), fbdComplete)
+	}
 	for _, n := range p.Notes {
 		if n.Rung < 0 {
 			fmt.Println("  note:", n)
 		}
 	}
-	switch n := p.Routines - p.Complete; {
+	switch n := p.Routines - p.Complete + fbdTotal - fbdComplete; {
 	case n == 1:
 		fmt.Println("1 routine is incomplete: its file says so in the header, and `naut logix deploy` of it would leave logic out.")
 	case n > 1:
@@ -408,6 +451,7 @@ func writeUnder(path string, data []byte) error {
 func runLogixGraph(args []string) int {
 	fs := flag.NewFlagSet("logix graph", flag.ContinueOnError)
 	aois := fs.Bool("aois", false, "include Add-On Instruction routines")
+	list := fs.Bool("list", false, "emit the project outline instead of a routine")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -415,6 +459,16 @@ func runLogixGraph(args []string) int {
 	enc := json.NewEncoder(os.Stdout)
 	if fs.NArg() < 1 || fs.NArg() > 2 {
 		fmt.Fprint(os.Stderr, logixUsage)
+		return 2
+	}
+	// The outline is the whole project: a routine to select would be
+	// ignored, and ignoring an argument reads like it was obeyed.
+	if *list && fs.NArg() == 2 {
+		fmt.Fprintln(os.Stderr, "naut logix graph: --list outlines the whole project; drop the routine name")
+		return 2
+	}
+	if *list && *aois {
+		fmt.Fprintln(os.Stderr, "naut logix graph: --list always lists Add-On Instructions; drop -aois")
 		return 2
 	}
 	// "-" reads the export from stdin, exactly as `naut ld graph -`
@@ -435,12 +489,26 @@ func runLogixGraph(args []string) int {
 		_ = enc.Encode(map[string]string{"error": err.Error()})
 		return 2
 	}
+	if *list {
+		_ = enc.Encode(l5x.ProjectOutline(f))
+		return 0
+	}
 	routine := ""
 	if fs.NArg() == 2 {
 		routine = fs.Arg(1)
 	}
-	m, err := l5x.Ladder(f, l5x.LadderOptions{Routine: routine, AOIs: *aois})
+	// An FBD routine draws as the FBD model, which the extension renders
+	// in the FBD preview; an ST routine as its text; everything else as
+	// the ladder model.
+	m, err := l5x.Draw(f, l5x.LadderOptions{Routine: routine, AOIs: *aois})
 	if err != nil {
+		// "no-ladder" lets a viewer tell an export with nothing to draw as
+		// ladder (hardware only, or other languages only) from a broken one.
+		var nl *l5x.NoLadderError
+		if errors.As(err, &nl) {
+			_ = enc.Encode(map[string]any{"error": err.Error(), "kind": "no-ladder", "routines": len(nl.Routines)})
+			return 1
+		}
 		_ = enc.Encode(map[string]string{"error": err.Error()})
 		return 1
 	}
@@ -608,15 +676,29 @@ func runLogixWrite(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() != 1 {
+	// Flags may follow the file too (naut logix write main.ld -o out.L5X):
+	// Go's flag package stops at the first argument that is not one.
+	if fs.NArg() >= 1 {
+		path := fs.Arg(0)
+		if err := fs.Parse(fs.Args()[1:]); err != nil {
+			return 2
+		}
+		args = append([]string{path}, fs.Args()...)
+	} else {
+		args = nil
+	}
+	if len(args) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: naut logix write [flags] <program.ld>")
 		return 2
 	}
-	path := fs.Arg(0)
+	path := args[0]
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "naut logix write:", err)
 		return 2
+	}
+	if code := checkBeforeWrite("naut logix write", path, "logix", "nothing written"); code != 0 {
+		return code
 	}
 	_, libs, _ := stproject.PreludeSources(path, nil)
 	opts := writer.Options{
@@ -627,16 +709,46 @@ func runLogixWrite(args []string) int {
 	// In a project, the manifest's tags are controller tags the program may
 	// name without declaring them (#177/#210).
 	if dir, ok := projectDirOf(path); ok {
-		if m, err := project.ReadManifest(os.DirFS(dir), ""); err == nil {
+		m, err := project.ReadManifest(os.DirFS(dir), "")
+		if err != nil {
+			// A project whose manifest does not read: written without it,
+			// the program would lose the tags' types, initial values and
+			// descriptions without a word. naut check says what is wrong.
+			fmt.Fprintf(os.Stderr, "naut logix write: the project in %s does not read: %v; fix the project (naut check), or write the program outside it\n", dir, err)
+			return 2
+		}
+		{
 			if opts.Tags, err = logixTagTypes(m); err != nil {
 				fmt.Fprintf(os.Stderr, "naut logix write: %s: %v\n", filepath.Join(dir, project.ManifestName), err)
 				return 2
 			}
+			// The Logix warnings the project switches off (check: disable:).
+			opts.Quiet = m.Check.TargetDisabled("logix")
 			// Where a READ or WRITE points, for any program of the project.
 			opts.Channels = writerChannels(m.Channels)
 			if m.Target != nil && m.Target.Logix != nil {
 				opts.Messages = writerMessages(m.Target.Logix.Messages)
+				if opts.Hardware, err = logixHardware(dir, m.Target.Logix); err != nil {
+					fmt.Fprintln(os.Stderr, "naut logix write:", err)
+					return 2
+				}
+				// The hardware's Local module is held to the processor, so
+				// every program of the project takes the target's processor
+				// and revision with it (a flag given still wins), not only
+				// the task's program below.
+				set := map[string]bool{}
+				fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+				if t := m.Target.Logix; !set["processor"] && t.Processor != "" {
+					opts.ProcessorType = t.Processor
+				}
+				if t := m.Target.Logix; !set["revision"] && t.Revision != "" {
+					*revision = t.Revision
+				}
 			}
+			// The project's aliases (tags: and tag files, the I/O list's
+			// rack rows), for every program of it, not only the task's: a
+			// program written without them would carry each as a plain tag.
+			opts.Aliases = manifestAliases(m)
 		}
 		// The project's deployed program: write what `naut logix deploy`
 		// would send — the target: logix envelope, the task's rate and the
@@ -662,16 +774,16 @@ func runLogixWrite(args []string) int {
 			}
 			opts.Inits, opts.Descs, opts.Aliases, opts.Side = t.Inits, t.Descs, t.Aliases, t.Side
 			opts.AllTags, opts.ControllerScoped, opts.Hardware = t.AllTags, t.ControllerScoped, t.Hardware
-		} else if he := (*hardwareError)(nil); errors.As(err, &he) {
-			// A hardware configuration that cannot be read: say so rather
-			// than write the project without it.
+		} else if he, pe := (*hardwareError)(nil), (*projectError)(nil); errors.As(err, &he) || errors.As(err, &pe) {
+			// A hardware configuration, or an instance's set:, that cannot
+			// be read: say so rather than write the project without it.
 			fmt.Fprintln(os.Stderr, "naut logix write:", err)
 			return 2
 		}
 	}
 	opts.MajorRev, opts.MinorRev, _ = strings.Cut(*revision, ".")
-	if w := writer.LocalModuleWarning(opts.ProcessorType); w != "" && opts.Hardware == nil {
-		fmt.Fprintln(os.Stderr, "naut logix write: warning:", w)
+	if w := writer.LocalModuleWarning(opts.ProcessorType); w != "" && opts.Hardware == nil && !opts.Quiet[writer.LocalModuleRule] {
+		fmt.Fprintf(os.Stderr, "naut logix write: warning: %s [%s]\n", w, writer.LocalModuleRule)
 	}
 	opts.Warn = func(w string) { fmt.Fprintln(os.Stderr, "naut logix write: warning:", w) }
 	doc, diags, err := writer.WriteProgram(path, string(raw), opts)
@@ -717,4 +829,25 @@ func projectDirOf(file string) (string, bool) {
 		return "", false
 	}
 	return dir, true
+}
+
+// checkBeforeWrite runs the check `naut check --target <target>` runs
+// (target "logix" or "siemens"), on the file or project being written
+// (check finds its project and libraries itself), before a command
+// writes or downloads from source (#1821, #1826). noun is what the refusal
+// says did not happen: "nothing written" or "nothing written or downloaded".
+// An error refuses: the command's
+// exit code is check's, the errors are printed by file:line, nothing is
+// written. Warnings print and do not block; @allow and check: disable
+// silence them as in check. Standard output is moved to standard error
+// while it runs, so an L5X on stdout stays clean.
+func checkBeforeWrite(who, path, target, noun string) int {
+	prevRender, prevVerbose, prevOut := renderScreens, checkVerbose, os.Stdout
+	os.Stdout = os.Stderr
+	code := runCheck([]string{"-render=false", "--target", target, path})
+	os.Stdout, renderScreens, checkVerbose = prevOut, prevRender, prevVerbose
+	if code != 0 {
+		fmt.Fprintf(os.Stderr, "%s: naut check refuses this program (see above); %s\n", who, noun)
+	}
+	return code
 }

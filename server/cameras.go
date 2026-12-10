@@ -310,7 +310,7 @@ var maxLiveView = 15 * time.Minute
 
 // liveWriteTimeout bounds one write to the browser: a client that stops reading
 // does not hold its place.
-const liveWriteTimeout = 10 * time.Second
+var liveWriteTimeout = 10 * time.Second // a variable so a test need not wait
 
 func (a *cameraAPI) stream(w http.ResponseWriter, r *http.Request) {
 	c, ok := a.camera(w, r)
@@ -353,17 +353,29 @@ func (a *cameraAPI) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	// The view ends when its time is up, when the viewer leaves, and when the
 	// person may no longer read or view cameras (signed out, disabled, a role
-	// changed): checked every second, as /api/stream is.
+	// changed): checked every second, as /api/stream is, and at once when a
+	// role is changed on the running controller (#1568).
 	ctx, cancel := context.WithTimeout(r.Context(), maxLiveView)
 	defer cancel()
 	var revoked atomic.Bool
+	// Read here, not in the goroutine: it may start after the handler has
+	// returned, and a test that sets streamRecheck would race it (#1614).
+	recheck := streamRecheck
 	go func() {
-		t := time.NewTicker(streamRecheck)
+		t := time.NewTicker(recheck)
 		defer t.Stop()
+		changed := a.s.grantsWake.C()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-changed:
+				changed = a.s.grantsWake.C()
+				if !a.stillMay(r) {
+					revoked.Store(true)
+					cancel()
+					return
+				}
 			case <-t.C:
 				if !a.stillMay(r) {
 					revoked.Store(true)

@@ -176,7 +176,7 @@ func (r *pairRig) startWitness(addr string) {
 	wctx, stop := context.WithCancel(context.Background())
 	wready, wdone := make(chan string, 1), make(chan int, 1)
 	go func() {
-		wdone <- witnessMain(wctx, append([]string{"--listen", addr, "--state", r.witDir, "--lease", "500ms"}, r.witArgs...),
+		wdone <- witnessMain(wctx, append([]string{"--listen", addr, "--state", r.witDir, "--lease", pairLease.String()}, r.witArgs...),
 			pairEnv(map[string]string{"NAUTILUS_PEER_TOKEN": r.token}), io.Discard, io.Discard, wready)
 	}()
 	select {
@@ -257,6 +257,9 @@ func (r *pairRig) call(n, method, path, body string) (int, string, http.Header) 
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if testPairAPIToken != "" {
+		req.Header.Set("Authorization", "Bearer "+testPairAPIToken) // the rig's API token, when it has one
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

@@ -41,9 +41,12 @@ type aoiDef struct {
 	Name   string
 	Params []aoiParam
 	Locals []tagDef
-	Rungs  []rungOut // ladder body
-	Lines  []string  // ST body
-	ST     bool
+	// movedPre is the body's (lowered): the locals whose preset the
+	// body's logic sets, for CodeValues.
+	movedPre map[string]bool
+	Rungs    []rungOut // ladder body
+	Lines    []string  // ST body
+	ST       bool
 	// powerOut is the pin a ladder rung's power leaves on (ENO, else the
 	// first BOOL output); the power-in pin is chosen per call.
 	powerOut string
@@ -55,10 +58,26 @@ type aoiParam struct {
 	Usage    string // Input | Output | InOut
 	Dim      int
 	Struct   *udt
+	// AOI, set for an InOut of another Add-On Instruction's type (an
+	// IEC VAR_IN_OUT of a block type): the caller's instance, by reference.
+	AOI *aoiDef
+	// IEC is the declared type (TIME for a DINT of milliseconds); Init
+	// the declared initial value's text, "" for none.
+	IEC  string
+	Init string
 }
 
 // paramNames lists the block's parameters of one usage (Input, Output,
 // InOut), or all of them for "", for a diagnostic.
+func (a *aoiDef) hasOutput() bool {
+	for _, p := range a.Params {
+		if p.Usage == "Output" {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *aoiDef) paramNames(usage string) string {
 	var names []string
 	for _, p := range a.Params {
@@ -172,7 +191,7 @@ func (lw *lowered) libs() *libIndex {
 // parent's types and options.
 func (lw *lowered) child(name string, vars []ld.VarDecl) *lowered {
 	c := &lowered{model: &ld.Model{Name: name}, opts: lw.opts, vars: map[string]ld.VarDecl{},
-		presetVars: map[string]bool{}, genNames: map[string]bool{}, types: lw.types, rawTypes: lw.rawTypes, typeSrc: lw.typeSrc, enums: lw.enums,
+		presetVars: map[string]bool{}, genNames: map[string]bool{}, types: lw.types, rawTypes: lw.rawTypes, typeSrc: lw.typeSrc, enums: lw.enums, structTypes: lw.structTypes,
 		aois: lw.aois, inAOI: true, st: lw.st, libIx: lw.libs(), clocks: map[string]bool{}, clockUsed: map[string]bool{}}
 	c.opts.Program = name
 	// A block's locals are its own: the program's scope choices and the
@@ -209,7 +228,7 @@ func (c *lowered) aoiParams(block string, vars []ld.VarDecl, line int) ([]aoiPar
 			good = false
 			continue
 		}
-		p := aoiParam{Name: v.Name}
+		p := aoiParam{Name: v.Name, Init: strings.TrimSpace(v.Init)}
 		typ := strings.TrimSpace(v.Type)
 		if m := arrayRe.FindStringSubmatch(typ); m != nil {
 			lo, hi := atoiSafe(m[1]), atoiSafe(m[2])
@@ -222,6 +241,7 @@ func (c *lowered) aoiParams(block string, vars []ld.VarDecl, line int) ([]aoiPar
 			typ = m[4]
 		}
 		u := strings.ToUpper(typ)
+		p.IEC = u
 		switch {
 		case scalarTypes[u] != "":
 			p.DataType = scalarTypes[u]
@@ -234,8 +254,28 @@ func (c *lowered) aoiParams(block string, vars []ld.VarDecl, line int) ([]aoiPar
 				continue
 			}
 			p.DataType, p.Struct = udt.Name, udt
+		case c.libs().blocks[strings.ToLower(u)] != (libBlock{}):
+			// Another block's instance: Logix passes an AOI only by
+			// reference, as an InOut of that AOI's type (IEC 61131-3 ed.3
+			// VAR_IN_OUT of a block type).
+			if sec != "VAR_IN_OUT" {
+				c.diag(ruleType, v.Line, "", "block %s: %s %s: an Add-On Instruction instance is passed only by reference; declare it VAR_IN_OUT", block, sec, v.Name)
+				good = false
+				continue
+			}
+			if p.Dim > 0 {
+				c.diag(ruleType, v.Line, "", "block %s: parameter %s: an array of Add-On Instruction instances is not in the Logix v1 subset", block, v.Name)
+				good = false
+				continue
+			}
+			a, ok := c.resolveAOI(typ, v.Line)
+			if !ok {
+				good = false
+				continue
+			}
+			p.DataType, p.AOI = a.Name, a
 		default:
-			c.diag(ruleType, v.Line, "", "block %s: parameter %s: type %s cannot be an Add-On Instruction parameter; use BOOL, SINT, INT, DINT, REAL, LREAL, TIME or a library STRUCT", block, v.Name, v.Type)
+			c.diag(ruleType, v.Line, "", "block %s: parameter %s: type %s cannot be an Add-On Instruction parameter; use BOOL, SINT, INT, DINT, REAL, LREAL, TIME, a library STRUCT, or (VAR_IN_OUT) another block", block, v.Name, v.Type)
 			good = false
 			continue
 		}
@@ -256,8 +296,20 @@ func (c *lowered) aoiParams(block string, vars []ld.VarDecl, line int) ([]aoiPar
 			}
 		case "VAR_IN_OUT":
 			p.Usage = "InOut"
-			if p.Struct == nil && p.Dim == 0 {
+			if p.Struct == nil && p.Dim == 0 && p.AOI == nil {
 				c.diag(ruleType, v.Line, "", "block %s: VAR_IN_OUT %s: Logix passes only structures and arrays by reference; make a scalar a VAR_INPUT or VAR_OUTPUT", block, v.Name)
+				good = false
+				continue
+			}
+		}
+		if p.Init != "" && p.Usage != "InOut" {
+			if why := timeWhy(p.Init); why != "" && strings.EqualFold(p.IEC, "TIME") {
+				c.diag(ruleInit, v.Line, "", "block %s: parameter %s: %s", block, v.Name, why)
+				good = false
+				continue
+			}
+			if _, ok := paramLiteral(p, p.Init); !ok {
+				c.diag(ruleInit, v.Line, "", "block %s: parameter %s: initial value %q is not a %s literal the Add-On Instruction's default can carry", block, v.Name, p.Init, p.IEC)
 				good = false
 				continue
 			}
@@ -306,7 +358,7 @@ func (lw *lowered) aoiFromLadder(name, src string, line int) (*aoiDef, bool) {
 	if !ok || len(c.diags) > 0 {
 		return nil, false
 	}
-	a := &aoiDef{Name: name, Params: params, Locals: append(c.ctrlTags, c.progTags...), Rungs: c.rungs}
+	a := &aoiDef{Name: name, Params: params, Locals: append(c.ctrlTags, c.progTags...), Rungs: c.rungs, movedPre: c.movedPre}
 	_, a.powerOut = powerPins(params)
 	return a, true
 }
@@ -329,17 +381,34 @@ func (lw *lowered) aoiFromST(name, src string, line int) (*aoiDef, bool) {
 		return nil, false
 	}
 	var vars []ld.VarDecl
+	unfolded := false
+	libs := parsedLibs(lw.opts.Libs, src)
+	// Source order, as lowering declares the block: a constant folds for
+	// every declaration after it. Emitted order below stays as it was.
+	blocks := decl.VarBlocks
 	for _, vb := range decl.VarBlocks {
 		for _, v := range vb.Variables {
-			init := ""
-			if v.Initial != nil {
-				init = exprText(v.Initial)
+			if _, ok := v.Initial.(*st.StructInit); ok && !lw.blockSourceExists(v.Datatype) {
+				// As for a program's VAR (stwriter.go): dropped, the
+				// parameter or local would start at zero on the controller.
+				// A nested instance's is its data (aoidata.go).
+				lw.diag(ruleInit, v.Pos.Line, "", "block %s: %s: a structured initial value (Name := ...) has no Logix form yet; set the members in code", name, v.Name)
+			}
+			init, why := declInit(prog, blocks, v, libs)
+			if why != "" {
+				lw.diag(ruleInit, v.Pos.Line, "", "block %s: %s: %s", name, v.Name, why)
+				unfolded = true
+				continue
 			}
 			vars = append(vars, ld.VarDecl{Name: v.Name, Type: v.Datatype, Init: init, Section: vb.Kind, Line: v.Pos.Line, POU: name})
 		}
 	}
+	if unfolded {
+		return nil, false
+	}
 	c := lw.child(name, vars)
 	c.st = true
+	c.cs = &constScope{file: prog, blocks: blocks, libs: libs}
 	params, ok := c.aoiParams(name, vars, line)
 	w := &stWriter{lw: c}
 	w.block(decl.Statements, 0)
@@ -379,7 +448,7 @@ func powerPins(params []aoiParam) (in, out string) {
 // condition when the block takes power, the instruction with its
 // operands, copy rungs for output bindings. It returns the instruction
 // text and the continuation contact.
-func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top bool) (text, cont string, ok bool) {
+func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top, railEnd bool) (text, cont string, ok bool) {
 	a, ok := c.lw.resolveAOI(e.Type, c.r.Line)
 	if !ok {
 		if c.lw.aois[strings.ToLower(e.Type)] == nil && c.lw.blockSourceMissing(e.Type) {
@@ -389,6 +458,13 @@ func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top bool) (text, c
 	}
 	if v, declared := c.lw.vars[strings.ToLower(e.Inst)]; !declared || !strings.EqualFold(strings.TrimSpace(v.Type), e.Type) {
 		return "", "", false // the compiler's diagnostic
+	}
+	if railEnd && !a.hasOutput() {
+		// The Studio 5000 build refuses a rung that ends on an Add-On
+		// Instruction with no output parameter (RxCMP_E_AUDIT_OUTPUTS: an
+		// instruction touching the right rail is not an output instruction).
+		c.lw.diag(ruleFBNoOutput, c.r.Line, c.r.Name, "%s:%s ends the rung but %s has no VAR_OUTPUT, and Logix needs an output instruction at the right rail; give %s a VAR_OUTPUT (it can stay unwired) or put a coil after the call", e.Inst, e.Type, e.Type, e.Type)
+		return "", "", false
 	}
 	bound := map[string]string{}
 	var captures []rungOut

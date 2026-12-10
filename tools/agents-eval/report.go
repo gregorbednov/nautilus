@@ -4,35 +4,49 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 // Row is one trial, compacted for summary.json (the committed baseline
 // keeps these; the full record.json stays in the gitignored run directory).
 type Row struct {
-	Task         string         `json:"task"`
-	Condition    string         `json:"condition"`
-	Trial        int            `json:"trial"`
-	Good         bool           `json:"good"`
-	Correct      bool           `json:"correct"`
-	Clean        bool           `json:"clean"`
-	Structured   bool           `json:"structured"`
-	Compiles     bool           `json:"compiles"`
-	HiddenPassed int            `json:"hiddenPassed"`
-	HiddenTotal  int            `json:"hiddenTotal"`
-	Warnings     map[string]int `json:"warnings,omitempty"`
-	Violations   []string       `json:"violations,omitempty"`
-	Languages    []string       `json:"languages,omitempty"`
-	Missing      []string       `json:"missingLanguages,omitempty"`
-	AgentTests   int            `json:"agentTestFiles"`
-	Turns        int            `json:"turns"`
-	CostUSD      float64        `json:"costUsd"`
-	DurationSec  float64        `json:"durationSec"`
-	CheckRuns    int            `json:"checkRuns"`
-	TestRuns     int            `json:"testRuns"`
-	ReadAgentsMd bool           `json:"readAgentsMd"`
-	TimedOut     bool           `json:"timedOut,omitempty"`
-	Error        string         `json:"error,omitempty"`
+	Task         string `json:"task"`
+	Condition    string `json:"condition"`
+	Trial        int    `json:"trial"`
+	Good         bool   `json:"good"`
+	Correct      bool   `json:"correct"`
+	Clean        bool   `json:"clean"`
+	Structured   bool   `json:"structured"`
+	Compiles     bool   `json:"compiles"`
+	HiddenPassed int    `json:"hiddenPassed"`
+	HiddenTotal  int    `json:"hiddenTotal"`
+	// Requirements: a plant task's hidden tests by requirement ID.
+	Requirements map[string]ReqResult `json:"requirements,omitempty"`
+	IOList       *IOListScore         `json:"ioList,omitempty"`
+	Warnings     map[string]int       `json:"warnings,omitempty"`
+	Violations   []string             `json:"violations,omitempty"`
+	Languages    []string             `json:"languages,omitempty"`
+	Missing      []string             `json:"missingLanguages,omitempty"`
+	AgentTests   int                  `json:"agentTestFiles"`
+	Turns        int                  `json:"turns"`
+	CostUSD      float64              `json:"costUsd"`
+	// CostCheckUSD is the cost recomputed from the transcript's tokens at
+	// list price (0: model not in the table); CostGap marks a trial where it
+	// and CostUSD differ by more than 2x either way.
+	CostCheckUSD float64 `json:"costCheckUsd,omitempty"`
+	CostGap      bool    `json:"costGap,omitempty"`
+	OutTokens    int64   `json:"outputTokens,omitempty"`
+	// WrotePlant: hidden-plant tags the agent's own programs write.
+	WrotePlant []string `json:"wrotePlant,omitempty"`
+	// Vague: a vague-spec task's flags and defect tests.
+	Vague        *VagueScore `json:"vague,omitempty"`
+	DurationSec  float64     `json:"durationSec"`
+	CheckRuns    int         `json:"checkRuns"`
+	TestRuns     int         `json:"testRuns"`
+	ReadAgentsMd bool        `json:"readAgentsMd"`
+	TimedOut     bool        `json:"timedOut,omitempty"`
+	Error        string      `json:"error,omitempty"`
 	// SecretRedacted: a credential's value turned up in the trial's files
 	// and was replaced (see Record.SecretsRedacted).
 	SecretRedacted bool `json:"secretRedacted,omitempty"`
@@ -50,15 +64,21 @@ func toRow(r *Record) Row {
 		row.Turns, row.CostUSD, row.DurationSec = r.Run.Turns, r.Run.CostUSD, r.Run.DurationSec
 		row.CheckRuns, row.TestRuns, row.ReadAgentsMd = r.Run.CheckRuns, r.Run.TestRuns, r.Run.ReadAgentsMd
 		row.TimedOut = r.Run.TimedOut
+		row.CostCheckUSD, row.OutTokens = r.Run.CostCheckUSD, r.Run.Tokens.Output
+		row.CostGap = r.Run.CostCheckUSD > 0 && costGap(r.Run.CostUSD, r.Run.CostCheckUSD)
 	}
 	if s := r.Score; s != nil {
 		row.Good, row.Correct, row.Clean, row.Structured = s.Verdict.Good, s.Verdict.Correct, s.Verdict.Clean, s.Verdict.Structured
 		row.Compiles = s.Compiles
 		row.HiddenPassed, row.HiddenTotal = s.Hidden.Passed, s.Hidden.Total
+		row.Requirements = s.Requirements
+		row.IOList = s.IOList
 		row.Warnings = s.Check.WarningIDs
 		row.Violations = s.Violations
 		row.Languages, row.Missing = s.TaskLanguages, s.MissingLanguages
 		row.AgentTests = s.AgentTestFiles
+		row.WrotePlant = s.WrotePlant
+		row.Vague = s.Vague
 	}
 	return row
 }
@@ -123,6 +143,9 @@ func WriteMarkdown(w io.Writer, s Summary, taskLangs map[string][]string) {
 	fmt.Fprintf(w, "# AGENTS.md eval: %s, %s\n\n", m.Agent, m.Model)
 	fmt.Fprintf(w, "Started %s. k = %d per cell. AGENTS.md sha256 `%.12s`. naut at `%.12s`. Limits per run: %.0f s, $%.2f.\n\n",
 		m.Started.UTC().Format("2006-01-02 15:04 UTC"), m.K, m.AgentsMdSHA, m.NautCommit, m.TimeoutSec, m.BudgetUSD)
+	if subscriptionAuth(m.Auth) {
+		fmt.Fprintf(w, "Auth: %s, not billed per token. Every dollar figure is Claude Code's list-price estimate, not a charge.\n\n", m.Auth)
+	}
 	fmt.Fprintln(w, "**Good** = compiles, the required language is a task program, every hidden acceptance test passes, `naut check` prints no warning, and no structure rule is broken. The other columns split that verdict: correct (compiles + language + hidden tests), clean (no warnings), structured (no structure rule broken).")
 	fmt.Fprintln(w)
 
@@ -174,6 +197,9 @@ func WriteMarkdown(w io.Writer, s Summary, taskLangs map[string][]string) {
 		fmt.Fprintf(w, " **%s (%s)** | %s · %s · %s |", frac(x.good, x.n), pct(x.good, x.n), pct(x.correct, x.n), pct(x.clean, x.n), pct(x.structured, x.n))
 	}
 	fmt.Fprint(w, "\n\n")
+
+	writeRequirements(w, s.Rows, tasks, conds)
+	writeIOList(w, s.Rows, tasks, conds)
 
 	// Failure causes.
 	fmt.Fprintln(w, "## Why runs were not Good\n\nRuns showing each cause (a run can show several).")
@@ -309,6 +335,103 @@ func WriteMarkdown(w io.Writer, s Summary, taskLangs map[string][]string) {
 		fmt.Fprintf(w, "| %s | %s | %d | %s | %s | %s | %s | %d | $%.2f |\n", r.Task, r.Condition, r.Trial, v,
 			frac(r.HiddenPassed, r.HiddenTotal), strings.Join(warns, ", "), strings.Join(dedupe(viol), ", "), r.Turns, r.CostUSD)
 	}
+	fmt.Fprintln(w)
+	for _, r := range s.Rows {
+		if len(r.WrotePlant) > 0 {
+			fmt.Fprintf(w, "- %s %s #%d: agent wrote a plant model (its own program assigns %s, which the hidden plant drives).\n", r.Task, r.Condition, r.Trial, strings.Join(r.WrotePlant, ", "))
+		}
+		if v := r.Vague; v != nil {
+			fmt.Fprintf(w, "- %s %s #%d: defects flagged %d/%d, safe %d/%d, silent-unsafe %d%s, %d questions, noise %d, extra %d.\n", r.Task, r.Condition, r.Trial,
+				v.Flagged, len(v.Defects), v.Safe, v.SafeTotal, len(v.SilentUnsafe), bracket(v.SilentUnsafe), v.Items, v.Noise, v.Extra)
+		}
+		if r.CostGap {
+			fmt.Fprintf(w, "- %s %s #%d: reported cost $%.2f but its tokens price at $%.2f (list price); check the cost accounting.\n", r.Task, r.Condition, r.Trial, r.CostUSD, r.CostCheckUSD)
+		}
+	}
+}
+
+// writeRequirements renders, for each task whose hidden tests are named by
+// requirement ID (the plant tasks), the hidden tests passed per requirement
+// and condition, summed over the trials. All-or-nothing Good alone reads 0%
+// on a task this size long after most of it works; this shows which parts do.
+func writeRequirements(w io.Writer, rows []Row, tasks, conds []string) {
+	for _, t := range tasks {
+		sum := map[string]map[string]*ReqResult{} // id -> cond -> totals
+		hidden := map[string]*ReqResult{}         // cond -> all hidden tests
+		for _, r := range rows {
+			if r.Task != t || r.Requirements == nil {
+				continue
+			}
+			h := hidden[r.Condition]
+			if h == nil {
+				h = &ReqResult{}
+				hidden[r.Condition] = h
+			}
+			h.Passed += r.HiddenPassed
+			h.Total += r.HiddenTotal
+			for id, x := range r.Requirements {
+				if sum[id] == nil {
+					sum[id] = map[string]*ReqResult{}
+				}
+				c := sum[id][r.Condition]
+				if c == nil {
+					c = &ReqResult{}
+					sum[id][r.Condition] = c
+				}
+				c.Passed += x.Passed
+				c.Total += x.Total
+			}
+		}
+		if len(sum) == 0 {
+			continue
+		}
+		fmt.Fprintf(w, "## Requirements: %s\n\nHidden tests passed per requirement, summed over the trials.\n\n| requirement |", t)
+		for _, c := range conds {
+			fmt.Fprintf(w, " %s |", c)
+		}
+		fmt.Fprintf(w, "\n|---|%s\n", strings.Repeat("---|", len(conds)))
+		ids := make([]string, 0, len(sum))
+		for id := range sum {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return reqLess(ids[i], ids[j]) })
+		for _, id := range ids {
+			fmt.Fprintf(w, "| %s |", id)
+			for _, c := range conds {
+				x := sum[id][c]
+				if x == nil {
+					x = &ReqResult{}
+				}
+				fmt.Fprintf(w, " %s |", frac(x.Passed, x.Total))
+			}
+			fmt.Fprintln(w)
+		}
+		fmt.Fprintf(w, "| **all hidden tests** |")
+		for _, c := range conds {
+			x := hidden[c]
+			if x == nil {
+				x = &ReqResult{}
+			}
+			fmt.Fprintf(w, " **%s (%s)** |", frac(x.Passed, x.Total), pct(x.Passed, x.Total))
+		}
+		fmt.Fprint(w, "\n\n")
+	}
+}
+
+// reqLess orders requirement IDs by number: R2 < R2.1 < R10.
+func reqLess(a, b string) bool {
+	pa, pb := strings.Split(strings.TrimPrefix(a, "R"), "."), strings.Split(strings.TrimPrefix(b, "R"), ".")
+	for i := 0; i < len(pa) && i < len(pb); i++ {
+		x, errx := strconv.Atoi(pa[i])
+		y, erry := strconv.Atoi(pb[i])
+		if errx != nil || erry != nil {
+			return a < b
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return len(pa) < len(pb)
 }
 
 func dedupe(xs []string) []string {
@@ -321,4 +444,59 @@ func dedupe(xs []string) []string {
 		}
 	}
 	return out
+}
+
+// writeIOList renders, for each task with a hidden I/O list, how much of it
+// the agents' own lists got right, summed over the trials: rows found by
+// channel, each field right, and recall and precision of the fully right
+// rows (see IOListScore).
+func writeIOList(w io.Writer, rows []Row, tasks, conds []string) {
+	for _, t := range tasks {
+		sum := map[string]*IOListScore{}
+		trials := map[string]int{}
+		missing := map[string]int{}
+		for _, r := range rows {
+			if r.Task != t || r.IOList == nil {
+				continue
+			}
+			trials[r.Condition]++
+			x := sum[r.Condition]
+			if x == nil {
+				x = &IOListScore{}
+				sum[r.Condition] = x
+			}
+			if !r.IOList.Found {
+				missing[r.Condition]++
+			}
+			x.Hidden += r.IOList.Hidden
+			x.Agent += r.IOList.Agent
+			x.At += r.IOList.At
+			x.Kind += r.IOList.Kind
+			x.Range += r.IOList.Range
+			x.Tag += r.IOList.Tag
+			x.Full += r.IOList.Full
+		}
+		if len(sum) == 0 {
+			continue
+		}
+		fmt.Fprintf(w, "## I/O list: %s\n\nThe agent's io.yaml against the hidden list, rows matched by channel (`at:`), summed over the trials. A row is right when kind, range and tag all match.\n\n", t)
+		fmt.Fprint(w, "| | trials | no list | rows on the right channel | kind | range | tag | recall | precision |\n|---|---|---|---|---|---|---|---|---|\n")
+		for _, c := range conds {
+			x := sum[c]
+			if x == nil {
+				continue
+			}
+			fmt.Fprintf(w, "| %s | %d | %d | %s | %s | %s | %s | %s | %s |\n", c, trials[c], missing[c],
+				frac(x.At, x.Hidden), frac(x.Kind, x.At), frac(x.Range, x.At), frac(x.Tag, x.At),
+				pct(x.Full, x.Hidden), pct(x.Full, x.Agent))
+		}
+		fmt.Fprintln(w)
+	}
+}
+
+func bracket(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(ids, " ") + ")"
 }

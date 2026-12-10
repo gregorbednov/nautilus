@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/joyautomation/nautilus/devprofile"
 	"github.com/joyautomation/nautilus/internal/lsp"
 	"github.com/joyautomation/nautilus/internal/project"
 )
@@ -76,6 +77,8 @@ var agentsPrevious = map[string]string{
 	"26b563d51068d64cc392fc5c8b5deffed38ea440b9c4d8ef9604b86633651dc4": "intuitive labels, 2026-11-16",
 	"7853952eb79b350e6c2f45058c6daa75274d591a6c2ac250481db35dcad6b815": "#697, 2026-11-16",
 	"52a38d7987d10ec03b530d28cba5d2881a9b55a44e75deef24197a604cced6f6": "before the project-aware sections, #1076, 2026-11-20",
+	"fdf077fc6f8cc7e9e8d7b091787381f1591e0bf59dec15605c614762a98bc178": "before the unclear-spec section, 2026-12-06",
+	"a8a7d60db759cf3271f70ca7a29e25fb13477c12112e0573807c80ec8acef310": "unclear-spec section, first wording, 2026-12-06",
 }
 
 // agentsState is what a project's AGENTS.md is, as far as naut is concerned.
@@ -124,17 +127,24 @@ func embeddedText(name string) string {
 // carries: the AI reads AGENTS.md on every turn, so a project with no
 // screens does not pay for 180 lines about them. A kind the project does
 // not use gets a short stub that says how to get the full text.
-type agentsFeatures struct{ ST, LD, FBD, SFC, Screens bool }
+type agentsFeatures struct {
+	ST, LD, FBD, SFC, Screens, Devices, IO, Reqs bool
+	// Target is the deploy target the manifest names ("logix"), or "" for
+	// none. A target that refuses part of the language table gets a section
+	// before the table that says what it accepts (agents/target-<t>.md).
+	Target string
+}
 
 // agentsAll is every section: the text of a project with none of the
 // signs below (no program yet, so no way to know what it will use).
-var agentsAll = agentsFeatures{true, true, true, true, true}
+var agentsAll = agentsFeatures{ST: true, LD: true, FBD: true, SFC: true, Screens: true, Devices: true, IO: true, Reqs: true}
 
 // agentsFeaturesFor reads a project directory for the files each section is
 // about. A project with no program file at all gets every section.
 func agentsFeaturesFor(dir string) agentsFeatures {
 	var f agentsFeatures
 	root := os.DirFS(dir)
+	target := agentsTargetFor(root)
 	// The loader's own rules (project.scanScreens): no dot-directories,
 	// node_modules, build or dist, and no nested project (it has its own
 	// nautilus.yaml). Extensions are compared lower-cased, as the loader
@@ -166,14 +176,43 @@ func agentsFeaturesFor(dir string) agentsFeatures {
 			f.SFC = true
 		case strings.HasSuffix(n, ".mimic.json"):
 			f.Screens = true
+		case strings.HasSuffix(n, ".yaml") && strings.HasPrefix(p, devprofile.ProjectDir+"/"):
+			f.Devices = true
+		case n == "io.yaml":
+			f.IO = true
+		case n == "requirements.yaml":
+			f.Reqs = true
 		}
 		return nil
 	})
+	f.Target = target
 	if !f.ST && !f.LD && !f.FBD && !f.SFC {
-		return agentsAll
+		all := agentsAll
+		all.Target = target
+		return all
 	}
 	return f
 }
+
+// agentsTargetFor is the deploy target the project's manifest names, when
+// that target has guidance of its own. The manifest is the one place a
+// target is chosen, so the text and `naut check` (which holds the program
+// to the target) cannot disagree about it.
+func agentsTargetFor(root fs.FS) string {
+	m, err := project.ReadManifest(root, "")
+	if err != nil || m.Target == nil {
+		return ""
+	}
+	if m.Target.Logix != nil {
+		return "logix"
+	}
+	return ""
+}
+
+// agentsLanguageHeading starts the language table in templates/AGENTS.md.tmpl;
+// a target's section goes just above it, so the agent reads what its target
+// accepts before the table that says what to pick.
+const agentsLanguageHeading = "## Pick the language for new logic"
 
 // agentsStub is what a section the project does not use says in its place.
 func agentsStub(title, kind, doc string) string {
@@ -187,7 +226,13 @@ func agentsStub(title, kind, doc string) string {
 func agentsText(f agentsFeatures) string {
 	const docs = "https://nautilus.joyautomation.com"
 	var b strings.Builder
-	b.WriteString(strings.TrimRight(embeddedText("AGENTS.md.tmpl"), "\n"))
+	core := strings.TrimRight(embeddedText("AGENTS.md.tmpl"), "\n")
+	if f.Target != "" {
+		if at := strings.Index(core, agentsLanguageHeading); at >= 0 {
+			core = core[:at] + strings.TrimRight(embeddedText("agents/target-"+f.Target+".md"), "\n") + "\n\n" + core[at:]
+		}
+	}
+	b.WriteString(core)
 	for _, sec := range []struct {
 		on                bool
 		file, title, kind string
@@ -198,6 +243,10 @@ func agentsText(f agentsFeatures) string {
 		{f.FBD, "fbd.md", "Function Block Diagram (`.fbd`)", "function block diagram", docs + "/languages/function-block/"},
 		{f.SFC, "sfc.md", "Sequential Function Chart (`.sfc`)", "sequential function chart", docs + "/languages/sfc/"},
 		{f.Screens, "screens.md", "Operator screens", "operator screen (`*.mimic.json`; this section does not cover 3D scenes or a hand-built `hmi/` app)", docs + "/guides/operator-screens/"},
+		{f.Devices, "devices.md", "Field devices (`devices:` and `profiles/`)", "device profile in `profiles/`", "`naut devices help`"},
+		{f.IO, "io.md", "The I/O list (`io.yaml`)", "I/O list (`io.yaml`)", docs + "/guides/io-list/"},
+		{f.Reqs, "requirements.md", "Requirements (`requirements.yaml`)", "requirements file (`requirements.yaml`)",
+			"when a control narrative numbers its requirements (R1, R3.2), create `requirements.yaml`, name it in nautilus.yaml (`requirements: requirements.yaml`), and run `naut agents`."},
 	} {
 		b.WriteString("\n\n")
 		if sec.on {

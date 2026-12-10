@@ -290,6 +290,9 @@ func (p *Parser) parseFunctionBlock() (*FunctionBlockDecl, error) {
 	if err != nil {
 		return nil, fmt.Errorf("line %d: FUNCTION_BLOCK: expected a name, got %s", nameTok.Line, nameTok.describe())
 	}
+	if err := p.ooFunctionBlockHeaderErr(nameTok); err != nil {
+		return nil, err
+	}
 	fb := &FunctionBlockDecl{Name: nameTok.Literal, Pos: tokPos(startTok)}
 	for p.peek().Type != TokenEndFunctionBlock && p.peek().Type != TokenEOF {
 		switch {
@@ -480,7 +483,7 @@ func (p *Parser) parseVarDecl() (*VarDecl, error) {
 	var init Expression
 	if p.peek().Type == TokenAssign {
 		p.advance()
-		init, err = p.parseExpression()
+		init, err = p.parseInitial()
 		if err != nil {
 			return nil, fmt.Errorf("var decl initial: %w", err)
 		}
@@ -500,13 +503,13 @@ func (p *Parser) parseVarDecl() (*VarDecl, error) {
 	// flatten inline: all N decls end up in the surrounding block through
 	// successive calls. Since our contract is one-decl-per-call, we push
 	// the extra names onto a sibling mechanism: synthesize them as a
-	// peek-ahead in the parser is overkill. Pragmatic path: only the
-	// first name gets the initializer, subsequent names share the type;
-	// we return the first and stash the rest onto p.pending for the next
-	// parseVarDecl call.
+	// peek-ahead in the parser is overkill. Every name shares the type
+	// and the initializer (IEC 61131-3: `a, b : INT := 5` starts both at
+	// 5); we return the first and stash the rest onto p.pending for the
+	// next parseVarDecl call.
 	first := &VarDecl{Name: names[0], Datatype: typeExpr.String(), Type: typeExpr, Initial: init, Pos: firstPos}
 	for _, n := range names[1:] {
-		p.pending = append(p.pending, VarDecl{Name: n, Datatype: typeExpr.String(), Type: typeExpr, Pos: firstPos})
+		p.pending = append(p.pending, VarDecl{Name: n, Datatype: typeExpr.String(), Type: typeExpr, Initial: init, Pos: firstPos})
 	}
 	return first, nil
 }
@@ -526,6 +529,42 @@ func (p *Parser) drainPending() (*VarDecl, bool) {
 
 // ─── Type expressions ───────────────────────────────────────────────────────
 
+// parseInitial reads a declaration's initial value: an expression, or a
+// structured initialization `(Name := value, ...)` — told apart from a
+// parenthesized expression by its `Name :=` head.
+func (p *Parser) parseInitial() (Expression, error) {
+	if p.peek().Type == TokenLParen && p.peekAt(1).Type == TokenIdent && p.peekAt(2).Type == TokenAssign {
+		return p.parseStructInit()
+	}
+	return p.parseExpression()
+}
+
+func (p *Parser) parseStructInit() (*StructInit, error) {
+	open := p.advance() // (
+	si := &StructInit{Pos: tokPos(open)}
+	for {
+		name, err := p.expect(TokenIdent)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(TokenAssign); err != nil {
+			return nil, err
+		}
+		v, err := p.parseInitial()
+		if err != nil {
+			return nil, err
+		}
+		si.Fields = append(si.Fields, FieldInit{Name: name.Literal, Value: v, Pos: tokPos(name)})
+		if !p.match(TokenComma) || p.peek().Type == TokenRParen {
+			break // a trailing comma before ) is allowed
+		}
+	}
+	if _, err := p.expect(TokenRParen); err != nil {
+		return nil, err
+	}
+	return si, nil
+}
+
 func (p *Parser) parseTypeExpr() (TypeExpr, error) {
 	switch p.peek().Type {
 	case TokenArray:
@@ -534,6 +573,9 @@ func (p *Parser) parseTypeExpr() (TypeExpr, error) {
 		return p.parseStructType()
 	case TokenLParen:
 		return p.parseEnumType()
+	}
+	if err := p.ooTypeErr(); err != nil {
+		return nil, err
 	}
 	// A scalar or named type: consume a single identifier-like token.
 	tok := p.advance()
@@ -621,6 +663,20 @@ func (p *Parser) parseArrayType() (TypeExpr, error) {
 func (p *Parser) parseStructType() (TypeExpr, error) {
 	p.advance() // STRUCT
 	st := &StructType{}
+	// EXTENDS is contextual: only here is it a keyword, so a project that
+	// names a tag or member `extends` keeps working.
+	// A first member that is itself called extends (`extends : BOOL`) is a
+	// member: the keyword is an identifier followed by the base's name, not
+	// by a colon or comma.
+	if t, nx, after := p.peek(), p.peekAt(1), p.peekAt(2); t.Type == TokenIdent && strings.EqualFold(t.Literal, "EXTENDS") &&
+		nx.Type == TokenIdent && after.Type != TokenColon && after.Type != TokenComma {
+		p.advance()
+		base, err := p.expect(TokenIdent)
+		if err != nil {
+			return nil, fmt.Errorf("STRUCT EXTENDS needs the name of the struct it extends: %w", err)
+		}
+		st.Base, st.BasePos = base.Literal, tokPos(base)
+	}
 	for p.peek().Type != TokenEndStruct && p.peek().Type != TokenEOF {
 		field, err := p.parseVarDecl()
 		if err != nil {
@@ -678,6 +734,9 @@ func (p *Parser) parseStatement() (Statement, error) {
 		}
 		if p.atEndRegion() {
 			return nil, fmt.Errorf("line %d: END_REGION without a matching REGION", p.peek().Line)
+		}
+		if err := p.ooStatementErr(); err != nil {
+			return nil, err
 		}
 		return p.parseAssignOrCall()
 	case TokenCaret:
@@ -1271,7 +1330,7 @@ func (p *Parser) parsePrimary() (Expression, error) {
 	switch tok.Type {
 	case TokenNumber:
 		p.advance()
-		return &NumberLit{Value: tok.Literal, Base: 10, Pos: pos}, nil
+		return &NumberLit{Value: noUnderscores(tok.Literal), Base: 10, Pos: pos}, nil
 	case TokenBasedNumber:
 		p.advance()
 		base, digits := splitBasedLiteral(tok.Literal)
@@ -1332,6 +1391,9 @@ func (p *Parser) continuePostfix(expr Expression) (Expression, error) {
 	for {
 		switch p.peek().Type {
 		case TokenCaret:
+			if err := ooCaretErr(expr, p.peek()); err != nil {
+				return nil, err
+			}
 			return nil, derefErr(p.advance())
 		case TokenDot:
 			p.advance()
@@ -1340,7 +1402,7 @@ func (p *Parser) continuePostfix(expr Expression) (Expression, error) {
 			// is an integer; here it is a member whose name is a number.
 			if p.peek().Type == TokenNumber {
 				bitTok := p.advance()
-				expr = &MemberExpr{Object: expr, Member: bitTok.Literal, Pos: nodePos(expr), MemberPos: tokPos(bitTok)}
+				expr = &MemberExpr{Object: expr, Member: noUnderscores(bitTok.Literal), Pos: nodePos(expr), MemberPos: tokPos(bitTok)}
 				continue
 			}
 			// w.%X3, w.%B1, w.%W0, w.%D0: the IEC partial access (#222).
@@ -1460,8 +1522,12 @@ func splitBasedLiteral(lit string) (int, string) {
 	case "16":
 		base = 16
 	}
-	return base, lit[idx+1:]
+	return base, noUnderscores(lit[idx+1:])
 }
+
+// noUnderscores drops the IEC digit separators (16#FFFF_FFFF, 1_000):
+// NumberLit.Value holds the bare digits strconv parses.
+func noUnderscores(digits string) string { return strings.ReplaceAll(digits, "_", "") }
 
 // buildTypedLit converts a captured typed literal like "INT#42" or "BOOL#TRUE"
 // into an Expression. The inner payload is re-parsed as the narrowest literal
@@ -1508,10 +1574,7 @@ func buildTypedLit(raw string, pos Pos) Expression {
 	}
 
 	// Default: numeric literal. Detect real by presence of '.' or exponent.
-	if strings.ContainsAny(payload, ".eE") {
-		return &TypedLit{TypeName: typeName, Inner: &NumberLit{Value: payload, Base: 10, Pos: pos}, Pos: pos}
-	}
-	return &TypedLit{TypeName: typeName, Inner: &NumberLit{Value: payload, Base: 10, Pos: pos}, Pos: pos}
+	return &TypedLit{TypeName: typeName, Inner: &NumberLit{Value: noUnderscores(payload), Base: 10, Pos: pos}, Pos: pos}
 }
 
 // nodePos extracts the source position of an AST node, returning a zero

@@ -80,6 +80,11 @@ func unsigned64(t string) bool { return t == "ULINT" || t == "LWORD" }
 
 func isReal(t string) bool { return t == "REAL" || t == "LREAL" || t == tAnyReal }
 
+// isTime is a duration type. nautilus holds TIME and LTIME alike, as a
+// 64-bit count of milliseconds; TIA's TIME is a 32-bit count of
+// milliseconds and its LTIME a 64-bit count of nanoseconds (times.go).
+func isTime(t string) bool { return t == "TIME" || t == "LTIME" }
+
 // narrow is an integer type that must be widened to LINT inside wide
 // arithmetic.
 func narrow(t string) bool { return isInt(t) && t != "LINT" || isBits(t) && t != "LWORD" }
@@ -102,8 +107,31 @@ var instMembers = map[string]map[string]string{
 }
 
 // typ returns an expression's type class, or "" when the subset cannot
-// tell (the caller refuses where it matters).
+// tell (the caller refuses where it matters). An enumeration is its
+// integer type (enums.go); rawTyp keeps its name.
 func (pw *progWriter) typ(e st.Expression) string {
+	return pw.w.enumType(pw.rawTyp(e))
+}
+
+// rawTyp is typ with an enumeration named as declared (upper-cased),
+// a bare member included.
+func (pw *progWriter) rawTyp(e st.Expression) string {
+	t := pw.typ0(e)
+	if id, ok := e.(*st.IdentExpr); ok && t == "" {
+		names := pw.w.lib.enumMembers[strings.ToLower(id.Name)]
+		if len(names) == 1 {
+			return strings.ToUpper(names[0])
+		}
+		for _, n := range names {
+			if strings.EqualFold(n, pw.enumHint) {
+				return strings.ToUpper(n)
+			}
+		}
+	}
+	return t
+}
+
+func (pw *progWriter) typ0(e st.Expression) string {
 	switch e := e.(type) {
 	case *st.NumberLit:
 		if e.Base == 10 || e.Base == 0 {
@@ -125,31 +153,44 @@ func (pw *progWriter) typ(e st.Expression) string {
 			return l.typ
 		}
 		if g, ok := pw.w.globals[strings.ToLower(e.Name)]; ok {
-			return strings.ToUpper(strings.TrimSpace(g.Type))
+			return pw.w.canonArray(strings.ToUpper(strings.TrimSpace(g.Type)), nil)
 		}
 		if d, ok := pw.w.lib.constDecls[strings.ToLower(e.Name)]; ok {
 			return strings.ToUpper(strings.TrimSpace(d.Datatype))
 		}
 	case *st.MemberExpr:
-		ot := pw.typ(e.Object)
-		if _, ok := bitIndex(e.Member); ok && intOrBits(ot) {
-			return "BOOL"
+		if obj, w, _, ok := partOf(e); ok && intOrBits(pw.typ(obj)) {
+			return partType(w)
 		}
+		ot := pw.typ(e.Object)
 		if ms, ok := instMembers[ot]; ok {
 			return ms[strings.ToUpper(e.Member)]
 		}
 		// A pin or static of the project's block: its declared type.
 		if p := pw.w.userFB(ot); p != nil {
 			if pn, ok := p.pins()[strings.ToUpper(e.Member)]; ok {
-				return pn.typ
+				// An array pin's bounds as its block folds them.
+				return pw.w.canonArray(pn.typ, pw.w.localConsts(p.vbs))
 			}
 			return ""
 		}
 		// A struct's member: its declared type (#1299).
 		if sd := pw.w.structOf(pw.typ(e.Object)); sd != nil {
 			if f, ok := sd.fieldOf(e.Member); ok {
-				return strings.ToUpper(strings.TrimSpace(f.Datatype))
+				return pw.w.canonArray(strings.ToUpper(strings.TrimSpace(f.Datatype)), nil)
 			}
+		}
+	case *st.IndexExpr:
+		// An element: the array's element type, or the rest of the array
+		// for a partial index of more dimensions (arrays.go).
+		a, _ := pw.arrayOf(pw.rawTyp(e.Array))
+		if a == nil {
+			return ""
+		}
+		if n := len(e.Indices); n < len(a.dims) {
+			return a.typeString(n)
+		} else if n == len(a.dims) {
+			return strings.ToUpper(strings.TrimSpace(a.elem))
 		}
 	case *st.UnaryExpr:
 		t := pw.typ(e.Operand)
@@ -161,7 +202,10 @@ func (pw *progWriter) typ(e st.Expression) string {
 			// store cuts back to a width (lang/st lowerUnary).
 			return tWide
 		}
-		if isIntish(t) {
+		if _, _, lit := durationConst(e, "TIME"); lit {
+			return "TIME" // a negative literal: a constant, not arithmetic
+		}
+		if isIntish(t) || isTime(t) {
 			return tWide
 		}
 		return t
@@ -189,6 +233,11 @@ func (pw *progWriter) typ(e st.Expression) string {
 		if isReal(l) || isReal(r) {
 			return "REAL"
 		}
+		if isTime(l) || isTime(r) {
+			// TIME arithmetic is nautilus's 64-bit milliseconds: written
+			// as LINT arithmetic on them (times.go).
+			return tWide
+		}
 		if isIntish(l) && isIntish(r) {
 			if l == tAnyInt && r == tAnyInt {
 				return tAnyInt
@@ -208,6 +257,12 @@ func (pw *progWriter) typ(e st.Expression) string {
 			return "BOOL"
 		}
 		args, _ := pw.positional(e)
+		if _, ok := stringFuncs[name]; ok {
+			if name == "LEN" || name == "FIND" {
+				return "INT" // 0 … 254: TIA's Int holds every value
+			}
+			return "STRING"
+		}
 		if _, to, ok := strings.Cut(name, "_TO_"); ok {
 			return to
 		}
@@ -234,6 +289,22 @@ func (pw *progWriter) typ(e st.Expression) string {
 		if to, ok := strings.CutPrefix(name, "TO_"); ok {
 			return to
 		}
+		if name == "ABS" && len(args) == 1 {
+			// nautilus types ABS of an integer as computed (lang/ir
+			// builtins.go): ABS of an INT at -32768 is 32768, cut back
+			// only by its store, like integer arithmetic.
+			if t := pw.typ(args[0]); isIntish(t) || t == tWide {
+				return tWide
+			}
+		}
+		if name == "ATAN2" {
+			for _, a := range args {
+				if pw.typ(a) == "LREAL" {
+					return "LREAL"
+				}
+			}
+			return "REAL"
+		}
 		if mathFuncs[name] || name == "EXPT" {
 			if len(args) > 0 && pw.typ(args[0]) == "LREAL" {
 				return "LREAL"
@@ -254,10 +325,16 @@ func (pw *progWriter) typ(e st.Expression) string {
 // widest integer or real among them.
 func commonType(pw *progWriter, args []st.Expression) string {
 	best := ""
+	times := map[string]bool{}
 	for _, a := range args {
 		t := pw.typ(a)
+		if isTime(t) {
+			times[t] = true
+		}
 		switch {
-		case t == tWide:
+		case t == tWide, len(times) == 2:
+			// TIME beside LTIME: the two scales meet only as nautilus's
+			// milliseconds (times.go).
 			return tWide
 		case t == "LREAL":
 			best = "LREAL"
@@ -304,6 +381,8 @@ func zero(t string) (string, bool) {
 		return "0.0", true
 	case t == "TIME":
 		return "T#0ms", true
+	case t == "LTIME":
+		return "LT#0ms", true
 	}
 	return "", false
 }
@@ -321,36 +400,92 @@ func inRange(n int64, t string) bool {
 	return n >= 0 && n < int64(1)<<w.bits
 }
 
+// The CPU's duration ranges, in milliseconds: TIA's TIME is a 32-bit count
+// of milliseconds, its LTIME a 64-bit count of nanoseconds.
+const (
+	maxTimeMs  = 2147483647
+	maxLTimeMs = 9223372036854 // 9223372036854775807 ns, whole milliseconds
+)
+
 // timeLit prints a time literal for TIA's TIME, which is a 32-bit count of
-// milliseconds, or says why it cannot be written exactly: a sub-millisecond
-// unit (an LTIME literal such as LT#1500us lexes the same as a TIME one,
-// so this is also what refuses it) or a value beyond the 32-bit range.
+// milliseconds, or says why it cannot be written exactly: a spelling the
+// writer does not read exactly yet (a sub-millisecond unit, a fraction)
+// or a value beyond the CPU's TIME, which is a limit of the CPU.
 func timeLit(raw string) (string, string) {
+	return durationLit(raw, "T#", "TIME", maxTimeMs, "32-bit milliseconds, about 24.8 days either way; an LTIME holds it")
+}
+
+// ltimeLit prints a time literal for TIA's LTIME. nautilus's LTIME counts
+// milliseconds like its TIME, and TIA's LT# literal reads the same
+// spelling as the same duration, nanoseconds underneath.
+func ltimeLit(raw string) (string, string) {
+	return durationLit(raw, "LT#", "LTIME", maxLTimeMs, "64-bit nanoseconds, about 292 years either way")
+}
+
+// durationLit is timeLit and ltimeLit: raw (a leading - allowed) as a
+// literal with prefix, or why not.
+func durationLit(raw, prefix, typ string, max int64, holds string) (string, string) {
 	r := strings.TrimSpace(raw)
 	body := strings.TrimPrefix(r, "-")
-	for i := 0; i < len(body); {
-		j := i
-		for j < len(body) && body[j] >= '0' && body[j] <= '9' {
-			j++
-		}
-		k := j
-		for k < len(body) && (body[k] < '0' || body[k] > '9') {
-			k++
-		}
-		unit := strings.ToLower(strings.TrimRight(body[j:k], "_"))
-		switch {
-		case j == i:
-			return "", gapMessage(gapTime, "the time literal "+raw, "only whole d, h, m, s and ms are exact in TIA's TIME")
-		case unit == "d" || unit == "h" || unit == "m" || unit == "s" || unit == "ms":
-		default:
-			return "", gapMessage(gapTime, "the time literal "+raw, "only whole d, h, m, s and ms are exact in TIA's TIME, which counts milliseconds (an LTIME literal reads the same)")
-		}
-		i = k
+	ms, err := st.ParseTime(body)
+	if err != nil {
+		return "", err.Error()
 	}
-	if ms := int64(st.ParseTimeMs(body)); ms > 2147483647 {
-		return "", gapMessage(gapTime, "the time literal "+raw, "it is beyond TIA's TIME range (about 24.8 days)")
+	if strings.HasPrefix(r, "-") {
+		ms = -ms
 	}
-	return "T#" + r, ""
+	min := -max // LTIME: whole milliseconds of nanoseconds, either way
+	if typ == "TIME" {
+		min = -max - 1 // a DINT's least value
+	}
+	if ms > max || ms < min {
+		return "", fmt.Sprintf("the time literal %s is beyond the CPU's %s (%s)", raw, typ, holds)
+	}
+	// Written in whole d, h, m, s and ms, each below the next unit, which
+	// TIA reads exactly: T#1.5s is T#1s500ms, T#1h90m is T#2h30m,
+	// T#2000ms is T#2s, T#2000us is T#2ms.
+	return prefix + strings.TrimPrefix(ir.FormatDuration(ms), "T#"), ""
+}
+
+// durationConst prints a constant duration (a time literal, or a negated
+// one) for a TIME or an LTIME, or says why the CPU cannot hold it; ok is
+// false when e is not one.
+func durationConst(e st.Expression, tt string) (lit, why string, ok bool) {
+	neg := false
+	if u, isU := e.(*st.UnaryExpr); isU && u.Op == "-" {
+		neg, e = true, u.Operand
+	}
+	if tl, isTL := e.(*st.TypedLit); isTL && isTime(strings.ToUpper(tl.TypeName)) {
+		e = tl.Inner
+	}
+	tl, isT := e.(*st.TimeLit)
+	if !isT {
+		return "", "", false
+	}
+	raw := tl.Raw
+	if neg {
+		raw = "-" + raw
+	}
+	if tt == "LTIME" {
+		lit, why = ltimeLit(raw)
+	} else {
+		lit, why = timeLit(raw)
+	}
+	return lit, why, true
+}
+
+// timeMs is a time literal's milliseconds, or why the writer does not
+// read the spelling exactly yet.
+func timeMs(raw string) (int64, string) {
+	if _, why := ltimeLit(raw); why != "" {
+		return 0, why
+	}
+	r := strings.TrimSpace(raw)
+	ms := st.ParseTimeMs(strings.TrimPrefix(r, "-"))
+	if strings.HasPrefix(r, "-") {
+		ms = -ms
+	}
+	return ms, ""
 }
 
 // holds reports whether every value of integer type from is a value of

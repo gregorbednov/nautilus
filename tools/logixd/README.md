@@ -60,15 +60,27 @@ machine. From a clone:
 
 ```powershell
 cd tools\logixd
-.\install.ps1                                   # loopback, port 8188
-.\install.ps1 -Listen 0.0.0.0 -Port 8188        # reachable from your workstation
+.\install.ps1 -CommAllow 'AB_ETHIP-1\10.0.0.5'          # loopback, port 8188
+.\install.ps1 -Listen 0.0.0.0 -Port 8188 -CommAllow 'AB_ETHIP-1\10.0.0.5'  # reachable from your workstation
 .\install.ps1 -Uninstall
 ```
+
+`-CommAllow` names the controllers (comm paths, comma-separated) the agent may
+reach. Without it the agent reads from any controller but refuses every
+controller write: downloads, mode changes, online edits, online tag writes.
 
 It runs preflight, builds, mints a token, registers the scheduled task, adds
 a firewall rule if it is not on loopback, then starts the agent and prints
 the licensing probe gate by gate. Re-running it is an upgrade: the old agent
 is stopped first.
+
+It also sets **service recovery on `LdSdkService`**: restart after 5 s, twice,
+then nothing; the count resets after a day. The SDK service ships without it,
+and it can die on its own (an unhandled exception in its keep-alive cleanup,
+#1759), which leaves every call failing until someone starts it. Windows
+counts failures until a full day passes without one. On a machine where the
+service already failed twice that day, the next failure is past both restarts:
+`Start-Service LdSdkService` by hand.
 
 Two things it will not let you get wrong:
 
@@ -147,7 +159,7 @@ $env:LOGIXD_COMM_ALLOW = "backplane\0,AB_ETHIP-1\10.0.0.5\Backplane\0"
 | `LOGIXD_ADDR` | `http://127.0.0.1:8188` | Bind address. |
 | `LOGIXD_TOKEN` | — | Bearer token. **Binding a non-loopback address without one is refused at startup.** |
 | `LOGIXD_WORKDIR` | `C:\logixd-work` | Every path in the API is relative to this, and escaping it is rejected. |
-| `LOGIXD_COMM_ALLOW` | empty (any) | Comma-separated comm paths a caller may target. Agent-side config, never a request parameter. |
+| `LOGIXD_COMM_ALLOW` | empty | Comma-separated comm paths this agent may reach. Agent-side config, never a request parameter. Checked against the path a caller sets **and** the path stored in the opened project, before every controller call. Empty: reads reach any controller, and controller **writes are refused** (on any bind) until it is set. |
 | `LOGIXD_IDLE_MINUTES` | `30` | Idle sessions are closed; a leaked one pins a project server-side. |
 
 ### Gotcha: it must survive the shell that started it
@@ -183,7 +195,7 @@ C:\dotnet10\dotnet.exe C:\logixd-bin\logixd.dll probe     # no port bound; exits
 or from anywhere:
 
 ```bash
-naut logix probe --agent http://host:8188 --token ...
+naut logix probe --agent http://host:8188 --token-file logixd.token
 ```
 
 A probe **always answers 200** — "the SDK is unusable" is the answer you
@@ -216,13 +228,48 @@ Everything answers the same envelope:
 `fatal` is the SDK's own distinction, and callers act on it:
 `OperationFailed` means the request or the controller's state was wrong and
 you can fix it; `OperationNotPerformed` means the SDK or the channel broke
-and the session is dead.
+and the session is dead. `chain` lists the exception and its causes,
+outermost first.
+
+The class alone does not settle it (#1759). The Logix Designer SDK service
+(`LdSdkService`, process `LdSdkServer.exe`) can die under a call, and the SDK
+then reports even a crash as `OperationFailed` ("The request was aborted.").
+So before the class decides, logixd checks the service and the channel. Both
+answers below are `fatal: true`, and a caller treats a write that gets one as
+**in doubt**:
+
+| kind | status | when |
+|---|---|---|
+| `sdk_service_stopped` | 503 | `LdSdkServer` is not running, or a process that held the session's project is gone (it died and came back). logixd looks again 1.5 s after a broken call, because a killed server is still listed for a moment. |
+| `sdk_aborted` | 502 | the service still runs, but the call's channel broke: a transport exception anywhere in the chain, by its class or one it derives from (gRPC, HTTP, socket, I/O but not a missing file, timeout), or the words for that, case ignored ("The request was aborted", "Could not reach LdSdkService", "Unable to complete connection to LdSdkService", "Error reading next message", "The response ended prematurely", gRPC status texts). |
+
+A **controller write** (a mode change, a download, an online import) is
+judged by where it failed, not by its class: whatever escapes one is
+`ControllerWriteFault`, and logixd asks about the service twice (1.5 s
+apart) whatever the failure says, because a crash can surface in words no
+list knows. Only the SDK's refusal classes keep their kind in a write:
+`OperationFailed` stays `operation_failed` (non-fatal), and
+`OperationNotPerformed` stays fatal. Anything else thrown inside a write is
+`internal`, fatal: an `ObjectDisposedException`, `InvalidOperationException`
+or `FileNotFoundException` from the SDK is never read as logixd's own
+`conflict`, `not_found` or `bad_request`.
+
+What stays non-fatal is a bare `OperationFailed` the SDK raises from the
+controller's or the project's answer while the service runs. Measured on
+Echo: `RxE_INVALID_START_STATE` (a plain download to a controller in Run) and
+`RxCL_E_CHANGE_LOG_HAS_WRAPPED` (going online to a project whose change log no
+longer matches the controller's). Each refuses the call before it starts.
+logixd never restarts the service; `/v1/health` reports `sdkService`
+(`running`, `stopped`, `unknown`) and `sdkServiceRestarts`, the times it saw
+a new `LdSdkServer` since it started.
 
 | Method | Path | |
 |---|---|---|
-| GET | `/v1/health` | version, SDK client version, open sessions |
+| GET | `/v1/health` | version, SDK client version, open sessions, the SDK service's state |
 | GET | `/v1/probe` | the licensing gates |
 | GET | `/v1/linx-config` | the raw FactoryTalk Linx configuration — parsed into comm paths in Go (`logix/logixd/linx.go`), because the agent runs on the machine hardest to test on |
+| POST | `/v1/list-identity` | `{"address":"10.0.0.5"}`: one unicast ListIdentity (TCP 44818, 2 s, reply capped at 512 bytes, 4 in flight) and the raw reply, parsed in Go (`logix/logixd/identity.go`). Only an address that is the first hop of a `LOGIXD_COMM_ALLOW` path or, with no list, one FT Linx saved; anything else is 403 (`Identity.cs`) |
+| POST | `/v1/route-identity` | `{"commPath":"AB_ETH-1\\10.0.0.5\\Backplane\\2"}`: the identity of the controller at the END of a routed path (#1762): RegisterSession at the first hop, one Unconnected Send carrying Get_Attributes_All on Identity 1 (nothing else, whatever the request), UnRegisterSession; same timeout, cap and slots as list-identity. Raw SendRRData reply, parsed in Go. With a `LOGIXD_COMM_ALLOW` the whole path must be in it; with none, its first hop and every `A\<ip>` hop must be addresses FT Linx saved. Hops: `Backplane\<slot>` and `A\<IPv4>`, 1 to 4; anything else is 403 |
 | GET/PUT/DELETE | `/v1/files/{path}` | the work-directory sandbox |
 | GET | `/v1/files`, `/v1/workdir` | listing, root |
 | POST/GET/DELETE | `/v1/sessions[/{id}]` | open, list, close a project |
@@ -245,11 +292,15 @@ and the session is dead.
 `import-rungs` and `partial-import-with-target` take an `onlineOption`:
 
 - `LeaveEdits` — leave the change as pending offline edits (test)
-- `AcceptEdits` — accept and send it down to the controller
+- `AcceptEdits` — accept and send it down to the controller, **without
+  assembling**. Accepted edits then lock the program: every later online
+  import fails with `XMLSrv_E_PIE_CONTROLLER_EDITS_EXIST_FOR_PROGRAM`, and
+  the SDK cannot assemble or cancel them (Studio or a download can).
+  nautilus never sends it (`naut logix push --accept` is refused, #1645).
 - `FinalizeEdits` — accept, send down, and assemble if the controller is in Run
 
 It is **ignored for an offline import**, which is why `naut logix push`
-refuses `--accept`/`--finalize` without a `--comm-path`: otherwise the
+refuses `--finalize` without a `--comm-path`: otherwise the
 option is silently dropped and the command reports success over a change
 that never landed.
 
@@ -257,12 +308,39 @@ that never landed.
 
 - Loopback by default; a routable bind **requires** a token.
 - `LOGIXD_COMM_ALLOW` is held here, not passed in — a pipeline cannot name
-  a controller the operator has not blessed.
+  a controller the operator has not blessed. It is checked against the comm
+  path stored in the project too (#1639): an ACD uploaded from another
+  controller keeps that controller's path, and `/online`, `/mode`,
+  `/download`, the online imports and online tag access refuse it (403
+  `forbidden`) before the SDK is called. With an empty list the agent
+  refuses controller writes on any bind, loopback included (a loopback
+  agent is often reached through an ssh tunnel), naming the variable to set
+  (`install.ps1 -CommAllow`). A set-but-empty list (`","`) and Kestrel
+  endpoint configuration are refused at startup. Whether a token is
+  required still depends on the bind: any URL in `LOGIXD_ADDR` that is not
+  `localhost` or a loopback IP is routable.
+  Not covered: opening an **ACD** (any endpoint that opens one, `/convert`
+  included) makes the SDK send one CIP ListIdentity datagram (UDP 44818) to
+  the controller in its stored comm path, before logixd can read that path.
+  It reads nothing and writes nothing; opening an L5X sends nothing
+  (measured on Echo, #1639).
 - The file sandbox compares the *fully resolved* path against the root, so
   traversal and absolute paths are rejected rather than string-matched.
 - `download` never changes the controller mode unless explicitly asked
   (`ensureProgramMode`), because the SDK will happily try and fail, and
   because nobody should stop a line by omission.
+- A controller write, once started (`download` with its mode change,
+  `POST /mode`, the two online imports), runs to its end on
+  `CancellationToken.None`, never the request's token: a caller that goes
+  away mid-write does not stop it half-way (#1409). The agent logs
+  `controller write ... started` / `finished` / `failed`; the caller
+  learns the outcome by uploading. Waiting for the session stays
+  cancellable, since nothing is written yet. Closing a session (`DELETE`,
+  the idle reaper) waits for the operation in flight: disposing the
+  project under a download breaks it half-way. A graceful agent stop waits
+  too, within the host's shutdown limit (untested); a killed agent does
+  not. A write the SDK never returns from holds its session until the
+  agent is restarted.
 
 None of that makes this safe to expose to a plant network. It is an agent
 for a trusted host on a trusted link.
@@ -270,6 +348,10 @@ for a trusted host on a trusted link.
 ## Tests
 
 - `logix/logixd/client_test.go` — the Go client, against a fake agent.
+- `tools/logixd.Tests` — the allowlist (`CommGuard.cs`) and a scan of
+  `Program.cs` that fails when an endpoint reaches a controller without
+  asking it, or an SDK call is unclassified. Needs no Rockwell software:
+  `dotnet test tools/logixd.Tests` (CI job `logixd-guard`).
 - `logix/logixd/integration_test.go` — against a real one:
   - `TestAgent*` needs **no licence** and must pass wherever `logixd` runs.
   - `TestSDK*` asks the probe first and **skips** with the failing gate

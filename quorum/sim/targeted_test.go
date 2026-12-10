@@ -123,3 +123,62 @@ func TestTargetedOneWayLeaderSkewed(t *testing.T) {
 	}
 	t.Fatal("B never led")
 }
+
+// A campaign asked again (#710, the lost switchover campaign) still lets
+// the reachable controller win. A can send but never hear, from its
+// start: its campaign reaches both voters and is asked again every
+// lease/8 up to seven eighths of a lease, each ask keeping their promise
+// to A a lease from then. A backs off two leases from its LAST ask, not
+// its first send, so B gets a lease of silence after those promises run
+// out and leads; A sends nothing in that back-off. Every phase of B's
+// start across a lease, a dozen seeds each. A's first campaign is at 2 s
+// (its restart wait); its last ask, three quarters of a lease later by
+// 3.5 s, keeps the voters promised to 5.5 s, and B leads by 6.5 s.
+func TestTargetedDeafCandidateReasksAndStillLoses(t *testing.T) {
+	for seed := uint64(1); seed <= 12; seed++ {
+		for k := range 4 {
+			bStart := time.Duration(k) * lease / 4
+			rec := Run(Options{Seed: seed, Delay: ms, Jitter: ms, Fsync: ms, Until: 12 * sec,
+				Start: [3]time.Duration{0, bStart, 0},
+				Faults: []Fault{
+					{Kind: Cut, At: 0, From: B, To: A},
+					{Kind: Cut, At: 0, From: W, To: A},
+				}})
+			clean(t, rec, Checks{MaxTakeovers: -1})
+			var took time.Duration
+			for _, iv := range rec.Gates() {
+				if iv.Node == A {
+					t.Fatalf("seed %d, B at %v: A led though it hears nobody: %+v", seed, bStart, iv)
+				}
+				if iv.Node == B && took == 0 {
+					took = iv.From
+				}
+			}
+			if took == 0 || took > 6500*ms {
+				t.Errorf("seed %d, B at %v: B led at %v, want by 6.5 s", seed, bStart, took)
+			}
+			// A's asks of its first campaign, and its silence after.
+			var first, last time.Duration = -1, -1
+			for _, r := range rec.Requests {
+				if r.From != A {
+					continue
+				}
+				if first < 0 {
+					first = r.At
+				}
+				if r.Term == rec.Requests[0].Term && last < r.At && r.At < first+lease {
+					last = r.At
+				}
+			}
+			for _, r := range rec.Requests {
+				if r.From == A && r.At > last && r.At < last+2*lease {
+					t.Errorf("seed %d, B at %v: A sent term %d at %v, inside its back-off from its last ask at %v", seed, bStart, r.Term, r.At, last)
+					break
+				}
+			}
+			if last < first+lease*3/4 {
+				t.Errorf("seed %d, B at %v: A asked its campaign again only until %v (first %v), want three quarters of a lease on (the last ask, whose wait ends at seven eighths)", seed, bStart, last, first)
+			}
+		}
+	}
+}

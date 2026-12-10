@@ -40,17 +40,30 @@ jobs:
   changes:
     name: Changes — full suite or light
     runs-on: ubuntu-latest
+    # A push to main asks the API whether its tree was already proven by the
+    # PR's own full run (main-skip.sh): caches, the PR lookup and statuses.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      statuses: read
     outputs:
       full: ${{ steps.scope.outputs.full }}
       examples: ${{ steps.scope.outputs.examples }}
       hmibuild: ${{ steps.scope.outputs.hmibuild }}
       lessons: ${{ steps.scope.outputs.lessons }}
       extension: ${{ steps.scope.outputs.extension }}
+      # The runtime image's inputs changed (ci-scope.sh `image`, #1581).
+      image: ${{ steps.scope.outputs.image }}
       # The CLI-discovery e2e's OS legs: all three when what it reads or its
       # own definition changed (e2e-all); Linux only otherwise (it
       # drives a naut built from the PR, so a Go change still runs it,
       # without the macOS/Windows queues).
-      e2e-os: ${{ steps.scope.outputs.e2e-all != 'false' && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]' }}
+      e2e-os: ${{ steps.scope.outputs.e2e-all != 'false' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]' }}
+      # macOS is its own, informational job (vscode-iec-e2e-macos): hosted
+      # macOS capacity cancelled that leg on 14 of 37 failed main runs
+      # (12-02), and a cancelled need fails ci-ok.
+      e2e-macos: ${{ steps.scope.outputs.e2e-all != 'false' }}
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 2} # a PR's merge commit: HEAD^1 is the base
@@ -67,21 +80,52 @@ jobs:
       # (website-only) PR runs it too; the real-Chrome one is in the playground job.
       - name: the error reporter's scrubber passes its own test
         run: node --test website/src/errors/scrub.test.mjs
+      # GlitchTip → GitHub issues (#1600 L1): what a public issue may carry,
+      # and one issue per GlitchTip issue however often it runs.
+      - name: the GlitchTip issue sync passes its own test
+        run: node --test tools/glitchtip-sync/sync.test.mjs
+      - name: bump-commit.sh (publish.yml pins to the commit that set a version) passes its own test
+        run: .github/scripts/bump-commit.test.sh
       - name: the rig-test list is sound (naut-rig-tests.txt)
         run: .github/scripts/naut-rig.test.sh
       - name: merge-cover passes its own table test
         run: .github/scripts/merge-cover.test.sh
       - name: wasm-budget passes its own table test
         run: .github/scripts/wasm-budget.test.sh
+      - name: the flaky-test list is sound (flaky-tests.txt)
+        run: .github/scripts/flaky.test.sh
+      - name: macos-e2e-nightly's rolling-issue script passes its own table test
+        run: .github/scripts/macos-e2e-issue.test.sh
+      - name: main-skip (a main push whose tree was already green) passes its own table test
+        run: .github/scripts/main-skip.test.sh
+      # A push to main whose tree is exactly the tree its PR's full run proved
+      # green (ci-ok records it as the `ci-tree` status) runs the light scope
+      # instead of the whole suite: ~half of main runs, since a PR up to date
+      # with main merges to the tree it tested. Anything else (main moved, no
+      # full green run, the day's first push, any API error) runs everything.
+      - name: tree already proven green in its PR?
+        id: verified
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          out=$(TREE=$(git rev-parse HEAD^{tree}) TODAY=$(date -u +%F) .github/scripts/main-skip.sh) || out="skip=false"
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
+          { echo "### Main-skip"; echo; sed -n 's/^why=//p' <<<"$out"; } >> "$GITHUB_STEP_SUMMARY"
       - name: scope
         id: scope
         env:
           EVENT: ${{ github.event_name }}
+          VERIFIED: ${{ steps.verified.outputs.skip }}
         shell: bash
         run: |
           set -euo pipefail
           out=
-          if [ "$EVENT" = pull_request ] && changed=$(git diff --name-only HEAD^1 HEAD); then
+          if [ "$EVENT" = push ] && [ "$VERIFIED" = true ]; then
+            out=$(.github/scripts/ci-scope.sh --verified) || out=
+          elif [ "$EVENT" = pull_request ] && changed=$(git diff --name-only HEAD^1 HEAD); then
             printf '%s\n' "$changed"
             # The base's ci.yml, for e2e-all's comparison (none: it counts
             # as changed).
@@ -150,7 +194,10 @@ jobs:
           [ -n "$rig" ] || { echo "::error::naut-rig.sh gave no regex"; exit 1; }
           # quorum/node runs in the next step, alone (#1120).
           pkgs=$(go list ./... | grep -vx 'github.com/joyautomation/nautilus/quorum/node')
-          go test -json -count=1 -coverprofile=evidence/cover.out -skip "^TestReleaseTargetsBuildWithoutCgo\$|$rig" $pkgs | tee evidence/go-test.json | go run ./tools/evidence cat
+          # Quarantined flakes (.github/flaky-tests.txt, #1569) run in the
+          # Flaky tests job instead, not here.
+          flaky=$(.github/scripts/flaky.sh skip)
+          go test -json -count=1 -coverprofile=evidence/cover.out -skip "^TestReleaseTargetsBuildWithoutCgo\$|$rig|$flaky" $pkgs | tee evidence/go-test.json | go run ./tools/evidence cat
       # quorum/node on its own, after the rest, as in the race job (#1120):
       # its loopback elections on 500 ms leases lost leases to a runner
       # starved by every other package at once. Its results and coverage
@@ -185,7 +232,9 @@ jobs:
           # the package directory: the harness's source path is relative.
           go test -c -o "$RUNNER_TEMP/rtc.test" ./rt/plcnext-io/ctest
           sudo setcap cap_sys_nice+ep "$RUNNER_TEMP/rtc.test"
-          (cd rt/plcnext-io/ctest && "$RUNNER_TEMP/rtc.test" -test.run '^TestRTGuard' -test.v -test.count=1)
+          # Kept as runtime evidence (RT-029): the plain go test above skips it.
+          mkdir -p "$PWD/evidence"
+          (cd rt/plcnext-io/ctest && go tool test2json -p github.com/joyautomation/nautilus/rt/plcnext-io/ctest "$RUNNER_TEMP/rtc.test" -test.run '^TestRTGuard' -test.v -test.count=1) | tee evidence/rt-guard-shim.json | go run ./tools/evidence cat
       - run: go build ./...
       # The browser playground (playground/, cmd/naut-wasm): GOOS=js swaps
       # internal/project's drivers for simulated ones, so a change that
@@ -203,7 +252,9 @@ jobs:
       # Its own tests run under Node (the runner has it): a controller's
       # streams end when naut run replaces it or naut stop stops it.
       - name: playground wasm tests
-        run: GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/naut-wasm ./cmd/naut-wasm-hmi
+        run: |
+          mkdir -p evidence
+          GOOS=js GOARCH=wasm go test -json -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/naut-wasm ./cmd/naut-wasm-hmi | tee evidence/wasm-test.json | go run ./tools/evidence cat
       # Every benchmark once, so one that no longer compiles its own program
       # fails here rather than when someone next profiles (#612). The test
       # step above has already built the packages, so this adds little (15-35 s
@@ -357,11 +408,23 @@ jobs:
       - name: naut test -json (runtime evidence)
         if: env.FULL == 'true'
         run: |
+          # A failing test is reported as evidence, not here (the suites run
+          # in their own steps). A project that does not compile gives no
+          # events at all: that is an error, or its claims would just read
+          # "missing" (#1461: the division conformance project).
+          broken=0
           while IFS= read -r -d '' m; do
             root=$(dirname "$m")
             ls "$root"/*_test.yaml >/dev/null 2>&1 || continue
-            "$RUNNER_TEMP/naut" test -json "$root" | jq -c --arg root "$root" '. + {root: $root}' >> evidence/naut-tests.ndjson || true
+            "$RUNNER_TEMP/naut" test -json "$root" > "$RUNNER_TEMP/naut-events.json" 2> "$RUNNER_TEMP/naut-stderr.txt" || true
+            if [ ! -s "$RUNNER_TEMP/naut-events.json" ]; then
+              echo "::error::naut test produced no results for $root: $(head -c 300 "$RUNNER_TEMP/naut-stderr.txt")"
+              broken=1
+              continue
+            fi
+            jq -c --arg root "$root" '. + {root: $root}' < "$RUNNER_TEMP/naut-events.json" >> evidence/naut-tests.ndjson
           done < <(find examples testdata/projects logix/writer/testdata/conformance -name nautilus.yaml -print0 | sort -z)
+          exit $broken
       - name: Keep the results as runtime evidence
         if: env.FULL == 'true'
         uses: actions/upload-artifact@v4
@@ -410,6 +473,21 @@ jobs:
         env:
           NAUTILUS_REQUIRE_TIAD: '1'
         run: TIAD_FAKE_BIN="$PWD/tools/tiad/out/tiad-fake.exe" go test -count=1 -v -run 'CSharpAgent' ./cmd/naut/
+  # logixd's comm-path allowlist (#1639): CommGuard.cs, and a scan of
+  # Program.cs that fails when an endpoint reaches a controller without
+  # asking it. Needs no Rockwell software; the agent itself builds only
+  # beside the Logix Designer SDK (logix.yml, self-hosted, opt-in).
+  logixd-guard:
+    needs: changes
+    if: needs.changes.outputs.full != 'false'
+    name: logixd — comm-path allowlist (no SDK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: {dotnet-version: '10.0.x'}
+      - name: dotnet test tools/logixd.Tests
+        run: dotnet test tools/logixd.Tests
   # The race detector over the module (#752): a data race in runtime (#870)
   # went unnoticed because no job ran -race on it. Every package runs here
   # except the three slowest under -race (about 680 s of the module's 1300 s
@@ -422,8 +500,19 @@ jobs:
   go-race:
     needs: changes
     if: needs.changes.outputs.full != 'false'
-    name: Go — race detector
+    name: Go — race detector (${{ matrix.group }})
     runs-on: ubuntu-latest
+    # Four shards on four hosted runners, in parallel (was one job at ~15
+    # min p50, 12 of them one step). sim: quorum/sim alone (CPU-bound under
+    # -race: beside project + hmibuild it hit the 10 min package timeout);
+    # heavy: internal/project + internal/hmibuild; rest: every other
+    # package; node: quorum/node on its own runner, as before (#1120).
+    # .github/scripts/race-shard.sh holds the split; a new package lands in
+    # rest, so nothing is left out (race-shard.test.sh checks it).
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [sim, heavy, rest, node]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -440,26 +529,19 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: go-race-${{ runner.os }}-${{ steps.key.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.key.outputs.day }}
+          key: go-race-${{ matrix.group }}-${{ runner.os }}-${{ steps.key.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.key.outputs.day }}
           restore-keys: |
-            go-race-${{ runner.os }}-${{ steps.key.outputs.go }}-${{ hashFiles('go.sum') }}-
+            go-race-${{ matrix.group }}-${{ runner.os }}-${{ steps.key.outputs.go }}-${{ hashFiles('go.sum') }}-
+            go-race-${{ matrix.group }}-${{ runner.os }}-${{ steps.key.outputs.go }}-
             go-race-${{ runner.os }}-${{ steps.key.outputs.go }}-
-      - name: go test -race (every package but opcua, opcua/server, cmd/naut, quorum/node)
+      - name: the race shards hold every package exactly once
+        run: .github/scripts/race-shard.sh check
+      - name: go test -race (${{ matrix.group }})
         run: |
-          pkgs=$(go list ./... | grep -vxE 'github.com/joyautomation/nautilus/(opcua|opcua/server|cmd/naut|quorum/node)')
-          go test -race -count=1 $pkgs
-      # quorum/node on its own, after the rest (#1120): its loopback tests
-      # run real elections on 500 ms leases, and beside quorum/sim,
-      # hmibuild and project (minutes of CPU each under -race) the runner
-      # stalled the whole test process for 130-400 ms at a time. Both the
-      # peer and the witness timed out in the same window and a leader lost
-      # its lease: 35 of 57 failed race runs in 36 hours, over about 25
-      # tests. Alone it costs about a minute more and gets the four cores
-      # to itself. It runs even when the step above failed, so one red run
-      # shows both.
-      - name: go test -race quorum/node (alone)
-        if: ${{ !cancelled() }}
-        run: go test -race -count=1 ./quorum/node/
+          # Quarantined flakes (.github/flaky-tests.txt) run in the Flaky tests job.
+          pkgs=$(.github/scripts/race-shard.sh ${{ matrix.group }})
+          [ -n "$pkgs" ] || { echo "::error::race-shard.sh gave no packages"; exit 1; }
+          go test -race -count=1 -timeout 20m -skip "$(.github/scripts/flaky.sh skip)" $pkgs
       - name: Save the Go build cache (main, once a day)
         if: always() && steps.gocache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/cache/save@v4
@@ -467,7 +549,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: go-race-${{ runner.os }}-${{ steps.key.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.key.outputs.day }}
+          key: go-race-${{ matrix.group }}-${{ runner.os }}-${{ steps.key.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.key.outputs.day }}
   # The release build's promise (macOS, Linux and Windows, amd64 and arm64,
   # Linux ARMv7, CGO off): seven cross-compiles of the CLI, about 4 minutes.
   # Its own job so it runs beside go test, not inside it; the go job skips it.
@@ -533,9 +615,15 @@ jobs:
   go-naut-rig:
     needs: changes
     if: needs.changes.outputs.full != 'false'
-    name: Go — naut rig tests (redundancy pairs and clones)
+    name: Go — naut rig tests (redundancy pairs and clones, shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # Two shards of the list on two hosted runners, in parallel: the job was
+    # the CI long pole at ~700 s (each shard ~350 s). Round-robin by list order.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -567,9 +655,17 @@ jobs:
           for n in $(.github/scripts/naut-rig.sh names); do
             grep -qx "$n" "$RUNNER_TEMP/all-tests.txt" || { echo "::error::naut-rig-tests.txt lists $n, which is not a test in cmd/naut"; exit 1; }
           done
-          rig=$(.github/scripts/naut-rig.sh regex)
+          rig=$(.github/scripts/naut-rig.sh regex ${{ matrix.shard }} 2)
           [ -n "$rig" ] || { echo "::error::naut-rig.sh gave no regex"; exit 1; }
-          go test -json -count=1 -timeout 20m -coverprofile=evidence/cover.out -run "$rig" ./cmd/naut | tee evidence/go-test.json | go run ./tools/evidence cat
+          go test -json -count=1 -timeout 20m -coverprofile=evidence/cover.out -run "$rig" -skip "$(.github/scripts/flaky.sh skip)" ./cmd/naut | tee evidence/go-test.json | go run ./tools/evidence cat
+      # #1455 PR 2b-1.9: a pair on loopback, wired as naut run wires it,
+      # through a committed compaction (about 10 s), in shard 1. The
+      # oplogtest tag adds the seam that sets a keep-rules version and
+      # short timings, so it runs apart from the list above; a release build
+      # never has it (TestTheCompactionSeamIsNotInAReleaseBuild).
+      - name: go test -tags oplogtest (a pair through a log compaction)
+        if: matrix.shard == 1
+        run: go test -count=1 -tags oplogtest -run '^TestPairCompaction' ./cmd/naut/
       - name: Save the Go build cache (main, once a day)
         if: always() && steps.gocache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/cache/save@v4
@@ -581,7 +677,7 @@ jobs:
       - name: Keep the results as runtime evidence
         uses: actions/upload-artifact@v4
         with:
-          name: evidence-go-naut-rig
+          name: evidence-go-naut-rig-${{ matrix.shard }}
           path: evidence/
           retention-days: 14
 
@@ -701,6 +797,38 @@ jobs:
           path: evidence/
           retention-days: 14
 
+  # The kit's own unit tests (hmi/tests: the config walker over the real
+  # manifest schema, the palette contrast, the mimic and alarm logic). No
+  # other job ran `npm test` here, so a schema change (#1399's oneOf) turned
+  # two of them red on main unseen.
+  hmi-kit:
+    name: HMI kit — unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - run: npm ci
+        working-directory: hmi
+      # Types: svelte-check over the kit and its tests (CONTRIBUTING.md's
+      # hmi check). npm test alone runs the tests without type-checking them.
+      - run: npm run check
+        working-directory: hmi
+      # The output is kept as runtime evidence: claims cite kit tests as
+      # `npm hmi <describe> / <it>` (docs/claims/README.md).
+      - name: npm test
+        shell: bash
+        run: |
+          mkdir -p ../evidence
+          npm test | tee ../evidence/npm-hmi.txt
+        working-directory: hmi
+      - name: Keep the results as runtime evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-hmi
+          path: evidence/
+          retention-days: 14
   hmi-3d:
     name: HMI 3D package — test, check, package; build the examples
     runs-on: ubuntu-latest
@@ -807,6 +935,10 @@ jobs:
         with: {node-version: '22'}
       - name: share links (keep.js)
         run: node --test playground/app/keep.test.js
+      # The page's engine handle when naut.wasm stops (#1600): a start fails
+      # with the panic's line, waiting calls fail instead of hanging.
+      - name: engine client (client.js)
+        run: node --test playground/src/client.test.mjs
       # The screen builder module (naut-hmi.wasm) builds a mimic screen and
       # answers a broken app's errors, under Node in the worker's file system.
       - name: playground screen builder module
@@ -949,9 +1081,53 @@ jobs:
       # The resolver and installer against this OS's real filesystem (the ubuntu `npm test`
       # above only exercises Linux paths).
       - run: npm run compile && node --test out/cliResolve.test.js out/cliInstall.test.js
+      # The step times out before the job does: a cancelled job keeps no
+      # log, a timed-out step keeps its own.
       - if: runner.os == 'Linux'
+        timeout-minutes: 12
         run: xvfb-run -a npm run test:e2e
       - if: runner.os != 'Linux'
+        timeout-minutes: 12
+        run: npm run test:e2e
+  vscode-iec-e2e-macos:
+    needs: changes
+    if: needs.changes.outputs.full != 'false' && needs.changes.outputs.e2e-macos == 'true'
+    name: VS Code extension — CLI discovery e2e (macos-latest, informational)
+    # Informational (ci-ok leaves a continue-on-error job unjudged): hosted
+    # macOS arm64 runners are capacity-limited and the job is cancelled
+    # ("not acquired by Runner of type hosted") on a third of main runs.
+    # Ubuntu and Windows stay gating. The nightly (macos-e2e-nightly.yml)
+    # opens one issue when macOS fails for a real reason, so a macOS
+    # regression cannot hide.
+    continue-on-error: true
+    runs-on: macos-latest
+    # A hung VS Code otherwise holds the runner for the 6-hour default.
+    timeout-minutes: 15
+    defaults:
+      run: {working-directory: tools/vscode-iec, shell: bash}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.25'}
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      # The VS Code download only, never a profile (run.ts makes a fresh one).
+      - uses: actions/cache@v4
+        with:
+          path: tools/vscode-iec/.vscode-test/vscode-*
+          key: vscode-download-${{ runner.os }}-${{ hashFiles('tools/vscode-iec/package-lock.json') }}
+      - run: npm ci
+      # The diagram exporter (webview-ui/src/export → media/dist), which the
+      # suite drives through "Export Diagram…" on every OS. Pure TypeScript:
+      # it needs webview-ui's vite, not the hmi packages built.
+      - name: Build the diagram exporter
+        run: npm --prefix webview-ui ci && npm --prefix webview-ui run build:export
+      # The resolver and installer against this OS's real filesystem (the ubuntu `npm test`
+      # above only exercises Linux paths).
+      - run: npm run compile && node --test out/cliResolve.test.js out/cliInstall.test.js
+      # The step times out before the job does: a cancelled job keeps no
+      # log, a timed-out step keeps its own.
+      - timeout-minutes: 12
         run: npm run test:e2e
   version-sync:
     name: Versions — repo not behind registries
@@ -1038,6 +1214,50 @@ jobs:
         with: {version: 0.17.0, use-cache: false}
       - name: Build nautilus_io (PLCnext, ARMv7)
         run: rt/plcnext-io/build.sh
+  # The official runtime image (#1581): the release job's image build, without
+  # the push. Runs only when its inputs change (ci-scope.sh `image`: the
+  # Dockerfile and scripts, release.yml, the GoReleaser config, this file), so
+  # an ordinary PR does not pay for it. A GoReleaser snapshot makes the same
+  # archives a tag would, they are staged exactly as the release stages them,
+  # and both arches are built and smoke-tested (arm64 under QEMU: boot the
+  # minimal template, read the tag API, assert a value).
+  image:
+    needs: changes
+    if: needs.changes.outputs.image != 'false'
+    name: Runtime image — snapshot build, both arches, smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: the tag rules pass their own table test (a prerelease never moves latest)
+        run: packaging/image/tags.test.sh
+      - name: release.yml pushes exactly what tags.sh says
+        run: |
+          set -euo pipefail
+          yq -e '.jobs.image.steps[] | select(.id == "tags") | .run | contains("packaging/image/tags.sh")' .github/workflows/release.yml
+          # (the expression is spelled in two pieces: this file's own run block must not evaluate it)
+          want="\$"'{{ steps.tags.outputs.list }}'
+          [ "$(yq '.jobs.image.steps[] | select(.uses == "docker/build-push-action@v6") | .with.tags' .github/workflows/release.yml)" = "$want" ]
+          [ "$(yq '.jobs.image.needs' .github/workflows/release.yml)" = cli ]
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.25'}
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: '~> v2'
+          args: release --snapshot --clean --skip=publish,announce,validate
+      - name: Stage the snapshot's linux archives
+        run: packaging/image/stage.sh dist "$RUNNER_TEMP/ctx"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build both arches and smoke-test them
+        run: |
+          set -euo pipefail
+          tar -xzf dist/nautilus_*_linux_amd64.tar.gz -C "$RUNNER_TEMP" naut
+          "$RUNNER_TEMP/naut" new --template minimal --no-input "$RUNNER_TEMP/project"
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" --load -t "naut-smoke:$arch" "$RUNNER_TEMP/ctx"
+            packaging/image/smoke.sh "naut-smoke:$arch" "linux/$arch" "$RUNNER_TEMP/project"
+          done
+
   postgres:
     needs: changes
     if: needs.changes.outputs.full != 'false'
@@ -1073,10 +1293,18 @@ jobs:
           path: evidence/
           retention-days: 14
 
-  modbus-sim:
+  # The five foreign-stack jobs (pymodbus, asyncua, snmpsim, the DMTF Redfish
+  # mockup server, node_exporter) in one: each was 0.3-1 minute of work behind
+  # 30-40 s of runner setup and held one of the org's 20 concurrent job slots
+  # (Free plan), which is what ci-ok's p90 waits on. Same commands, same
+  # evidence artifact names; every stack runs even when an earlier one failed
+  # (`!cancelled()`), so one red run shows all of them. pymodbus and asyncua
+  # each get their own venv (they shared nothing before); snmpsim and the
+  # Redfish server already make theirs.
+  foreign-stacks:
     needs: changes
     if: needs.changes.outputs.full != 'false'
-    name: Modbus TCP — foreign stack (pymodbus)
+    name: Foreign stacks — Modbus, OPC UA, SNMP, Redfish, Prometheus
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1084,19 +1312,23 @@ jobs:
         with: {go-version: '1.25'}
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      # The driver's only other peer is its own slave; pymodbus is the foreign
-      # implementation (someone else's encoder, datastore and exception
-      # handling). Pinned exactly: the 3.x datastore API moved twice (3.7
-      # ModbusSlaveContext → 3.11 ModbusDeviceContext → 3.15 SimDevice) and
+      # Modbus TCP: the driver's only other peer is its own slave; pymodbus is
+      # the foreign implementation (someone else's encoder, datastore and
+      # exception handling). Pinned exactly: the 3.x datastore API moved twice
+      # (3.7 ModbusSlaveContext, 3.11 ModbusDeviceContext, 3.15 SimDevice) and
       # the script targets the last one. Bump with modbus/testdata/sim.
-      - run: pip install 'pymodbus==3.15.0'
+      - name: Modbus — install pymodbus
+        run: |
+          python -m venv "$RUNNER_TEMP/v-modbus"
+          "$RUNNER_TEMP/v-modbus/bin/pip" install 'pymodbus==3.15.0'
       # Two sims from one script: the seeded map on 5020, and the same map
       # answering every request 1s late on 5021 for the timeout case. Wait
       # for each one's "listening on" line rather than sleeping.
-      - name: Start simulators
+      - name: Modbus — start simulators
         run: |
-          python modbus/testdata/sim/pymodbus_sim.py --port 5020 > sim.log 2>&1 &
-          python modbus/testdata/sim/pymodbus_sim.py --port 5021 --latency-ms 1000 > sim-slow.log 2>&1 &
+          py="$RUNNER_TEMP/v-modbus/bin/python"
+          "$py" modbus/testdata/sim/pymodbus_sim.py --port 5020 > sim.log 2>&1 &
+          "$py" modbus/testdata/sim/pymodbus_sim.py --port 5021 --latency-ms 1000 > sim-slow.log 2>&1 &
           for i in $(seq 1 50); do
             grep -q 'listening on' sim.log && grep -q 'listening on' sim-slow.log && break
             sleep 0.2
@@ -1104,52 +1336,120 @@ jobs:
           grep -q 'listening on' sim.log && grep -q 'listening on' sim-slow.log \
             || { echo '::error::simulator did not start'; cat sim.log sim-slow.log; exit 1; }
       # Decode of every seeded format in all four word/byte layouts, write
-      # round trip per function code, exception 0x02 → one Bad block, and the
+      # round trip per function code, exception 0x02 -> one Bad block, and the
       # latency-above-timeout path. Skipped without the env vars.
-      - name: Foreign-stack tests
+      - name: Modbus — foreign-stack tests
         shell: bash
         run: |
-          mkdir -p evidence
+          mkdir -p ev/modbus
           NAUTILUS_MODBUS_SIM=127.0.0.1:5020 NAUTILUS_MODBUS_SIM_SLOW=127.0.0.1:5021 \
-            go test -json ./modbus/ -run TestForeign -v -timeout 120s | tee evidence/modbus-foreign.json | go run ./tools/evidence cat
-      - name: Keep the results as runtime evidence
+            go test -json ./modbus/ -run TestForeign -v -timeout 120s | tee ev/modbus/modbus-foreign.json | go run ./tools/evidence cat
+      # OPC UA: every other OPC UA test speaks gopcua to gopcua, the same
+      # codec on both ends. asyncua is the foreign implementation doing what a
+      # SCADA gateway does against the server. Pinned exactly; bump with
+      # opcua/server/testdata/foreign/asyncua_client.py.
+      - name: OPC UA — install asyncua
+        if: ${{ !cancelled() }}
+        run: |
+          python -m venv "$RUNNER_TEMP/v-opcua"
+          "$RUNNER_TEMP/v-opcua/bin/pip" install 'asyncua==2.1.0'
+      # Discovery, browse Objects -> project -> tags -> UDT members -> array
+      # elements, typed reads with status and timestamps, a subscription
+      # that sees a change, and a refused write. Skipped without the env var.
+      - name: OPC UA — foreign-stack test
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p ev/opcua
+          NAUTILUS_OPCUA_PYTHON="$RUNNER_TEMP/v-opcua/bin/python" \
+            go test -json ./opcua/server -run TestForeign -v -timeout 120s | tee ev/opcua/opcua-foreign.json | go run ./tools/evidence cat
+      # SNMP: snmpsim (LeXtudio's maintained fork, on pysnmp) replays the
+      # committed .snmprec walks: someone else's BER, USM and GetBulk. The
+      # script owns the pins and the v2c communities / v3 users the test
+      # expects.
+      - name: SNMP — start snmpsim
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/snmp-sim.sh --port 1161 > snmp-sim.log 2>&1 &
+          for i in $(seq 1 150); do
+            grep -q 'Listening at UDP' snmp-sim.log && break
+            sleep 0.2
+          done
+          grep -q 'Listening at UDP' snmp-sim.log || { echo '::error::snmpsim did not start'; cat snmp-sim.log; exit 1; }
+      # Decode agreement per binding kind, v2c and v3 authPriv, GetBulk past
+      # a table end, wrong credentials -> error with a legible message, a
+      # counter step -> rate. The test waits for the source itself.
+      - name: SNMP — foreign-stack tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p ev/snmp
+          NAUTILUS_SNMP_SIM=127.0.0.1:1161 go test -json ./snmp/ -run TestForeign -v -timeout 300s | tee ev/snmp/snmp-foreign.json | go run ./tools/evidence cat
+      # Redfish: DMTF's own Redfish-Mockup-Server serving two mockups from the
+      # published DSP2043 bundle. The test spawns and restarts the server
+      # itself (session recovery), so the script only prepares the directory
+      # and runs the test.
+      - name: Redfish — foreign-stack tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p ev/redfish
+          GO_TEST_FLAGS=-json scripts/redfish-sim.sh | tee ev/redfish/redfish-foreign.json | go run ./tools/evidence cat
+        timeout-minutes: 15
+      # Prometheus: a real node_exporter release binary, checksum-verified by
+      # the script before it runs: the exposition format, metric names and
+      # label shapes come from the exporter itself, not from our fixtures.
+      - name: Prometheus — start node_exporter
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/prom-sim.sh --port 9100 > prom-sim.log 2>&1 &
+          for i in $(seq 1 100); do
+            curl -sf http://127.0.0.1:9100/metrics > /dev/null && break
+            sleep 0.2
+          done
+          curl -sf http://127.0.0.1:9100/metrics > /dev/null || { echo '::error::node_exporter did not start'; cat prom-sim.log; exit 1; }
+      - name: Prometheus — foreign-stack tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p ev/prom
+          NAUTILUS_PROM_SIM=127.0.0.1:9100 go test -json ./prom/... -run TestForeign -v -timeout 300s | tee ev/prom/prom-foreign.json | go run ./tools/evidence cat
+      - name: Keep the modbus results as runtime evidence
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: evidence-modbus
-          path: evidence/
+          path: ev/modbus/
           retention-days: 14
-  opcua-foreign:
-    needs: changes
-    if: needs.changes.outputs.full != 'false'
-    name: OPC UA — foreign stack (asyncua)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: {go-version: '1.25'}
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.12'}
-      # Every other OPC UA test speaks gopcua to gopcua — the same codec on
-      # both ends. asyncua is the foreign implementation (someone else's
-      # decoder, browse, subscription and status handling) doing what a
-      # SCADA gateway does against the server. Pinned exactly; bump with
-      # opcua/server/testdata/foreign/asyncua_client.py.
-      - run: pip install 'asyncua==2.1.0'
-      # Discovery, browse Objects → project → tags → UDT members → array
-      # elements, typed reads with status and timestamps, a subscription
-      # that sees a change, and a refused write. Skipped without the env var.
-      - name: Foreign-stack test
-        shell: bash
-        run: |
-          mkdir -p evidence
-          NAUTILUS_OPCUA_PYTHON="$(which python)" \
-            go test -json ./opcua/server -run TestForeign -v -timeout 120s | tee evidence/opcua-foreign.json | go run ./tools/evidence cat
-      - name: Keep the results as runtime evidence
+      - name: Keep the opcua results as runtime evidence
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: evidence-opcua
-          path: evidence/
+          path: ev/opcua/
           retention-days: 14
+      - name: Keep the snmp results as runtime evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-snmp
+          path: ev/snmp/
+          retention-days: 14
+      - name: Keep the redfish results as runtime evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-redfish
+          path: ev/redfish/
+          retention-days: 14
+      - name: Keep the prom results as runtime evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-prom
+          path: ev/prom/
+          retention-days: 14
+
   opcua-client-matrix:
     needs: changes
     if: needs.changes.outputs.full != 'false'
@@ -1179,103 +1479,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: evidence-opcua-client-matrix
-          path: evidence/
-          retention-days: 14
-  snmp-sim:
-    needs: changes
-    if: needs.changes.outputs.full != 'false'
-    name: SNMP — foreign stack (snmpsim)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: {go-version: '1.25'}
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.12'}
-      # snmpsim (LeXtudio's maintained fork, on pysnmp) replays the committed
-      # .snmprec walks: someone else's BER, USM and GetBulk. The script owns
-      # the pins (snmpsim, pysnmp, pysmi, cryptography — the last two are
-      # undeclared run-time needs snmpsim does not install itself) and the
-      # v2c communities / v3 users the test expects.
-      - name: Start snmpsim
-        run: |
-          scripts/snmp-sim.sh --port 1161 > sim.log 2>&1 &
-          for i in $(seq 1 150); do
-            grep -q 'Listening at UDP' sim.log && break
-            sleep 0.2
-          done
-          grep -q 'Listening at UDP' sim.log || { echo '::error::snmpsim did not start'; cat sim.log; exit 1; }
-      # Decode agreement per binding kind, v2c and v3 authPriv, GetBulk past
-      # a table end, wrong credentials → error with a legible message, a
-      # counter step → rate. The test waits for the source itself.
-      - name: Foreign-stack tests
-        shell: bash
-        run: |
-          mkdir -p evidence
-          NAUTILUS_SNMP_SIM=127.0.0.1:1161 go test -json ./snmp/ -run TestForeign -v -timeout 300s | tee evidence/snmp-foreign.json | go run ./tools/evidence cat
-      - name: Keep the results as runtime evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: evidence-snmp
-          path: evidence/
-          retention-days: 14
-  redfish-sim:
-    needs: changes
-    if: needs.changes.outputs.full != 'false'
-    name: Redfish — foreign stack (DMTF mockup server)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: {go-version: '1.25'}
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.12'}
-      # DMTF's own Redfish-Mockup-Server serving two mockups from the
-      # published DSP2043 bundle (a legacy Thermal/Power server and a
-      # ThermalSubsystem/PowerSubsystem one). The test spawns and restarts
-      # the server itself (session recovery), so the script only prepares
-      # the directory and runs the test.
-      - name: Foreign-stack tests
-        shell: bash
-        run: |
-          mkdir -p evidence
-          GO_TEST_FLAGS=-json scripts/redfish-sim.sh | tee evidence/redfish-foreign.json | go run ./tools/evidence cat
-        timeout-minutes: 15
-      - name: Keep the results as runtime evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: evidence-redfish
-          path: evidence/
-          retention-days: 14
-  prom-sim:
-    needs: changes
-    if: needs.changes.outputs.full != 'false'
-    name: Prometheus — foreign stack (node_exporter)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: {go-version: '1.25'}
-      # A real node_exporter release binary, checksum-verified by the script
-      # before it runs: the exposition format, metric names and label shapes
-      # come from the exporter itself, not from our fixtures.
-      - name: Start node_exporter
-        run: |
-          scripts/prom-sim.sh --port 9100 > sim.log 2>&1 &
-          for i in $(seq 1 100); do
-            curl -sf http://127.0.0.1:9100/metrics > /dev/null && break
-            sleep 0.2
-          done
-          curl -sf http://127.0.0.1:9100/metrics > /dev/null || { echo '::error::node_exporter did not start'; cat sim.log; exit 1; }
-      - name: Foreign-stack tests
-        shell: bash
-        run: |
-          mkdir -p evidence
-          NAUTILUS_PROM_SIM=127.0.0.1:9100 go test -json ./prom/... -run TestForeign -v -timeout 300s | tee evidence/prom-foreign.json | go run ./tools/evidence cat
-      - name: Keep the results as runtime evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: evidence-prom
           path: evidence/
           retention-days: 14
   blackbox-gate:
@@ -1337,7 +1540,7 @@ jobs:
     # problem opens or updates the rolling "claims out of date" issue,
     # which a clean run closes.
     name: Runtime evidence — claims × test results
-    needs: [changes, go, examples, go-crossbuild, go-naut-rig, sparkplug-tck, modbus-sim, opcua-foreign, opcua-client-matrix, snmp-sim, redfish-sim, prom-sim, postgres, blackbox-gate]
+    needs: [changes, go, examples, hmi-kit, go-crossbuild, go-naut-rig, sparkplug-tck, foreign-stacks, opcua-client-matrix, postgres, blackbox-gate]
     if: needs.changes.outputs.full != 'false'
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -1362,10 +1565,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-          if [ -n "$id" ]; then
-            gh run download "$id" --repo "$GITHUB_REPOSITORY" -n runtime-evidence -D "$RUNNER_TEMP/base" || echo "main's run $id has no runtime-evidence artifact"
-          fi
+          # The newest green main run that HAS the artifact: a push whose
+          # tree was already proven (main-skip.sh) skips the evidence job.
+          for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --status success --limit 20 --json databaseId --jq '.[].databaseId'); do
+            gh run download "$id" --repo "$GITHUB_REPOSITORY" -n runtime-evidence -D "$RUNNER_TEMP/base" && break
+            echo "main's run $id has no runtime-evidence artifact"
+          done
       # The `release` black-box checks run in blackbox-release.yml, never in
       # this workflow; the claims citing them take the verdicts of its most
       # recent run against main (the nightly, or a dispatch on main with no
@@ -1392,9 +1597,9 @@ jobs:
           mkdir -p runtime-evidence
           base=()
           [ -f "$RUNNER_TEMP/base/evidence.json" ] && base=(-baseline "$RUNNER_TEMP/base/evidence.json")
-          # cmd/naut's coverage is in two profiles (the Go job and the rig job);
+          # cmd/naut's coverage is in two profiles (the Go job and the two rig shards);
           # quorum/node's is a third, from its own step in the Go job.
-          .github/scripts/merge-cover.sh "$RUNNER_TEMP/cover.out" evidence/evidence-go/cover.out evidence/evidence-go/cover-node.out evidence/evidence-go-naut-rig/cover.out
+          .github/scripts/merge-cover.sh "$RUNNER_TEMP/cover.out" evidence/evidence-go/cover.out evidence/evidence-go/cover-node.out evidence/evidence-go-naut-rig-1/cover.out evidence/evidence-go-naut-rig-2/cover.out
           go run ./tools/evidence build -in evidence -cover "$RUNNER_TEMP/cover.out" -release "$RUNNER_TEMP/release" \
             -o runtime-evidence/evidence.json "${base[@]}" -summary "$RUNNER_TEMP/claims.md"
           cat "$RUNNER_TEMP/claims.md" >> "$GITHUB_STEP_SUMMARY"
@@ -1507,6 +1712,43 @@ jobs:
           NAUTILUS_L5X_CORPUS: ${{ vars.NAUTILUS_L5X_CORPUS }}
         run: go test ./lang/l5x/ -run TestCorpus -v
 
+  # The quarantined flaky tests (.github/flaky-tests.txt, #1569). The jobs that
+  # feed ci-ok skip them; this one runs exactly them, plain and under -race,
+  # three times each, and puts pass/fail counts in the job summary. Not in
+  # ci-ok's needs and continue-on-error, so it never blocks a merge; a test
+  # that stays green here is ready to come off the list.
+  flaky-tests:
+    needs: changes
+    if: needs.changes.outputs.full != 'false'
+    name: Flaky tests (quarantined, report not a gate)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.25'}
+      - name: run the quarantined tests (plain, then -race), 3 times each
+        shell: bash
+        run: |
+          set +e
+          run=$(.github/scripts/flaky.sh run)
+          pkgs=$(.github/scripts/flaky.sh packages)
+          status=0
+          for mode in plain race; do
+            flags=; [ $mode = race ] && flags=-race
+            go test -json -count=3 -timeout 20m $flags -run "$run" $pkgs > "$RUNNER_TEMP/flaky-$mode.json" || status=1
+            {
+              echo "### Quarantined flaky tests, $mode (3 runs each)"
+              echo
+              echo "| test | pass | fail |"
+              echo "|---|---|---|"
+              jq -rs '[.[] | select(.Test != null and (.Action == "pass" or .Action == "fail") and (.Test | contains("/") | not))]
+                | group_by(.Test)[] | "| \(.[0].Test) | \([.[] | select(.Action == "pass")] | length) | \([.[] | select(.Action == "fail")] | length) |"' "$RUNNER_TEMP/flaky-$mode.json"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $status
+
   # The one required status check on main (#752). Branch protection can't
   # require the path-scoped jobs themselves (a skipped matrix leg never
   # reports, and would wait at "expected"), so this always runs, after every
@@ -1519,7 +1761,10 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, go, go-race, siemens-tiad, examples, go-crossbuild, go-naut-rig, go-windows, profinet-veth, profinet-fuzz, sparkplug-tck, hmi-3d, hmi-packs, vscode-iec, playground, vscode-iec-gestures, vscode-iec-e2e, version-sync, release-config, postgres, modbus-sim, opcua-foreign, opcua-client-matrix, snmp-sim, redfish-sim, prom-sim, blackbox-gate, sourcing, l5x-reader]
+    permissions:
+      contents: read
+      statuses: write # ci-tree, below
+    needs: [changes, go, go-race, siemens-tiad, logixd-guard, examples, go-crossbuild, go-naut-rig, go-windows, profinet-veth, profinet-fuzz, sparkplug-tck, hmi-kit, hmi-3d, hmi-packs, vscode-iec, playground, vscode-iec-gestures, vscode-iec-e2e, version-sync, release-config, image, postgres, foreign-stacks, opcua-client-matrix, blackbox-gate, sourcing, l5x-reader]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1527,3 +1772,17 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: printf '%s' "$NEEDS" | .github/scripts/ci-ok.sh .github/workflows/ci.yml
+      # The tree this FULL run proved green, on the PR's head: what a push of
+      # the squash merge compares against (main-skip.sh). Only a full-scope
+      # run records it (a light run proved little), only for a same-repo PR
+      # (a fork's token cannot write statuses), and never fails the gate.
+      - name: record the proven tree (ci-tree)
+        if: success() && github.event_name == 'pull_request' && needs.changes.outputs.full == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=success -f context=ci-tree \
+            -f description="tree $(git rev-parse HEAD^{tree})" -f target_url="$RUN_URL"

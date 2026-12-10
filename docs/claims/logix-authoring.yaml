@@ -76,15 +76,19 @@ claims:
   - id: LGA-005
     claim: >-
       The Logix target takes one task running one ladder or structured text
-      program; a multi-task project and FBD or SFC programs are refused.
+      program; a multi-task project and SFC programs are refused, and an
+      FBD program is checked by the FBD writer's rules and written routine
+      by routine, not as a whole-program download.
     source: "#what-the-target-accepts"
     tests:
       - go ./cmd/naut TestCheckTargetLogixRefusesOtherLanguages
       - go ./cmd/naut TestLogixTargetRefusesSFCAndASecondTask
     note: >-
-      FBD and SFC programs are refused by `naut check --target logix` (an SFC
-      chart that checks clean without the target); `naut logix deploy` refuses
-      an SFC task program and a project with two tasks.
+      SFC programs are refused by `naut check --target logix` (an SFC chart
+      that checks clean without the target); an FBD program in the subset
+      checks clean and one with a block Logix FBD lacks gets a located
+      diagnostic; `naut logix deploy` refuses an SFC task program and a
+      project with two tasks.
 
   - id: LGA-006
     claim: >-
@@ -353,8 +357,11 @@ claims:
       generated controller module. An alias of a rack point whose module
       the configuration lacks (a slot of `Local` or of an adapter, or a
       module by name), or with no configuration at all, stops `naut logix
-      write` and `naut logix deploy` with `logix/io-module` naming the alias
-      and the module; a configuration whose `Local` module is not the
+      write`, `naut logix deploy` and `naut check --target logix` with
+      `logix/io-module` naming the alias and the module (one rule,
+      writer.AliasProblems, so check and write refuse the same aliases);
+      two aliases of one output point stop them with `logix/alias-shared`,
+      and two of one input point warn (`logix/alias-shared-input`); a configuration whose `Local` module is not the
       target's processor at its revision stops them with `logix/hardware`.
       A project written with a configuration imports and builds in Logix
       Designer with its aliases resolved.
@@ -366,6 +373,8 @@ claims:
       - go ./logix/writer TestRackPoint
       - go ./cmd/naut TestAliasedTagsRunInSimulationAndDeployAsAliases
       - go ./cmd/naut TestLogixImportHardwareRoundTrip
+      - go ./cmd/naut TestCheckAndWriteAgreeOnAliases
+      - go ./cmd/naut TestSharedInputAliasWarns
       - go ./logix/writer TestSDKConvertAndBuild/ioline
     partial: true
     note: >-
@@ -520,14 +529,17 @@ claims:
 
   - id: LGA-026
     claim: >-
-      On a corpus of 52 real production exports, 97.9% of rungs import, 81%
-      of ladder routines import whole, and most complete routines write back
-      identically or equivalently.
+      Measured on a private corpus of 52 real production exports: 98.3% of
+      rungs import, 83% of ladder routines import whole, and most complete
+      routines write back identically or equivalently.
     source: "#bringing-an-existing-program-in"
     tests:
       - go ./logix/importer TestCorpus
     partial: true
-    note: The corpus is private (NAUTILUS_L5X_CORPUS), so the test skips in CI; the figure is not independently checkable.
+    note: >-
+      A private measurement, not independently checkable: the corpus is not
+      public (NAUTILUS_L5X_CORPUS), so the test skips in CI and no CI run
+      reproduces the figures.
 
   - id: LGA-027
     claim: >-
@@ -547,21 +559,29 @@ claims:
       `naut logix deploy --online` replaces the routine's rungs in the
       running program and finalizes them, leaving the controller's mode, and
       is refused when the tag set changed because an online edit cannot
-      create tags.
+      create tags; an alias moved to another target is such a change.
     source: "#the-loop"
     tests:
       - go ./logix/deploy TestOnlineEditReplacesTheRungsAndVerifies
       - go ./logix/deploy TestOnlineEditRefusesATagChange
       - go ./logix/deploy TestSessionEditsWithoutReopening
       - go ./logix/deploy TestSessionRefusesATagChange
+      - go ./logix/deploy TestOnlineEditRefusesAnAliasRetarget
+      - go ./lang/l5x TestLogicDiffSeesAnAliasRetarget
+      - go ./cmd/naut TestLogixServePlaneEditReadsTheManifestAgain
     partial: true
-    note: Run against a fake agent; real warm edits are verified on hardware only.
+    note: >-
+      Run against a fake agent; real warm edits are verified on hardware
+      only. The alias retarget was refused on an Echo controller (v38,
+      2026-12-03) on both online paths, where before it went online as
+      "already runs this logic".
 
   - id: LGA-029
     claim: >-
       `naut logix deploy --download` refuses without `--yes`, and the
       controller must already be in Program mode or `--program-mode`
-      passed.
+      passed. With `--yes` it also needs target.logix.downloads: allowed
+      (LGA-061).
     source: "#the-loop"
     tests:
       - go ./cmd/naut TestLogixDeployRefusals
@@ -692,9 +712,8 @@ claims:
       - go ./cmd/naut TestCheckTargetLogixRefusesOtherLanguages
     note: >-
       Every rule in the page's table has a refusal case (trailing-underscore
-      names and an AOI with an array parameter included), and FBD and SFC
-      programs and a multi-task project are refused, each with nothing
-      written.
+      names and an AOI with an array parameter included), and SFC programs
+      and a multi-task project are refused, each with nothing written.
 
   - id: LGA-037
     claim: >-
@@ -704,9 +723,17 @@ claims:
     source: "#what-it-does-not-do-yet"
     tests:
       - go ./logix/deploy TestHardwareDownloadKeepsValuesUnlessReset
+      - go ./logix/writer TestOnlinePartialsCarryNoTagData
+      - go ./logix/deploy TestOnlineEditRefusesTagData
+      - go ./logix/deploy TestOnlineEditRefusesACodeValueChange
     partial: true
     note: >-
-      Verified on hardware only: the test downloads DemoLine with its values
+      In CI: an online edit's partial carries no tag's data, and both online
+      paths (deploy --online and the editor's session) refuse one that does
+      before anything is sent. On an Echo controller (v38, 2026-12-02) a
+      partial that did carry initial values left the live ones as they
+      were, for a rung import and a routine import alike. The first test
+      runs on hardware only: it downloads DemoLine with its values
       reset, sets HiLevelSP to 70 over EtherNet/IP, makes an online edit and
       expects 70 kept, downloads again and expects 70 kept, then downloads
       with ResetValues and expects the project's 85. It needs a controller
@@ -836,9 +863,9 @@ claims:
   - id: LGA-050
     claim: >-
       A plain download refused because the controller is in Run is
-      answered with what to do — "Switch to Program Mode and Download" —
-      instead of the SDK's raw RxE_INVALID_START_STATE, which stays
-      available underneath; the editor offers the Program-mode download.
+      answered with what to do — a new plan, "Show a New Plan…" in the
+      editor — instead of the SDK's raw RxE_INVALID_START_STATE, which
+      stays available underneath.
     source: "#from-the-editor"
     tests:
       - go ./logix/deploy TestDownloadInRunSaysToSwitchToProgramMode
@@ -849,7 +876,8 @@ claims:
       does: the error is a StartStateError naming the mode and the way out,
       without the SDK code, and its Raw keeps the SDK's message and status
       lines; asked for Program mode and refused all the same, the SDK's
-      answer goes as it is. The stream answers 409 with needsProgramMode
+      answer goes as it is, as OUTCOME UNKNOWN (the agent may have switched
+      the mode in the same call, LGA-054). The stream answers 409 with needsProgramMode
       and the raw text as detail. The button is the extension's
       (logixDeployLogic.test.ts). The SDK's wording is from the #375 run on
       an Echo controller; the new message has not been seen on one.
@@ -885,3 +913,442 @@ claims:
     source: "#from-the-editor"
     tests:
       - go ./logix/facade TestDeployStreamUpfrontRefusals
+
+  - id: LGA-054
+    claim: >-
+      A deploy that has begun to write to the controller (the download, or
+      an online edit's import) runs to its end, verify included, when the
+      editor closes its tab or loses its connection; only the deadline stops
+      it, and the journal records how it really ended. Cancelled before the
+      write, it stops and nothing is sent. A failure after the write began
+      is answered OUTCOME UNKNOWN (the stream's error carries "outcome":
+      "unknown", the entry is journalled unknown, and PUT /api/program the
+      same), and the next online edit reads the controller before it
+      replaces anything. A verified deploy whose mode cannot be read after
+      the write is ok with a mode warning, louder after a Program-mode
+      download, on the done line, the journal entry and the CLI.
+    source: "#from-the-editor"
+    tests:
+      - go ./logix/deploy TestDownloadFinishesWhenTheCallerGoesAway
+      - go ./logix/deploy TestDownloadStopsWhenCancelledBeforeTheWrite
+      - go ./logix/deploy TestDownloadDeadlineAfterTheWriteIsInDoubt
+      - go ./logix/deploy TestDownloadVerifyMismatchIsInDoubt
+      - go ./logix/deploy TestDownloadStartStateRefusalIsNotInDoubt
+      - go ./logix/deploy TestOnlineEditFinishesWhenTheCallerGoesAway
+      - go ./logix/deploy TestSessionEditFinishesWhenTheCallerGoesAway
+      - go ./logix/deploy TestSessionEditStopsWhenCancelledBeforeTheImport
+      - go ./logix/deploy TestSessionEditInDoubtReadsTheControllerBeforeTheNextEdit
+      - go ./logix/deploy TestOnlineEditImportPastTheDeadlineIsInDoubt
+      - go ./logix/deploy TestSessionImportPastTheDeadlineIsInDoubt
+      - go ./logix/deploy TestSessionImportRefusedIsNotInDoubt
+      - go ./logix/deploy TestSessionImportRefusedReadsTheRoutineBack
+      - go ./logix/deploy TestSessionImportFatalAnswerIsInDoubt
+      - go ./logix/deploy TestOnlineEditFatalImportAnswerIsInDoubt
+      - go ./cmd/naut TestLogixDeployVerifyMismatchIsOutcomeUnknown
+      - go ./cmd/naut TestLogixServeStopWaitsForADeployUnderWay
+      - go ./logix/facade TestDeployInDoubtIsJournalledUnknown
+      - go ./logix/deploy TestModeUnreadAfterTheWriteWarns
+      - go ./logix/facade TestDeployModeWarningIsJournalled
+      - go ./cmd/naut TestLogixServeDownloadOutlivesAHangUp
+    partial: true
+    note: >-
+      Against the fake agent: the caller's context is cancelled while the
+      agent holds the download or import call, and the call is answered
+      only if nautilus did not drop it. End to end through `naut logix
+      serve --project`, a client that hangs up at the download still gets
+      a verified download and an ok entry. An import the SDK refused
+      changed nothing and keeps the session, which reads the routine back
+      before the next edit; one with no answer, or answered fatal (the SDK
+      or its channel broke), is in doubt. `naut logix deploy` prints OUTCOME UNKNOWN, and stopping the
+      serve waits for a deploy under way (a second Ctrl-C leaves). Not
+      covered: nautilus itself
+      dying mid-download (the agent passes the dropped connection to the
+      SDK as a cancel, #1409), and no run on a controller yet.
+
+  - id: LGA-055
+    claim: >-
+      `naut logix import --project` imports an FBD routine as an FBD
+      program: sheets as networks, blocks in IEC spelling (BAND/BOR/BXOR/BNOT
+      as AND/OR/XOR/NOT, SETD as SR, RESD as RS, OSRI as R_TRIG, TONR as TON
+      or the dialect's TONR when Reset is wired), functions as wires named
+      for their backing tags, stateful blocks and AOIs as instances,
+      connectors as wires read in a later network, an unwired function pin
+      as the backing tag's stored value; an unwired instance pin's stored
+      setting (and a latch's stored state) as the instance's structured
+      initializer. Free elements run left to right. A main
+      routine of JSRs alone, each routine once, becomes the task order. A sheet with no nautilus form is a comment and makes the
+      routine incomplete; reads of a tag written earlier in the routine are
+      counted.
+    source: "#bringing-an-existing-program-in"
+    tests:
+      - go ./logix/importer TestFBDRoutineImportsAsANetlist
+      - go ./logix/importer TestFBDDispatcherIsTheTaskOrder
+      - go ./logix/importer TestFBDCountsTheReadsLogixLatches
+      - go ./logix/importer TestFBDRefusalsMakeTheRoutineIncomplete
+      - go ./logix/importer TestFBDFunctionKeepsTwoArguments
+      - go ./logix/importer TestFBDUnwiredPinWithNoStoredValueIsRefused
+      - go ./logix/importer TestFBDReviewRefusals
+      - go ./logix/importer TestFBDImportRunsLikeLogix
+      - go ./logix/importer TestFBDDispatchOrderIsLeftToRight
+      - go ./logix/importer TestFBDStoredSettingsAreInitializers
+      - go ./logix/importer TestFBDImportKeepsStudioLayout
+      - go ./logix/importer TestFBDLayoutFanOutKeepsOnePosition
+      - go ./logix/importer TestFBDLayoutKeepsAMergedIRefsOwnBox
+      - go ./logix/importer TestFBDLayoutReportsAMergedORef
+      - go ./logix/importer TestFBDLayoutAfterARefusedSheet
+      - go ./logix/importer TestFBDLayoutNestedInlineConversion
+      - go ./logix/importer TestFBDLayoutKeepsAReadDrawnOnItsCoil
+      - go ./logix/importer TestFBDLayoutKeepsAMergedIRefOnce
+      - go ./logix/importer TestFBDLayoutKeepsACoilReadOfAFannedOutIRef
+      - go ./logix/importer TestFBDLayoutKeepsAConvertedLiteralsOwnBox
+      - go ./logix/writer TestFBDOwnBoxesWriteBackTheExport
+      - go ./logix/writer TestFBDOwnBoxesAreDrawnAgain
+      - go ./logix/writer TestFBDRefusesAnOwnBoxNothingReads
+      - go ./lang/fbd TestOwnBoxesFollowSemanticOps
+      - go ./lang/fbd TestOwnBoxesUntouchedByLayoutOps
+      - go ./logix/importer TestFBDLayoutMergedAgreesWithTheDrawing
+      - go ./lang/l5x TestParseFBDKeepsTheBody
+    note: >-
+      testdata/fbd.L5X is synthetic and has every element kind and every
+      mapped instruction. TONR as TON follows a measurement on Logix Echo
+      (5380, v38, 2026-12-02): with Reset unwired, ACC clears the scan
+      TimerEnable drops and a new enable times from zero. The latch
+      difference was measured there too: an IRef of a tag the routine's
+      ORef writes reads last scan's value. Over a local corpus of 198 FBD
+      routines, 148 import complete; every refusal but two is an alias of a
+      module I/O point the export has no module definition for, or an AOI
+      instance other routines also use, which a nautilus instance cannot
+      share across programs yet. Also measured on Echo: unwired elements
+      run by X, whatever
+      their export order; OSRI does not fire on the first scan; a REAL
+      stored in a DINT wraps. TestFBDImportRunsLikeLogix runs a translated
+      routine over scans against Logix's expected values.
+
+  - id: LGA-056
+    claim: >-
+      The writer turns an FBD program into a Logix FBD routine (a
+      Routine-target partial export): each network a sheet, each function a
+      block on its wire's backing tag, each instance a block or an Add-On
+      Instruction on its tag, a wire read in a later network an OCon/ICon
+      pair, a NOT on a line a BNOT, a read of an output before its block
+      runs a feedback wire, positions from the layout block, in Studio's
+      element order with every wired pin visible. A conversion goes away
+      only where Logix converts at the pin. An instance initializer and a
+      function's stored value are the backing tag's data, never a literal
+      on the pin; a literal is an IRef only when the (* @literal-refs *)
+      list names it (the import writes it), so no drag, auto layout or
+      edit elsewhere in the file changes which a literal is. A named argument lands on its own pin. What
+      Logix FBD computes another way or has no form for is refused by name:
+      a block it lacks, an operand nautilus computes as an integer, TIME or
+      BOOL into a REAL block, two conversions in a row or one through a
+      connector, an output binding, EN, an instance called twice, a tag
+      written twice. An imported routine writes back as the export's
+      routine, element for element and pin for pin, at the export's scope.
+    source: "#bringing-an-existing-program-in"
+    tests:
+      - go ./logix/writer TestFBDWritesBackTheExport
+      - go ./logix/writer TestFBDWritesADiagramWithNoLayout
+      - go ./logix/writer TestFBDInitializerIsBackingTagData
+      - go ./logix/writer TestFBDRefusesWhatLogixComputesOtherwise
+      - go ./logix/writer TestFBDCheckAndProgramWrite
+      - go ./logix/writer TestFBDRefusesWhatItCannotWrite
+      - go ./logix/writer TestFBDRefusesAMergedImport
+      - go ./logix/writer TestFBDMergedLineOutlivesTheMigration
+      - go ./logix/writer TestFBDNamedArgumentsByFormalName
+      - go ./logix/writer TestFBDAliasWireHasItsConnector
+      - go ./logix/writer TestFBDScalarInitializersAndArrays
+      - go ./logix/writer TestFBDAddedLiteralLeavesStoredSettingsStored
+      - go ./logix/writer TestFBDEditElsewhereKeepsEveryLiteralsForm
+      - go ./logix/writer TestFBDNoLayoutOpChangesALiteralsForm
+      - go ./logix/writer TestFBDLiteralRefOpChangesTheForm
+      - go ./lang/fbd TestLiteralRefsFollowSemanticOps
+      - go ./logix/writer TestFBDLegacyImportGetsItsListOnTheFirstEdit
+      - go ./logix/fbdmap TestTableIsWholeBothWays
+      - go ./lang/fbd TestModelListsWiresAndEveryPlacement
+      - go ./internal/lsp TestLogixRulesCheckAnFBDProgram
+    note: >-
+      TestFBDWritesBackTheExport compares the written routine with the
+      ORIGINAL export (testdata/fbd.L5X, synthetic): every element's kind,
+      instruction, operand and position, every wire by element and pin,
+      each backing tag's unwired settings, and each block's and instance's
+      tag scope. The table (logix/fbdmap) is
+      shared by import and write, so a wrong entry would round-trip; its
+      meaning is pinned by the importer's TestFBDImportRunsLikeLogix against
+      Logix's values. Not yet run through Studio or a controller (that is
+      the next step, on Logix Echo). Over the local corpus (198 FBD
+      routines, counts only) nothing complete is refused; the writes that
+      differ differ only where one network reads a tag twice. An Add-On
+      Instruction instance's initializer is not yet written as Data (the
+      writer warns).
+
+  - id: LGA-057
+    claim: >-
+      An FBD program goes to the controller as an online import of its
+      routine and never carries a tag's data. It is refused, with nothing
+      sent, when it is an import that did not carry every sheet, when a
+      name the import gave a program tag is not exactly one tag on the
+      controller, when it names a tag the controller lacks in that scope
+      and type (a block the edit adds included) or an alias, when it
+      names a controller tag its program also has, when a block it adds
+      would share a backing tag with a block in another routine, when it
+      draws nothing, and when a stored setting the source states (an
+      initializer's, or a literal on a call's pin) differs from the
+      controller's; a refusal a download would clear offers one (LGA-059).
+      Before the import,
+      it warns of each timer it wires back in that was timing when last
+      scanned. After the import the routine is read back and compared
+      sheet by sheet, IDs, element order and the case of names aside.
+    source: "#the-loop"
+    tests:
+      - go ./logix/deploy TestFBDOnlineEditSendsNoDataAndVerifies
+      - go ./logix/deploy TestFBDOnlineEditThatDoesNotVerifyIsInDoubt
+      - go ./logix/deploy TestSessionEditsAnFBDRoutine
+      - go ./logix/deploy TestSessionRefusesAnFBDTagTheControllerLacks
+      - go ./logix/deploy TestFBDPlanRefuses
+      - go ./logix/deploy TestFBDPlanLeavesAWiredPinsValueAlone
+      - go ./logix/deploy TestFBDPlanRefusesAPartialWithData
+      - go ./logix/writer TestFBDOnlineCarriesNoDataAndListsTheSettings
+      - go ./logix/writer TestFBDOnlineLeavesAWiredPinOut
+      - go ./logix/writer TestFBDUploadWritesTheExportsOwnTags
+      - go ./logix/writer TestFBDUploadRefusesAPromotedNameThatIsNotOneTag
+      - go ./lang/l5x TestFBDLogicIgnoresIDsAndElementOrder
+      - go ./lang/l5x TestFBDLogicSeesEachChange
+      - go ./logix/deploy TestFBDSettingWithoutAControllerValue
+      - go ./logix/facade TestDeployErrorFBDNeedsDownloadOffersADownload
+      - go ./cmd/naut TestLogixDeployNeedsDownloadWayOut
+      - go ./logix/deploy TestFBDEditWarnsOfATimerWiredBackInMidTiming
+      - go ./logix/deploy TestFBDPlanRefusesAChangedCallLiteral
+      - go ./lang/l5x TestFBDLogicComparesNamesWithoutCase
+      - go ./lang/l5x TestFBDLogicReadsOnlyNumberLiteralsAsNumbers
+    partial: true
+    note: >-
+      In CI against a fake agent. On an Echo controller (v38, 2026-12-06),
+      with an imported one-sheet FBD routine running: six refused edits (a
+      new tag, an added block, a changed timer preset, an incomplete
+      import, a promoted name the controller lacks, a merged drawing) sent
+      nothing, and a drift after each found the controller unchanged. A
+      rewire and then two added sheets (a TONR and an add-on instruction
+      wired in) went online, verified with element positions compared, so
+      Studio keeps x,y; the blocks' stored settings were kept. The editor's
+      session path removed the two sheets in 3.4 s once open and verified.
+      Restoring the original routine left no logic drift. A TONR wired back
+      in after days unscanned, left timing, added the whole gap to ACC on
+      its first scan and was done at once: the controller's timer, not
+      data the edit sent, and the reason for the warning.
+
+  - id: LGA-058
+    claim: >-
+      A download goes plan first. Without --yes, `naut logix deploy
+      --download` (and the editor's plan step) builds the project, uploads
+      the controller and says what the download will do: the controller's
+      name, processor, revision and (reached directly) serial, its mode and
+      that it stops, every I/O module and any the download removes, the
+      values kept and reset, the logic differences, and a token. The token
+      covers the controller's logic (data type and Add-On Instruction
+      definitions included, where a rung sits in the export not), modules,
+      tag set, identity and whether it runs, the project as written (its
+      source and nautilus.yaml) and the options, never a value. A download is refused before anything is built or
+      sent when the controller holds another project or processor, when it
+      would remove a module the project does not list (unless
+      --remove-modules), when target.logix.serial pins another unit or an
+      unreadable serial, when the typed confirmation is not the
+      controller's name or is missing for a controller in Run (any
+      controller, for a download confirmed by flags: LGA-061), and when the
+      controller no longer matches the confirmed plan. Program mode is its
+      own step, read back: a controller that stays in Run is refused with
+      nothing downloaded. The mode is read again after the build, and a
+      controller that stopped or started since its plan is refused with
+      nothing changed. --run-after puts a controller that was in Run back
+      in Run only after the verify, and reports one that stays stopped. The editor's server refuses a
+      download without the plan token and the typed name. `naut logix
+      download <acd>` checks the typed name against the controller and the
+      project, and a download call of its that fails is in doubt (OUTCOME
+      UNKNOWN), except the SDK's refusal of a plain download in Run.
+    source: "#the-downloads-plan-and-confirmation"
+    tests:
+      - go ./logix/deploy TestPlanTokenIgnoresValuesButNotLogic
+      - go ./logix/deploy TestDownloadRefusesAStalePlan
+      - go ./logix/deploy TestDownloadNeedsTheControllersNameTyped
+      - go ./logix/deploy TestDownloadRefusesAnotherController
+      - go ./logix/deploy TestDownloadProgramModeStepAndRunAfter
+      - go ./logix/deploy TestPlanLinesSayWhatHappens
+      - go ./logix/deploy TestDownloadRefusesAControllerThatChangedModeSincePlan
+      - go ./logix/deploy TestRunAfterReadsTheModeBack
+      - go ./logix/facade TestDeployStreamDownload
+      - go ./logix/facade TestDeployStreamPlan
+      - go ./logix/facade TestRunAfterAVerifiedDownload
+      - go ./cmd/naut TestLogixDeployDownloadWithoutYesPrintsThePlan
+      - go ./cmd/naut TestLogixDownloadNameGate
+      - go ./cmd/naut TestLogixDownloadFailureIsInDoubt
+    partial: true
+    note: >-
+      In CI against a fake agent. On an Echo controller (v38, 2026-12-06):
+      the plan of a ladder project read the serial over ListIdentity and
+      named the mode change and 78 logic differences; its token stayed the
+      same over ten minutes of runs with the controller in Run. A wrong
+      name, no name for the controller in Run, a project with another
+      name, and a stale token were each refused with nothing sent, and a
+      drift after found the controller unchanged. The plan's own command
+      downloaded, switched to Program mode as its own step, verified and
+      put the controller back in Run (3 min 6 s); the same command again
+      was refused as a changed plan. The gated `naut logix download`
+      refused a wrong name and restored the original project, with no
+      logic drift after. The keyswitch (Echo has none), module lines (a
+      chassis-less controller) and the serial pin are covered by tests
+      only.
+
+  - id: LGA-059
+    claim: >-
+      An FBD program downloads on the controller's own project: the upload
+      is copied, the routine overwrite-imported into it with every tag it
+      names carrying the upload's whole tag (attributes, description,
+      comments, data), built, read back and downloaded, and the verify
+      checks the stated settings. Every value is kept as of the upload
+      except the stored settings the source states, which the plan lists
+      and its token covers with the controller's value of each; I/O never
+      changes. Any difference the plan does not list, in logic,
+      definitions, modules, any tag's data (integers exactly, a REAL as
+      stored), attributes or other data, or a new tag's value, refuses the
+      download, each named, nothing sent; so
+      do a controller with no project, --reset-values, a retyped or alias
+      tag, a missing program or definition, a new tag of a type whose data
+      is not measured, and a setting whose packed place is not known.
+    source: "#the-downloads-plan-and-confirmation"
+    tests:
+      - go ./logix/deploy TestFBDDownloadKeepsValuesAndChangesTheStatedSetting
+      - go ./logix/deploy TestFBDDownloadReadBackRefusesWhatThePlanDidNotSay
+      - go ./logix/deploy TestFBDDownloadReadBackCatchesAResetTag
+      - go ./logix/deploy TestFBDDownloadRefusalsByName
+      - go ./logix/deploy TestFBDDownloadTokenCoversOnlyThePlannedSettings
+      - go ./logix/deploy TestFBDDownloadKeepsTagAttributes
+      - go ./logix/deploy TestFBDDownloadReadBackComparesIntegersExactly
+      - go ./logix/deploy TestSameSettingAndScalar
+      - go ./logix/deploy TestFBDDownloadReadsBackANewTagsValue
+      - go ./logix/deploy TestFBDDownloadReadBackComparesMessageDataRaw
+      - go ./logix/deploy TestFBDDownloadVerifiesTheSettings
+      - go ./logix/deploy TestNewTagDataFailsClosed
+      - go ./logix/deploy TestPatchL5K
+      - go ./logix/writer TestFBDTimerDataIsStudiosWholeData
+      - go ./logix/facade TestProgramInfoLanguage
+      - go ./logix/facade TestDeployErrorFBDNeedsDownloadOffersADownload
+    partial: true
+    note: >-
+      In CI against a fake agent whose overwrite import does what Studio's
+      did. On an Echo controller (v38, 2026-12-06), on copies of its upload:
+      an overwrite import reset every context tag the partial named unless
+      it carried the upload's data; carried, the read-back showed only the
+      planned change (a timer's PRE 600000 to 5000, its ACC and hidden words
+      kept), an Add-On Instruction instance's locals kept, and a routine the
+      program lacked created. Of the writer's FBD block types only
+      FBD_TIMER needs its packed data for a new tag's preset to land. Then
+      on the controller: the plan's read-back found no false difference,
+      its token held over runs in Run, a download with --run-after verified
+      and went back to Run (3 min 6 s) with the planned presets and every
+      other value kept, and through `naut logix serve` GET /api/program
+      answered "fbd", a stale plan was refused (409), and the reviewed plan
+      downloaded and verified. Restored, with no logic drift after. Later
+      the same day, on copies only: an overwrite import applied the
+      partial's ExternalAccess and Description to tags the controller had
+      (so each tag carries the upload's own), and a plan with the stricter
+      read-back (attributes, exact integers, new tags' values) read back
+      clean. Data in a Message or Alarm format is compared in tests only:
+      the lab project has none.
+
+  - id: LGA-060
+    claim: >-
+      With target.logix.host set, a download reads the controller's change
+      counters before its upload and again just before it changes the
+      controller, and refuses, nothing sent, when they moved or cannot be
+      read the second time. They count only when the controller that
+      answers them has the serial the comm path reaches, and every counter
+      answers; otherwise the plan says NOT CHECKED, and why. A plan made
+      checked never confirms a download that is not.
+    source: "#the-downloads-plan-and-confirmation"
+    tests:
+      - go ./logix/deploy TestChangeSignalGuardsTheDownload
+      - go ./logix/deploy TestFBDDownloadCheckedPlanNeverConfirmsAnUncheckedRun
+      - go ./eip/logix TestParseChangeSignatureTakesEchosReplies
+      - go ./eip/logix TestParseChangeSignatureRefusesAnUnsupportedAttribute
+      - go ./cmd/naut TestServeDownloadOptionsReadTheChangeSignalFromTheManifestNow
+      - go ./logix/deploy TestPlanLinesSayWhatHappens
+      - go ./logix/facade TestDeployErrorFBDDownloadRefusals
+    partial: true
+    note: >-
+      The counters are CIP class 0xAC instance 1, attributes 1, 2, 3, 4 and
+      10. On an Echo controller (v38, 2026-12-06) they read in about 2 ms,
+      held still while tag values moved, changed on a download (attributes
+      3 and 4) and on an online edit (attribute 1). The Identity object's
+      serial, read over the same connection, matched the serial the comm
+      path's ListIdentity reads, and the plan said checked. The refusal
+      itself is covered by tests only.
+  - id: LGA-061
+    claim: >-
+      A download confirmed by flags (`naut logix deploy --download --yes`,
+      `naut logix download --yes`) goes only to a controller whose
+      project says target.logix.downloads: allowed. The default is
+      refused: the plan is printed and the download refused, nothing sent,
+      exit status 4. Allowed, it still needs --confirm with the
+      controller's name, whatever the mode, and every check of the
+      download still applies; a --comm-path that is not the target's is
+      refused, and so is a logixd that is not target.logix.agent when the
+      manifest sets one. A loud DOWNLOAD CONFIRMED BY FLAGS line naming
+      the controller, its path and the logixd goes out after the build
+      and every check, right before the controller is changed. `naut
+      logix download` needs --project with that opt-in for the ACD's
+      controller, goes to its comm path and logixd by default, and checks
+      a target.logix.serial pin, refusing a serial it cannot read. naut
+      check refuses any other value. A download whose caller does not say
+      how it was confirmed is refused. A download from the editor, where
+      the person types the name, does not read the setting.
+    source: "#downloads-confirmed-by-flags"
+    tests:
+      - go ./logix/deploy TestDownloadConfirmedByFlags
+      - go ./logix/deploy TestFBDDownloadConfirmedByFlags
+      - go ./logix/deploy TestDownloadNeedsTheControllersNameTyped
+      - go ./cmd/naut TestLogixDeployFlagDownloadGate
+      - go ./cmd/naut TestLogixDownloadNeedsTheProjectsOptIn
+      - go ./cmd/naut TestCheckLogixDownloadsValue
+      - go ./logix/deploy TestFlagDownloadLoudLineIsTheLastThingBeforeTheWrite
+      - go ./cmd/naut TestLogixDeployFlagDownloadStaysOnTheProjectsAgent
+      - go ./cmd/naut TestLogixDownloadBindsToTheProjectsTarget
+    partial: true
+    note: >-
+      In CI against a fake agent. Not yet run on an Echo controller.
+
+  - id: LGA-062
+    claim: >-
+      A download confirmed by flags to a target that allows it leaves an
+      audit entry in the project's journal (audit.path; a relative path is
+      the working directory's), written by the command with no runtime
+      around, in the chain `naut audit verify` checks. No audit.path, a
+      journal it cannot open, or an intent the journal will not take
+      refuses the download with nothing sent. The intent (logix.download,
+      result unknown) is durable before anything changes the controller,
+      the Program-mode step included, and the loud line names it and the
+      journal. An entry resolving it says verified (deploy), downloaded,
+      not verified (naut logix download), refused or outcome unknown; a
+      refusal before the intent is one refused entry. Who ran it is the OS
+      user and the pipeline's variables, marked self-asserted, and neither
+      the logixd token nor a password in a logixd URL is ever in an entry.
+      After the intent, only a refusal known to come before the write
+      (keyswitch, the SDK refusing a download in Run) is recorded as
+      refused; any other answer is outcome unknown. The journal is not
+      held between entries.
+    source: "#its-audit-entry"
+    tests:
+      - go ./cmd/naut TestLogixDeployFlagDownloadAuditVerified
+      - go ./cmd/naut TestLogixDeployFlagDownloadAuditOutcomeUnknown
+      - go ./cmd/naut TestLogixDeployFlagDownloadAuditRefused
+      - go ./cmd/naut TestLogixFlagDownloadRefusedWithoutItsJournal
+      - go ./cmd/naut TestLogixDownloadAuditOutcomes
+      - go ./cmd/naut TestLogixFlagDownloadAuditPathIsTheWorkingDirectorys
+      - go ./cmd/naut TestLogixDownloadAuditFields
+      - go ./cmd/naut TestLogixFlagDownloadAuditKeepsURLCredentialsOut
+      - go ./cmd/naut TestLogixDownloadAuditRefusals
+      - go ./cmd/naut TestLogixDeployFlagDownloadAuditKeyswitchRefusal
+      - go ./cmd/naut TestDownloadAuditOutcomeNoPathSays
+      - go ./cmd/naut TestDownloadAuditDoesNotHoldTheJournal
+      - go ./logix/deploy TestBeforeDownloadIsTheRecordBeforeTheWrite
+    partial: true
+    note: >-
+      In CI against a fake agent. Not yet run on an Echo controller.

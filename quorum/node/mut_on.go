@@ -47,6 +47,9 @@ var mutations = []string{
 	"reply_inc_unbound",              // a witness vote reply counts whatever incarnation its certificate names (#710 2b)
 	"witness_ops_any_inc",            // a witness answer to a call that is not a vote counts under any incarnation's certificate (#710 2b)
 	"bound_reply_keeps_conn",         // a reply refused by its certificate keeps its connection (#710 2b)
+	"unbound_refusal_keeps_conn",     // a witness refusal under an uncounted certificate keeps its connection (#1120)
+	"unbound_close_uncapped",         // an unbound witness refusal closes on every vote, not once a lease (#1384 review)
+	"unbound_close_on_no_answer",     // a witness call with no answer closes the connections (#1384 review)
 	"unadopted_reply_heard",          // a reply from a witness incarnation not adopted counts in full (#710 2b, Fable)
 	"witness_refusals_unbound",       // a witness refusal under an incarnation the pair does not count raises conditions (#710 2b, Fable)
 	"witness_unlocked",               // the witness's state directory isn't locked to one process
@@ -116,6 +119,32 @@ var mutations = []string{
 	"lease_mismatch_never_clears",    // node: a lease refusal stays raised after the voter takes the lease again (#710 1 s lease)
 	"lease_clear_on_wait",            // node: a voter's restart wait, which still takes a lease it refuses after, clears a lease refusal (#710 1 s lease review)
 	"lease_refusal_one_way",          // node: a refusal given and one received share one report, so a pair whose leases differ flaps (#710 1 s lease)
+	"write_timed_from_take",          // node: a voter state write is timed from when the writer takes it, not from the oldest ask: its queue behind a write in flight goes unseen (#1436)
+	"slow_write_at_budget",           // node: a slow voter state write is warned of only past the whole write budget, when the pair may already be unable to elect (#1436)
+	"slow_write_unlimited",           // node: every slow voter state write is warned of, unlimited (#1436)
+	"late_grant_any_miss",            // node: a grant a write released to no waiter counts as late though a re-ask of the same campaign was answered by it (#1436)
+	"leaderless_from_boot",           // node: the no-leader report counts from the start, not from the end of the restart wait (#1436)
+	"leaderless_never_quiet",         // node: the no-leader error is logged where a report of its own already covers it (an uncommissioned controller) (#1436)
+	"cause_cut_as_slow",              // node: the no-leader cause says a voter that does not answer at all has not confirmed its write, blaming its disk for a cut link (#1436)
+	"own_disk_blamed_always",         // node: the no-leader cause blames this controller's own slow disk though its grant would make no majority (#1436)
+	"driver_drops_unseen",            // node: a campaign reply the driver drops (an unadopted witness incarnation, a fenced state) leaves the no-leader cause saying the voter is silent (#1436)
+	"probe_error_as_info",            // node: the start-up write probe logs a disk too slow for the lease as info, not an error (#1436)
+	"witness_write_by_own_lease",     // node: the witness judges a pair's write times by its own --lease, not the pair's (#1436)
+	"words_stale_at_backoff",         // node: a voter's campaign word goes stale after two leases, so the no-leader cause flips at the look that ends an unheard campaign's back-off (#1436, Fable)
+	"answered_unbound",               // node: a witness answer under a certificate this controller does not count proves the witness reachable, so the no-leader cause blames its write (#1436, Fable)
+
+	"leaderless_alarm_one_episode",         // node: the no-leader alarm keeps one episode across spells, so a page queued in one spell may leave in the next (#1436)
+	"leaderless_alarm_second_never_defers", // node: the second-named controller raises the no-leader alarm despite the first's fresh word that it pages it: paged twice (#1436)
+	"leaderless_alarm_stale_word",          // node: the second-named controller defers to the first's no-leader alarm word however old, and whether or not the first still answers: paged by nobody (#1436)
+	"leaderless_alarm_no_grace",            // node: the second-named controller raises the no-leader alarm at once, before the first's word can come: paged twice (#1436)
+	"leaderless_alarm_unlatched",           // node: a controller drops the no-leader alarm when the first's word comes back, so a flapping link pages again at each hand-off (#1436)
+	"leaderless_alarm_uncommissioned",      // node: an uncommissioned controller (a pair being set up) raises the no-leader alarm (#1436)
+	"leaderless_alarm_reach_any_relay",     // node: one witness reply naming a promise to the peer silences the no-leader alarm, so a duel across a cut link pages nobody (#1436, Fable)
+	"leaderless_alarm_relay_gap_unseen",    // node: the witness's promise to the peer counts as renewed across a gap with no reply, so a duel across a cut link pages nobody (#1436, Fable)
+	"leaderless_word_unbound",              // node: the no-leader alarm word in a hello answer is not bound by its MAC: anyone between the controllers can silence the second's page (#1436)
+
+	"write_dedup_off",           // node: a re-ask's write of a Seq already on disk is written again: two fsyncs for one promise on a slow card (#1436 PR 2)
+	"write_dedup_failed_counts", // node: a failed write counts as written, so the re-ask queued behind it is skipped and the promise never reaches disk: the voter grants it nothing, silently (#1436 PR 2, F25)
 }
 
 // guessPeerAPI is what a standby named before the hello announced the

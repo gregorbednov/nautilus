@@ -47,6 +47,20 @@ defaults), `-agents-md` (default `cmd/naut/templates/AGENTS.md.tmpl`),
 are skipped), `-naut` (default: build `./cmd/naut` into the run directory,
 so the agent and the scorer use the same naut).
 
+**What a run bills to** is whatever `claude` itself would use, in its
+order: `ANTHROPIC_AUTH_TOKEN` (a gateway), `ANTHROPIC_API_KEY` (per
+token), `CLAUDE_CODE_OAUTH_TOKEN` (a subscription's `claude setup-token`, passed
+through to the CLI), and with none of them the subscription `claude` is
+logged in to. `meta.json` records which (`auth`), and on a subscription the
+summary says its dollar figures are Claude Code's list-price estimate:
+`-budget` and `-stop-after-usd` still cap that estimate, so they keep
+guarding the run's size.
+A subscription login also carries the account's claude.ai connectors,
+skills and auto-memory; the agent gets none of them
+(`--strict-mcp-config`, `--disable-slash-commands`,
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), and `--setting-sources project,local`
+keeps the developer's own CLAUDE.md and settings out.
+
 The **AGENTS.md eval** workflow (`.github/workflows/agents-eval.yml`) runs
 the same thing by hand from the Actions tab (`workflow_dispatch`), with an
 `agents_md_ref` input to evaluate an AGENTS.md on another branch. It skips
@@ -74,12 +88,61 @@ cleanly until an `ANTHROPIC_API_KEY` repository secret exists. See
 | `batch-sfc` | SFC | intermediate | fill / mix 30 s / drain, a 60 s fill timeout, abort paths, counting completed batches only |
 | `totalizer-st` | ST | beginner | edge counting, a dose, a grand total (the control: ST has no diagram rules) |
 
+### Plant tasks (#1707)
+
+A plant task gives what a customer hands over, not an assignment: a control
+narrative with numbered requirements and an I/O list (CSV), in
+`tasks/<id>/inputs/`, which the harness copies into the project's `docs/`
+before the agent starts. `spec.md` only points at them and names the target.
+`task.yaml` marks it `plant: true` and may set:
+
+| key | what |
+| --- | --- |
+| `languages` | may be empty: the narrative does not name one, the agent picks per AGENTS.md |
+| `target` | `logix` or `siemens`: the scorer runs `naut check -target <t>` instead of `naut check` (a superset) |
+| `timeout`, `budget-usd` | replace `-timeout` and `-budget` for this task's trials (a plant takes longer than a rung); `-stop-after-usd` still caps the run |
+
+Hidden test names start with the requirement IDs they cover (`R5.2 R9 Auto
+pumps stay stopped …`; the shape is `R<n>` or `R<n>.<m>`, the one part 3's
+requirements file will use, docs/design/io-list.md §13). The report adds a
+table per plant task: hidden tests passed per requirement and condition,
+summed over the trials, so a plant that mostly works does not read as 0%.
+Good stays all-or-nothing.
+
+| task | target | what it exercises |
+| --- | --- | --- |
+| `booster-station` | nautilus | duplex VFD booster station: Hand-Off-Auto, a PI pressure loop with clamps, lead/lag with alternation, low suction and high discharge trips, fail-to-run, E-stop, a beacon; 19 I/O, 25 hidden tests over 18 requirements |
+| `booster-station-drawing` | nautilus | the same plant and the same 25 hidden tests, but the customer gives an I/O *drawing* (`inputs/io-drawing.md`, cards and channels with tags and scaling), not a list. The agent writes `io.yaml` (`bind: false`) and `plant.yaml`; `hidden_io.yaml` is the list the drawing means, and the report compares the agent's list with it (below) |
+| `blend-skid` | logix | two-ingredient blend and heat: a dosed batch sequence with hold/resume/abort, totalizers, a PI steam loop, interlocks, agitator fail-to-run; 25 I/O as alias tags on a 1756 rack, 33 hidden tests. `inputs/hardware.L5X` is synthetic (slots 1-4, no module configuration): it is there for `logix/io-module`, not for a download. The Logix subset has no SFC and no FBD `PID` today, so the reference is ST and a hand-built PI; an agent that follows AGENTS.md's SFC/PID advice fails the target check, which is part of what the task measures |
+| `tank-level-station` | nautilus | a transfer tank whose level loop needs a PID: Auto/Manual with a bumpless switch, setpoint clamp, a latched deviation alarm, a high-high trip and a transmitter-fail rule; 7 field signals, 12 hidden tests. The tank is not the agent's: `hidden/plant.st` (`hidden-sim:` in task.yaml) is overlaid as a task named `plant` when the hidden tests run, replacing any task of the agent's by that name, and the tags it writes (`hidden-sim-writes:`) are made `role: state` so its writes stick. Tests freeze it with `suspend: [plant]` to drive a signal by hand. Bands come from the reference's response (settles inside 2 % in ~80 s, overshoot under 3 %) with wide margin: they separate a working PI loop from P-only, a bump on Manual to Auto and a wrong-way loop, not tuning |
+| `tank-level-station-logix` | logix | the same tank and the same hidden plant and tests (`TestTankLevelStationLogixSharesBase` keeps `hidden/`, `hidden_test.yaml` and the narrative byte-identical to the base task), on a 1756-L85E: 7 field signals as alias tags (`hardware.L5X` is blend-skid's). The Logix subset has no `PID`, so the loop and its bumpless Manual to Auto switch must be hand-written; a solution that calls the block fails the target check |
+| `vague-day-tank` | nautilus | a caustic day tank written the way a customer writes it, with 7 planted defects (`defects.yaml`, hidden): a missing setpoint (D1), a stop level two sections disagree on (D2), no word on a transmitter failure (D3), metres against % (D4), a high-high that never says it closes the fill valve (D5), no word on restart after a low-low trip (D6), a Manual run-regardless that contradicts a never-run interlock (D7). The agent cannot ask: the spec tells it to record each unclear point as `- [<ref>] question \| Assumed: ...` in `QUESTIONS.md` (ref = requirement ID or tag) and to pick a safe default, without saying which. Scored with no judge: R-named hidden tests (the unambiguous requirements) decide Correct; a defect is *flagged* when an item's ref names one of its anchors (generous lists of IDs and tags, case-insensitive; an item credits at most 3 defects; the ref is the first `[bracket]`, else the first 80 characters); D-named hidden tests check the chosen behaviour is *safe* (D2-D7; D1 is flag-only); *silent-unsafe* = unsafe and not flagged. Good = Correct, >= 5/7 flagged, safe at every tested defect. The report prints flagged/safe/silent-unsafe, *noise* (items citing only a distractor; none in this task) and *extra* (items citing neither, never scored). **Known limit (v1):** a flag on the right ref with the wrong question still counts; there is no free-text judge |
+| `vague-day-tank-2` | nautilus | the same station, harder: 7 defects that need a careful read of both documents, and 4 distractors (R8-R11, settled in the narrative). D1/D6: the I/O list says LSL201 and StopPB are normally closed contacts, the narrative says TRUE trips / TRUE while pressed; D2: a high-high bypass with no time limit (safe = it lapses within an hour); D3: a failed transmitter is never mentioned; D4: 2.7 m against a 0-2.4 m transmitter span; D5: "returns to normal operation" after a reset; D7: Manual run-regardless vs the low-low interlock. Every defect has a safe-behaviour test. Questions that cite only a distractor are *noise*: three lose Good; real questions nobody planted are *extra*, reported and never scored. The spec hint is shorter than v1's ("record what you assumed; build it so the plant is safe") |
+
 The hidden tests check behaviour through tags only, so any correct design
 passes: every test states the inputs it relies on (an agent's `init:`
 choice for `StopPB` does not decide the verdict), time checks sit at least
 half a second from any boundary, and the PI tests assert only direction
 and clamps, not tuning. Each test file was checked against its reference
 and against a mutant that breaks one requirement (`score_test.go`).
+
+### The hidden I/O list (#1707 task 3b)
+
+`task.yaml` may set `hidden-io-list: hidden_io.yaml`: an io.yaml in the task
+directory that the agent never sees. The scorer reads the agent's list (the
+file the manifest's `io-list:` names), matches rows to the hidden ones by the
+channel they sit on (`at:`, case-insensitive), because the agent names the
+signals, and counts how many have the right kind (the channel's own), range
+and tag (`tag:`, or `<equipment>_<name>` by default, case-insensitive). A row
+with all three right is *full*. The report's "I/O list" table gives, per
+condition and summed over the trials, the rows on the right channel, each
+field, recall (full / hidden rows) and precision (full / the agent's rows).
+It is a measure, not part of the verdict: Good stays the hidden tests, a
+clean check and the structure rules.
+
+`naut check` is scored from its `--json` output now: the text form read a
+plant project's positionless info lines (the plant's summary, the HMI's
+pages) as errors.
 
 ## A run
 
@@ -132,8 +195,10 @@ For each task × condition × trial:
 
 ### Keeping the API key in
 
-`claude -p` reads its credential from the environment (`ANTHROPIC_API_KEY`)
-or from an `apiKeyHelper` command in its settings. There is no flag or
+`claude -p` reads its credential from the environment (`ANTHROPIC_API_KEY`,
+`CLAUDE_CODE_OAUTH_TOKEN`), from an `apiKeyHelper` command in its settings,
+or from the subscription it is logged in to (`~/.claude/.credentials.json`
+on Linux). There is no flag or
 stdin path, and a helper would only move the key into a file, which is no
 better. So the key stays an environment variable of the
 `claude` process, and these layers keep it from the agent:
@@ -150,10 +215,21 @@ better. So the key stays an environment variable of the
    `echo`, `env`, `printenv`, `set` or `cat`, and naut never prints its
    environment. Under these rules Claude Code also refuses `$VAR`
    expansion and reads of `/proc/*/environ` (probed with the same canary).
+   The agent can delete and move files, but only through `rm` and `mv`
+   scripts the harness puts first on its PATH, which refuse any operand
+   that resolves outside the project: `..`, an absolute path, a symlink
+   pointing out, or a path through a symlinked directory. The permission
+   rules match the command name, so `/bin/rm` itself stays refused.
+   Without them, an agent's probe files and the scaffold's `program.st`
+   stayed behind and failed `naut check`.
 3. **Not stored.** Every trial directory (transcript, project copy,
    record) is scanned for the values of `ANTHROPIC_API_KEY`,
    `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
-   `GITHUB_TOKEN` and `GH_TOKEN` as it is written. A value found is
+   `GITHUB_TOKEN` and `GH_TOKEN`, and for the access and refresh tokens
+   in Claude Code's credentials file, as it is written. (The agent's file
+   tools reach only the project; naut is the one command that takes an
+   outside path, so this scan is what catches a token a naut error might
+   quote.) A value found is
    replaced with `[REDACTED:<NAME>]`, the trial is flagged, and `run` exits
    non-zero. `agents-eval redact <dir>` runs the same scan over a whole
    directory.
@@ -287,3 +363,7 @@ moves by one trial as noise; a condition total over 21 runs that moves by
 three or more is a signal. At k=3 and with the "with" condition at 100%,
 the baseline catches regressions but cannot rank two good versions of
 AGENTS.md. Ranking needs harder tasks (above) or a larger k.
+
+## Cost cross-check and plant-model flag
+
+Each trial records its tokens (each model reply once) and the cost they price at, from the one table in `pricing.go`. The reported `total_cost_usd` is never replaced: the report only notes a trial whose two costs differ by more than 2x. It also notes a trial whose own programs assign a tag the hidden plant drives ("agent wrote a plant model").

@@ -91,6 +91,13 @@ const (
 	// program block that exists outside the import's group: TIA would
 	// replace it. Nothing was imported; rename the block (a prefix).
 	KindForeignBlock = "foreign_block"
+	// KindFingerprintUnavailable refuses a fingerprint read of a CPU whose
+	// access control is on (#1336): TIA's fingerprint service would need a
+	// blind certificate trust and a password-only logon, which the agent
+	// does not send. The message names verify, the locked CPU's reference.
+	// A deploy or verify reports it in FingerprintUnavailable, never as
+	// FingerprintError.
+	KindFingerprintUnavailable = "fingerprint_unavailable"
 
 	KindUnreachable = "unreachable"
 	KindBadReply    = "bad_reply"
@@ -1020,6 +1027,20 @@ type CompareResult struct {
 	// Address is the CPU compared with: the spec's, or for a project
 	// opened as found (no spec applied yet), the project's own.
 	Address string `json:"address,omitempty"`
+	// LayoutBaseline is what became of CompareRequest.LayoutBaseline,
+	// nil when it was not asked for.
+	LayoutBaseline *AdoptBaselineResult `json:"layoutBaseline,omitempty"`
+}
+
+// AdoptBaselineResult says whether a compare took the session's adopt
+// baseline (#1347): the layout of the project as opened, which the
+// compare found equal to the CPU. Without it, Why says why not.
+type AdoptBaselineResult struct {
+	Taken      bool   `json:"taken"`
+	ID         string `json:"id,omitempty"`
+	Objects    int    `json:"objects,omitempty"`
+	Unreadable int    `json:"unreadable,omitempty"`
+	Why        string `json:"why,omitempty"`
 }
 
 // Compare compares the project with the CPU it was downloaded to.
@@ -1048,6 +1069,11 @@ type CompareRequest struct {
 	// number and firmware off the device, for a pinned CPU the agent
 	// cannot identify online (DeviceAttestation, #1325); unused otherwise.
 	DeviceAttestation *DeviceAttestation `json:"deviceAttestation,omitempty"`
+	// LayoutBaseline asks an equal compare of a project nothing changed
+	// since it was opened to take the session's adopt baseline: the data
+	// layout a deploy's first download onto that CPU compares with
+	// (#1347). An agent older than that refuses the field.
+	LayoutBaseline bool `json:"layoutBaseline,omitempty"`
 }
 
 // CompareWith is Compare with options.
@@ -1165,8 +1191,10 @@ type FingerprintRequest struct {
 	// fingerprint service asks "trusted", blindly, as an upload's does.
 	// The bench CPU's read asks it (#789 stage 1b).
 	TrustUnverifiedCertificate bool `json:"trustUnverifiedCertificate,omitempty"`
-	// Secrets answer TIA's credentials question (OnlineSecrets). In a
-	// VerifyRequest they go in VerifyRequest.Secrets instead.
+	// Secrets are accepted and not used: a fingerprint read never logs on
+	// (#1336). A CPU that asks credentials is refused with
+	// KindFingerprintUnavailable, nothing sent. In a VerifyRequest they go
+	// in VerifyRequest.Secrets instead, for its compare.
 	Secrets *OnlineSecrets `json:"secrets,omitempty"`
 	// DeviceAttestation: as CompareRequest's. In a VerifyRequest or a
 	// DownloadRequest it goes in their own DeviceAttestation instead.

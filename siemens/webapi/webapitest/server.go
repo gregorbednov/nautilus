@@ -20,20 +20,32 @@
 //     entries (default 3200, the manual's example; a 1510SP's size is
 //     unmeasured).
 //
+// Permissions, per the manual: PlcProgram.Read and Browse need read_value,
+// Write write_value, Plc.ReadOperatingMode and DiagnosticBuffer.Browse
+// read_diagnostics, Plc.RequestChangeOperatingMode change_operating_mode.
+//
 // Values: BOOL takes a JSON boolean; the integer types (SINT…ULINT, BYTE…
 // LWORD) take a whole number in the type's range; REAL and LREAL any
 // number; STRING and WSTRING a string no longer than MaxLength (default
 // 254); CHAR a one-character string. NOT modelled, and refused on write
 // as unsupported: TIME, LTIME, DATE, TOD, DT, LDT, DTL, arrays as a whole
 // and structs. Their JSON encoding on a real CPU is unverified until S2b.
+//
+// A top-level browse answers as the bench 1510SP (FW 3.1) did (#1500 PR4):
+// a data block (a top-level "struct") as datatype "datablock" with its
+// db_number, has_children only when it has members; a tag-table tag (a
+// Var with an Area) with its address and area. Nothing tells an instance
+// DB from a global one: the CPU says nothing either.
 package webapitest
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -56,6 +68,14 @@ type Var struct {
 	Value     any
 	ReadOnly  bool
 	MaxLength int // STRING/WSTRING; default 254
+	// DBNumber is a data block's number (a top-level "struct").
+	DBNumber int
+	// Area and Address make a top-level variable a tag-table tag: "I",
+	// "Q" or "M", and "%ID0".
+	Area, Address string
+	// Dims are an array's element counts per dimension (browse only; a
+	// read of the whole array is not modelled).
+	Dims []int
 }
 
 // DiagEntry is one diagnostic buffer entry in the fake.
@@ -98,6 +118,13 @@ type Server struct {
 	MaxSessions int
 	// Now is the clock; default time.Now.
 	Now func() time.Time
+	// KeepAliveMax, when > 0, closes a connection after that many requests
+	// on it (the answer to the last says Connection: close), as a 1510SP on
+	// FW 3.1 does after 100 (#1500 bench). HandshakeDelay is what each new
+	// connection costs before its TLS handshake (~160 ms on that CPU).
+	// Set both before Start.
+	KeepAliveMax   int
+	HandshakeDelay time.Duration
 	// FailAfter, when > 0, answers HTTP 503 to every request after the
 	// FailAfter-th, to test what a caller does when a bulk request is lost.
 	FailAfter int
@@ -112,7 +139,19 @@ type Server struct {
 	Logins   int // successful Api.Login calls
 
 	loginAttempts int
-	writeError    int // when set, every PlcProgram.Write answers this code
+	writeError    int            // when set, every PlcProgram.Write answers this code
+	browseError   int            // when set, every PlcProgram.Browse answers this code
+	browseErrorOf map[string]int // a PlcProgram.Browse of these symbols answers the code
+	onBrowse      func(sym string) int
+	holdWrite     *writeHold
+	writeLog      []string       // Writes
+	writeRequests int            // WriteRequests
+	modeError     int            // FailMode
+	delay         time.Duration  // SetDelay
+	conns         int            // Conns
+	inFlight      int            // requests being served now
+	maxInFlight   int            // MaxInFlight
+	perConn       map[string]int // requests per connection (KeepAliveMax)
 }
 
 type session struct {
@@ -129,10 +168,37 @@ func New() *Server {
 // It returns the base URL and the SHA-256 of its certificate, to pin.
 func (s *Server) Start(t testing.TB) (url, certSHA256 string) {
 	t.Helper()
-	srv := httptest.NewTLSServer(s)
+	srv := httptest.NewUnstartedServer(s)
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			s.mu.Lock()
+			s.conns++
+			d := s.HandshakeDelay
+			s.mu.Unlock()
+			if d > 0 {
+				time.Sleep(d) // before the TLS handshake: a new connection's cost
+			}
+		}
+	}
+	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	sum := sha256.Sum256(srv.Certificate().Raw)
 	return srv.URL, hex.EncodeToString(sum[:])
+}
+
+// Conns counts the TCP connections clients opened to the fake: a client
+// that reuses its keep-alive connection opens one.
+func (s *Server) Conns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conns
+}
+
+// MaxInFlight is the most requests the fake was serving at once.
+func (s *Server) MaxInFlight() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxInFlight
 }
 
 // Expire forgets every token, as a CPU restart would.
@@ -191,12 +257,95 @@ func (s *Server) StopAnswering() {
 	}
 }
 
+// Answer undoes StopAnswering (and FailAfter): every later request is
+// answered again, as a CPU back on the network would.
+func (s *Server) Answer() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.FailAfter = 0
+}
+
 // FailWrites makes every later PlcProgram.Write answer the CPU error code
 // (webapi.CodeSystemIsBusy, say); 0 clears it.
 func (s *Server) FailWrites(code int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writeError = code
+}
+
+type writeHold struct {
+	held, release chan struct{}
+}
+
+// HoldWrites makes the next PlcProgram.Write wait, before the fake takes
+// its lock (so other requests go on), until release is called; held
+// closes once that write is waiting.
+func (s *Server) HoldWrites() (held <-chan struct{}, release func()) {
+	h := &writeHold{held: make(chan struct{}), release: make(chan struct{})}
+	s.mu.Lock()
+	s.holdWrite = h
+	s.mu.Unlock()
+	var once sync.Once
+	return h.held, func() { once.Do(func() { close(h.release) }) }
+}
+
+// SetDelay makes every later request wait d before it is answered (outside
+// the fake's lock), as a CPU whose web server is slow or stalls would; 0
+// clears it.
+func (s *Server) SetDelay(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.delay = d
+}
+
+// FailMode makes every later Plc.ReadOperatingMode answer the CPU error
+// code (webapi.CodeSystemIsBusy, say) while reads and writes still work;
+// 0 clears it.
+func (s *Server) FailMode(code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.modeError = code
+}
+
+// FailBrowse makes every later PlcProgram.Browse answer the CPU error
+// code (webapi.CodeSystemIsBusy, say) while reads and writes still work;
+// 0 clears it.
+func (s *Server) FailBrowse(code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.browseError = code
+}
+
+// FailBrowseOf makes a PlcProgram.Browse of sym answer the CPU error code
+// while every other browse works; 0 clears it.
+func (s *Server) FailBrowseOf(sym string, code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.browseErrorOf == nil {
+		s.browseErrorOf = map[string]int{}
+	}
+	if code == 0 {
+		delete(s.browseErrorOf, sym)
+		return
+	}
+	s.browseErrorOf[sym] = code
+}
+
+// OnBrowse calls f with every PlcProgram.Browse's symbol ("" for the top
+// level) before answering it; a nonzero code is answered instead. It runs
+// under the server's lock, so f must not call the server. nil clears it.
+func (s *Server) OnBrowse(f func(sym string) int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onBrowse = f
+}
+
+// SetMode sets the CPU's operating mode ("run" or "stop") while the
+// server runs, as a download that stops the CPU would.
+func (s *Server) SetMode(mode string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Mode = mode
 }
 
 // LoginAttempts counts every Api.Login, successful or not.
@@ -217,6 +366,23 @@ func (s *Server) AddDiag(e DiagEntry) {
 		s.Diag = s.Diag[:s.DiagMax]
 	}
 	s.DiagModified = e.Time
+}
+
+// Writes is every write the fake took, in order, as `symbol=value` (the
+// value as stored), and forgets them.
+func (s *Server) Writes() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.writeLog
+	s.writeLog = nil
+	return out
+}
+
+// WriteRequests is how many HTTP requests carried a PlcProgram.Write.
+func (s *Server) WriteRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeRequests
 }
 
 // Value returns a variable's current value.
@@ -296,16 +462,55 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	s.inFlight++
+	s.maxInFlight = max(s.maxInFlight, s.inFlight)
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inFlight--
+		s.mu.Unlock()
+	}()
+	// Read before the lock, so a held write (HoldWrites) waits without
+	// holding up the fake's other requests.
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<24))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	delay := s.delay
+	s.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if bytes.Contains(body, []byte(`"PlcProgram.Write"`)) {
+		s.mu.Lock()
+		h := s.holdWrite
+		s.holdWrite = nil
+		s.mu.Unlock()
+		if h != nil {
+			close(h.held)
+			<-h.release
+		}
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.defaults()
 	s.Requests++
+	if bytes.Contains(body, []byte(`"PlcProgram.Write"`)) {
+		s.writeRequests++
+	}
+	if s.KeepAliveMax > 0 {
+		if s.perConn == nil {
+			s.perConn = map[string]int{}
+		}
+		s.perConn[r.RemoteAddr]++
+		if s.perConn[r.RemoteAddr] >= s.KeepAliveMax {
+			w.Header().Set("Connection", "close")
+		}
+	}
 	if s.FailAfter < 0 || s.FailAfter > 0 && s.Requests > s.FailAfter {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, int64(s.MaxBody)+1))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if len(body) > s.MaxBody {
@@ -423,6 +628,12 @@ func (s *Server) dispatch(q rpcReq, token string) rpcResp {
 		}
 		return ok(out)
 	case "Plc.ReadOperatingMode":
+		if !can("read_diagnostics") {
+			return fail(2, "Permission denied")
+		}
+		if s.modeError != 0 {
+			return fail(s.modeError, "mode read failed")
+		}
 		return ok(s.Mode)
 	case "Plc.RequestChangeOperatingMode":
 		if !can("change_operating_mode") {
@@ -480,6 +691,7 @@ func (s *Server) dispatch(q rpcReq, token string) rpcResp {
 			return fail(-32602, "Invalid params: "+msg)
 		}
 		v.Value = val
+		s.writeLog = append(s.writeLog, fmt.Sprintf("%s=%v", p.Var, val))
 		return ok(true)
 	case "PlcProgram.Browse":
 		if !can("read_value") {
@@ -491,6 +703,17 @@ func (s *Server) dispatch(q rpcReq, token string) rpcResp {
 		}
 		if json.Unmarshal(q.Params, &p) != nil || (p.Mode != "children" && p.Mode != "var") {
 			return fail(-32602, "Invalid params")
+		}
+		if s.browseError != 0 {
+			return fail(s.browseError, "browse failed")
+		}
+		if code := s.browseErrorOf[p.Var]; code != 0 {
+			return fail(code, "browse failed")
+		}
+		if s.onBrowse != nil {
+			if code := s.onBrowse(p.Var); code != 0 {
+				return fail(code, "browse failed")
+			}
 		}
 		return s.browse(resp, p.Var, p.Mode)
 	case "DiagnosticBuffer.Browse":
@@ -583,8 +806,25 @@ func (s *Server) browse(resp rpcResp, v, mode string) rpcResp {
 		if i := strings.LastIndex(sym, "."); i >= 0 {
 			name = sym[i+1:]
 		}
-		return map[string]any{"name": strings.Trim(name, `"`), "datatype": x.Datatype,
-			"has_children": x.Datatype == "struct", "read_only": x.ReadOnly}
+		e := map[string]any{"name": strings.Trim(name, `"`), "datatype": x.Datatype,
+			"has_children": x.Datatype == "struct" && s.hasChildren(sym), "read_only": x.ReadOnly}
+		if !strings.Contains(sym, ".") { // top level: a data block or a tag-table tag
+			if x.Datatype == "struct" {
+				e["datatype"] = "datablock"
+				e["db_number"] = x.DBNumber
+			}
+			if x.Area != "" {
+				e["area"], e["address"] = x.Area, x.Address
+			}
+		}
+		if len(x.Dims) > 0 {
+			var dims []map[string]int
+			for _, n := range x.Dims {
+				dims = append(dims, map[string]int{"start_index": 0, "count": n})
+			}
+			e["array_dimensions"] = dims
+		}
+		return e
 	}
 	if mode == "var" {
 		x, found := s.Vars[v]
@@ -617,12 +857,31 @@ func (s *Server) browse(resp rpcResp, v, mode string) rpcResp {
 		}
 	}
 	sort.Strings(syms)
+	if v != "" && len(syms) == 0 {
+		// The bench S7-1500 (FW 3.1) answered a children browse of the
+		// instance DB of a program without statics this way; the fake
+		// answers so for any structure with no members.
+		resp.Error = &rpcErr{202, "Variable is not a structure"}
+		return resp
+	}
 	out := []map[string]any{}
 	for _, sym := range syms {
 		out = append(out, entry(sym, s.Vars[sym]))
 	}
 	resp.Result = out
 	return resp
+}
+
+// hasChildren reports whether any variable sits directly below sym: an
+// empty structure is listed without children, as the CPU lists an empty
+// FB instance (assumed: the bench answered 202 for an empty DB's browse).
+func (s *Server) hasChildren(sym string) bool {
+	for other := range s.Vars {
+		if i := strings.LastIndex(other, "."); i >= 0 && other[:i] == sym {
+			return true
+		}
+	}
+	return false
 }
 
 var intRange = map[string][2]float64{

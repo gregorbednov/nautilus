@@ -14,6 +14,7 @@ import (
 	"github.com/joyautomation/nautilus/eip/codegen"
 	"github.com/joyautomation/nautilus/eip/logix"
 	"github.com/joyautomation/nautilus/internal/project"
+	"github.com/joyautomation/nautilus/logix/deploy"
 	"gopkg.in/yaml.v3"
 )
 
@@ -49,6 +50,9 @@ func runEIP(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Print(eipUsage)
+		return 0
 	case "import":
 		return runEIPImport(args[1:])
 	case "tags":
@@ -69,6 +73,58 @@ func eipDial(host string, slot, port int) (*logix.Controller, error) {
 		opts = append(opts, logix.WithPort(port))
 	}
 	return logix.Dial(ctx, host, opts...)
+}
+
+// logixChangeSignal reads a Logix controller's change counters at
+// target.logix.host, with the serial of the controller that answers
+// them (deploy.Options.ChangeSignal): nil without a host, and the
+// download plan then says it is not checked. The vendor and serial are
+// the Identity object's over the same connection as the counters, so
+// they are the controller in the slot's, which the deploy matches with
+// the comm path's.
+func logixChangeSignal(p *logixProject) func(context.Context) (deploy.Signal, error) {
+	if p.host == "" {
+		return nil
+	}
+	host, slot, port := p.host, p.slot, p.port
+	return func(ctx context.Context) (deploy.Signal, error) {
+		opts := []logix.Option{logix.WithSlot(slot)}
+		if port != 0 {
+			opts = append(opts, logix.WithPort(port))
+		}
+		c, err := logix.Dial(ctx, host, opts...)
+		if err != nil {
+			return deploy.Signal{}, err
+		}
+		defer c.Close()
+		return readChangeSignal(ctx, c)
+	}
+}
+
+// changeReader is what readChangeSignal needs of a connected controller
+// (eip/logix Controller).
+type changeReader interface {
+	IdentityVendor(context.Context) (uint16, error)
+	IdentitySerial(context.Context) (uint32, error)
+	ChangeSignature(context.Context) (string, error)
+}
+
+// readChangeSignal reads one change signal: the vendor and serial the
+// deploy binds on (#1762), then the counters.
+func readChangeSignal(ctx context.Context, c changeReader) (deploy.Signal, error) {
+	vendor, err := c.IdentityVendor(ctx)
+	if err != nil {
+		return deploy.Signal{}, err
+	}
+	serial, err := c.IdentitySerial(ctx)
+	if err != nil {
+		return deploy.Signal{}, err
+	}
+	counters, err := c.ChangeSignature(ctx)
+	if err != nil {
+		return deploy.Signal{}, err
+	}
+	return deploy.Signal{Vendor: vendor, Serial: serial, Counters: counters}, nil
 }
 
 func splitPatterns(s string) []string {

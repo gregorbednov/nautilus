@@ -11,6 +11,8 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -23,6 +25,28 @@ import (
 	"github.com/joyautomation/nautilus/logix/logixd"
 )
 
+// withCounters makes the plane's online session read f's change counters
+// (#1757) for a comm path that reaches 10.0.0.5 directly, which answers
+// ListIdentity as the controller they come from: the session stays warm
+// across edits, as with target.logix.host set.
+func withCounters(t *testing.T, f *fakeLogixd) {
+	const serial = 1612697999
+	f.identity = map[string][]byte{"10.0.0.5": listIdentityReply(288, serial, "Emulate 5580 Controller")}
+	old := sessionSignal
+	t.Cleanup(func() { sessionSignal = old })
+	sessionSignal = func(*logixProject) func(context.Context) (deploy.Signal, error) {
+		return func(context.Context) (deploy.Signal, error) {
+			le := binary.LittleEndian
+			b := le.AppendUint16(nil, 5)
+			for i, v := range [][]byte{le.AppendUint16(nil, f.edits), le.AppendUint16(nil, 2), le.AppendUint32(nil, 7), le.AppendUint32(nil, 9), le.AppendUint32(nil, 11)} {
+				b = le.AppendUint16(b, []uint16{1, 2, 3, 4, 10}[i])
+				b = append(le.AppendUint16(b, 0), v...)
+			}
+			return deploy.Signal{Vendor: 1, Serial: serial, Counters: hex.EncodeToString(b)}, nil
+		}
+	}
+}
+
 // emptyLine is a controller named Line with no program in it yet.
 const emptyLine = `<?xml version="1.0"?><RSLogix5000Content><Controller Name="Line"><Programs/></Controller></RSLogix5000Content>`
 
@@ -30,9 +54,10 @@ func TestLogixServePlaneDownloadRewarmsTheSession(t *testing.T) {
 	t.Setenv("NAUTILUS_LOGIXD_URL", "")
 	f, url, stop := newFakeLogixd(t)
 	defer stop()
+	withCounters(t, f)
 	f.controllerL5X = emptyLine
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "nautilus.yaml"), []byte(fillManifest(url, "    comm-path: AB_ETH-1\\10.0.0.5\\Backplane\\0\n")), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "nautilus.yaml"), []byte(fillManifest(url, "    comm-path: EmulateEthernet\\10.0.0.5\n")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "Fill.ld"), []byte(fillLadder), 0o644); err != nil {
@@ -66,7 +91,7 @@ func TestLogixServePlaneDownloadRewarmsTheSession(t *testing.T) {
 		// The download's verification compares the controller's upload with
 		// what was sent: let the fake controller hold what the deploy
 		// generates, as a real one does after the download.
-		_, _ = plane.Download(ctx, fillLadder, facade.DownloadOptions{ProgramMode: true}, func(string) {})
+		_, _ = plane.Download(ctx, fillLadder, facade.DownloadOptions{ProgramMode: true, Confirm: "Line"}, func(string) {})
 		gen := ""
 		for name, raw := range f.files {
 			if strings.HasSuffix(name, "/Line.L5X") {
@@ -79,7 +104,7 @@ func TestLogixServePlaneDownloadRewarmsTheSession(t *testing.T) {
 		f.controllerL5X = gen
 
 		f.seen, lines = nil, nil
-		rep, err := plane.Download(ctx, fillLadder, facade.DownloadOptions{ProgramMode: true}, progress)
+		rep, err := plane.Download(ctx, fillLadder, facade.DownloadOptions{ProgramMode: true, Confirm: "Line"}, progress)
 		if err != nil || rep.Applied != deploy.Download || !rep.Verified {
 			t.Fatalf("download: %v %+v", err, rep)
 		}
@@ -140,7 +165,7 @@ func TestLogixServePlaneEditWaitsForTheWarmUp(t *testing.T) {
 		ctx := context.Background()
 		// A controller that runs what the project generates, as after a
 		// download.
-		_, _ = plane.Download(ctx, fillLadder, facade.DownloadOptions{ProgramMode: true}, func(string) {})
+		_, _ = plane.Download(ctx, fillLadder, facade.DownloadOptions{ProgramMode: true, Confirm: "Line"}, func(string) {})
 		for name, raw := range f.files {
 			if strings.HasSuffix(name, "/Line.L5X") {
 				f.controllerL5X = string(raw)
@@ -322,11 +347,106 @@ func TestLogixServePlaneRefusesADownloadInRunUpFront(t *testing.T) {
 			t.Errorf("work after the refusal: %v", f.seen)
 		}
 		f.seen = nil
-		if _, err := plane.Download(context.Background(), fillLadder, facade.DownloadOptions{ProgramMode: true}, func(string) {}); errors.As(err, &se) {
+		if _, err := plane.Download(context.Background(), fillLadder, facade.DownloadOptions{ProgramMode: true, Confirm: "Line"}, func(string) {}); errors.As(err, &se) {
 			t.Errorf("program mode was refused: %v", err)
 		}
 		if indexOf(f.seen, "/download") < 0 {
 			t.Errorf("program mode did not download: %v", f.seen)
+		}
+		return 0
+	})
+}
+
+// #1410: a download whose request is already gone still closes the
+// held online session (on its own bounded time), not leaves the agent
+// holding the project online for its reaper.
+func TestLogixServePlaneDownloadClosesTheSessionPastACancelledRequest(t *testing.T) {
+	t.Setenv("NAUTILUS_LOGIXD_URL", "")
+	f, url, stop := newFakeLogixd(t)
+	defer stop()
+	f.controllerL5X = emptyLine
+	f.mode = "Program"
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "nautilus.yaml"), []byte(fillManifest(url, "    comm-path: AB_ETH-1\\10.0.0.5\\Backplane\\0\n")), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "Fill.ld"), []byte(fillLadder), 0o644)
+	p, err := loadLogixProject(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captureStderr(t, func() int {
+		plane, release := logixProgramPlane(dir, p, logixd.New(url, ""))
+		defer release()
+		_, _ = plane.Deploy(context.Background(), fillLadder, func(string) {}) // opens a session
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f.seen = nil
+		_, _ = plane.Download(ctx, fillLadder, facade.DownloadOptions{}, func(string) {})
+		if indexOf(f.seen, "DELETE /v1/sessions/") < 0 {
+			t.Errorf("the held session was not closed for a cancelled request: %v", f.seen)
+		}
+		return 0
+	})
+}
+
+// The online edit compares with nautilus.yaml as it is now, not as the
+// server read it at start (#1700): an alias moved while the server runs is
+// refused as a tag change. An unchanged manifest keeps the warm session.
+func TestLogixServePlaneEditReadsTheManifestAgain(t *testing.T) {
+	t.Setenv("NAUTILUS_LOGIXD_URL", "")
+	f, url, stop := newFakeLogixd(t)
+	defer stop()
+	withCounters(t, f)
+	f.controllerL5X = emptyLine
+	dir := t.TempDir()
+	manifest := func(target string) {
+		m := strings.Replace(fillManifest(url, "    comm-path: EmulateEthernet\\10.0.0.5\n"),
+			"  - { name: Start, role: input, init: false }", `  - { name: Start, role: input, type: BOOL, alias: "`+target+`" }`, 1)
+		if err := os.WriteFile(filepath.Join(dir, "nautilus.yaml"), []byte(m), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest("Unused.0")
+	if err := os.WriteFile(filepath.Join(dir, "Fill.ld"), []byte(fillLadder), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := loadLogixProject(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captureStderr(t, func() int {
+		plane, release := logixProgramPlane(dir, p, logixd.New(url, ""))
+		defer release()
+		ctx := context.Background()
+		// Download, and let the fake controller hold what was generated.
+		_, derr := plane.Download(ctx, fillLadder, facade.DownloadOptions{ProgramMode: true, Confirm: "Line"}, func(string) {})
+		_ = derr // the empty controller fails the verify; the fake then holds what was sent
+		for name, raw := range f.files {
+			if strings.HasSuffix(name, "/Line.L5X") {
+				f.controllerL5X = string(raw)
+			}
+		}
+		if !strings.Contains(f.controllerL5X, `AliasFor="Unused.0"`) {
+			t.Fatalf("the controller does not hold Start as an alias of Unused.0")
+		}
+		plane.Warm(ctx, func(string) {})
+
+		// Unchanged manifest: the edit stays warm.
+		f.seen = nil
+		edited := strings.Replace(fillLadder, "RUNG step Start", "RUNG step /Start", 1)
+		// (The fake agent cannot answer the warm edit's verify, as in
+		// TestLogixServePlaneDownloadRewarmsTheSession: only the calls
+		// count here.)
+		_, _ = plane.Deploy(ctx, edited, func(string) {})
+		if indexOf(f.seen, "/upload-to-new") >= 0 || indexOf(f.seen, "/import-rungs") < 0 {
+			t.Errorf("an unchanged manifest did not edit warm: %v", f.seen)
+		}
+
+		// The alias moves while the server runs.
+		manifest("Unused.1")
+		_, err := plane.Deploy(ctx, fillLadder, func(string) {})
+		var nd *deploy.NeedsDownloadError
+		if !errors.As(err, &nd) || !strings.Contains(err.Error(), "tag Start: alias of Unused.0 vs alias of Unused.1") {
+			t.Errorf("an edit after the alias moved: %v, want a refusal naming it", err)
 		}
 		return 0
 	})

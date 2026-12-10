@@ -43,6 +43,50 @@ so it runs on an ARM64 IPC and reports that release's version. Pass the
 `naut` inside the archive, not the archive itself; `naut build` refuses
 anything that is not an executable.
 
+### The runtime image
+
+:::note[Not in a release yet]
+The image is on `main` and ships with v0.24: no `ghcr.io/joyautomation/naut` tag exists for v0.23.x. Until then, build a controller with `naut build`.
+:::
+
+If you would rather not build a controller, run a project from plain files
+with the official image, `ghcr.io/joyautomation/naut` (linux/amd64 and
+linux/arm64, the release's own static `naut` on distroless, no shell):
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -v "$PWD/myproject:/project" --user "$(id -u):$(id -g)" \
+  ghcr.io/joyautomation/naut:latest
+```
+
+It runs `naut run /project`, so the folder you mount is any project with a
+`nautilus.yaml`. `--user` makes the container write the project's own state
+(the audit journal, retained values) as you; without it the image runs as
+`nonroot` (65532), which needs a folder it can write. The tag API and
+dashboard are on port 8080 of the container.
+
+**The image serves that port on every interface, and a project without
+`auth:` has a writable tag API for whoever can reach it.** Set `auth:` (see
+[Auth](/guides/auth/)) before you expose the port beyond a lab network, or
+publish it on `127.0.0.1` only, as the command above does.
+
+Tags: `vX.Y.Z` for each release, `X.Y` for the latest patch of a minor, and
+`latest` for the newest stable release (a patch cut from an older release
+branch never moves `latest` or `X.Y` backwards). A prerelease (`vX.Y.Z-rc1`) is only
+ever its own tag. Pin a `vX.Y.Z` in production.
+
+To bake a project into your own image, start `FROM` it:
+
+```dockerfile
+FROM ghcr.io/joyautomation/naut:v0.24.0
+COPY . /project
+```
+
+`naut run` builds the project's operator screens every time it starts, which
+is slow on a small ARM board (see below): for a project with screens, build a
+controller with `naut build` and use the Dockerfile `naut new --deploy`
+writes instead.
+
 ### Build the screens off the box
 
 `naut build` also builds the project's operator screens and ships them inside the
@@ -407,6 +451,17 @@ Going back is `naut deploy rollback` from either.
 box. It installs, updates, rolls back, backs up and restores, deploys a
 release that cannot start and one that hangs, and asserts after every
 step which release answers and that a retained setpoint survived.
+
+## Moving a site's configuration
+
+A nautilus project is text files in git, so a site's configuration is that
+repository. To hand one to another site, archive it
+(`git archive --format=tar.gz -o site.tar.gz HEAD`, tracked files only) and
+start the new project from the unpacked tree, or clone it and drop the
+history; then edit what differs, on the configuration screen or in the files
+(both produce the same commit), and run `naut check`. Passwords, tokens,
+secrets and contacts live in the controller's state directory, not the
+project, so an archive carries none of them.
 
 ## HTTPS
 

@@ -55,11 +55,28 @@ type If struct {
 
 func (*If) stmtNode() {}
 
+// For is ST FOR (#1427, "do what most PLCs do"): the start, end and step
+// are evaluated once, at 64 bits; the counter starts at start and is
+// tested before each pass; each pass stores the counter into the loop
+// variable and runs the body, then the counter steps. A pass whose counter
+// the variable's type cannot hold faults the scan, as an index out of
+// bounds does. After the loop the variable holds the counter's exit value,
+// the first value that failed the test (end + step when the step lands on
+// end, start when no pass ran), wrapped to the type as TIA's own FOR
+// leaves it. EXIT and RETURN leave the variable as the pass left it. A
+// body that writes the variable does not steer the loop.
 type For struct {
 	Slot       int // loop variable slot (always TypeInt in phase 1)
 	Start, End Expr
 	Step       Expr // nil ⇒ 1
 	Body       []Stmt
+	// Var and Type name the loop variable for the fault message.
+	Var, Type string
+	// Ranged is set for a declared integer narrower than 64 bits, whose
+	// values are Lo..Hi; Wrap is its width (nil for a 64-bit variable).
+	Ranged bool
+	Lo, Hi int64
+	Wrap   *Wrap
 }
 
 func (*For) stmtNode() {}
@@ -282,6 +299,21 @@ type FBCall struct {
 	Def      *FBDef     // resolved FB type
 	Inputs   []FBInput  // bindings for this invocation, in source order
 	Outputs  []FBOutput // post-step copies from FB output slots to caller lvalues
+	// Refs bind VAR_IN_OUT pins of a block type by reference: for this
+	// call only, the pin is the caller's instance (FBRef).
+	Refs []FBRef
+}
+
+// FBRef binds a VAR_IN_OUT pin of a function-block type (IEC 61131-3
+// ed.3; a Logix AOI InOut of another AOI's type) to the caller's instance
+// Target. For the call, the callee's slot SlotIdx holds the caller's
+// *FBInstance itself, so calls and member reads and writes through the pin
+// act on it; after the call the slot holds its own placeholder instance
+// again. No reference outlives the call: a frame between calls never holds
+// one (an image, a retain save, an online edit read frames only then).
+type FBRef struct {
+	SlotIdx int
+	Target  LValue
 }
 
 func (*FBCall) stmtNode() {}

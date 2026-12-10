@@ -18,6 +18,7 @@ import (
 	nio "github.com/joyautomation/nautilus/io"
 	"github.com/joyautomation/nautilus/lang/ir"
 	"github.com/joyautomation/nautilus/runtime"
+	"github.com/joyautomation/nautilus/wirebind"
 )
 
 // simulated stands in for a field driver: a loopback that is always
@@ -29,6 +30,9 @@ type simulated struct {
 	*nio.Memory
 	typ    string
 	inputs []string
+	// running are companions besides __Online that read TRUE: a siemens
+	// driver's <name>__Run (the simulated CPU is in RUN).
+	running []string
 }
 
 func (s *simulated) InputNames() []string { return s.inputs }
@@ -64,7 +68,11 @@ func buildDriver(_ fs.FS, d DriverConfig) (nio.Driver, error) {
 	case "runtime": // the runtime's own health: real in the browser too
 		return newRuntimeStatus(d)
 	}
-	return &simulated{Memory: nio.NewMemory(), typ: strings.ToLower(d.Type)}, nil
+	s := &simulated{Memory: nio.NewMemory(), typ: strings.ToLower(d.Type)}
+	if s.typ == "siemens" {
+		s.running = []string{siemensRunTagFor(d.Name)}
+	}
+	return s, nil
 }
 
 func driverHealth(nio.Driver) func() bool { return nil }
@@ -76,11 +84,9 @@ func commsDriver(d nio.Driver) bool {
 
 func simulateDrivers(defs []runtime.TagDef, d nio.Driver) {
 	var first *simulated
+	running := map[string]bool{}
 	var find func(nio.Driver)
 	find = func(d nio.Driver) {
-		if first != nil {
-			return
-		}
 		if m, ok := d.(*nio.Multi); ok {
 			for _, c := range m.Children() {
 				find(c.Driver)
@@ -88,7 +94,12 @@ func simulateDrivers(defs []runtime.TagDef, d nio.Driver) {
 			return
 		}
 		if s, ok := d.(*simulated); ok {
-			first = s
+			if first == nil {
+				first = s
+			}
+			for _, n := range s.running {
+				running[n] = true
+			}
 		}
 	}
 	find(d)
@@ -101,7 +112,7 @@ func simulateDrivers(defs []runtime.TagDef, d nio.Driver) {
 			continue
 		}
 		first.inputs = append(first.inputs, def.Name)
-		if strings.HasSuffix(def.Name, "__Online") {
+		if strings.HasSuffix(def.Name, "__Online") || running[def.Name] {
 			online[def.Name] = true
 		}
 	}
@@ -123,10 +134,13 @@ func platformNotices(m Manifest) []string {
 		if name == "" {
 			name = t
 		}
-		out = append(out, fmt.Sprintf("driver %s (%s) is simulated: its inputs hold their init: values and its devices read as online. Install naut to run it against real equipment.", name, t))
+		out = append(out, fmt.Sprintf("driver %s (%s) is simulated: its inputs hold their init: values and its devices read as online (a siemens CPU as in RUN). Install naut to run it against real equipment.", name, t))
 	}
 	for _, c := range m.Channels {
 		out = append(out, fmt.Sprintf("channel %s (%s) reaches no peer in the browser: its READ and WRITE blocks report ERROR with STATUS -2. Install naut to run them against real equipment.", c.Name, strings.ToLower(c.Type)))
+	}
+	if m.wired != nil && len(m.wired.Instances) > 0 {
+		out = append(out, "instances: their Modbus, OPC UA and EtherNet/IP connections are simulated, so a device member reads as not connected until a test gives it, and each member's address (a Modbus register, an OPC UA node, a controller tag) is checked by naut check, not here. Install naut to run them against real equipment.")
 	}
 	if m.OPCUA != nil {
 		out = append(out, "opcua: the OPC UA server is off in the browser (nothing can connect to a tab). Install naut to serve this project's tags over OPC UA.")
@@ -136,6 +150,42 @@ func platformNotices(m Manifest) []string {
 	}
 	return out
 }
+
+// oneSimulated: in the browser every field driver is simulated, and a
+// simulated driver declares no outputs, so an io.Multi of them cannot route
+// (it runs alone). When every driver of a set is simulated, one stands in
+// for them all: the first, which claims every declared input and reads
+// every __Online TRUE (simulateDrivers), as a lone driver does.
+func oneSimulated(named []nio.NamedDriver) (nio.Driver, bool) {
+	for _, n := range named {
+		if _, ok := n.Driver.(*simulated); !ok {
+			return nil, false
+		}
+	}
+	return named[0].Driver, len(named) > 0
+}
+
+// oneDriverPerModbusDevice: the playground does not apply the one-device
+// rule (#1721): every field driver is simulated, and nothing dials a device.
+func oneDriverPerModbusDevice(fs.FS, []nio.NamedDriver, []DriverConfig) error { return nil }
+
+// withWiredOPCUA: in the browser every driver is simulated and an
+// address is checked by naut check, not here, so an instance's own OPC UA
+// connection only needs a driver of its name for its inputs and companion.
+func withWiredOPCUA(configs, _ []DriverConfig, set *wirebind.Set) ([]DriverConfig, error) {
+	for _, in := range set.InstancesList() {
+		for _, c := range in.Conns {
+			if c.DriverType == "opcua-client" && !c.Shared {
+				configs = append(configs, DriverConfig{Type: "opcua-client", Name: c.ID})
+			}
+		}
+	}
+	return configs, nil
+}
+
+// wiredWarnings: the playground simulates the instances' connections, so
+// it has nothing to say about how they connect (naut check does).
+func wiredWarnings(*Manifest) []string { return nil }
 
 func checkTakeoverHold(*TakeoverHoldConfig, []TagConfig, []nio.NamedDriver) error { return nil }
 

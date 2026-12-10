@@ -161,6 +161,9 @@ of the previous scan, and a rung below reads this scan's, as on any PLC. To capt
 variable** at the call site, use the standard's output binding:
 `t2:TON(PT := T#5S, ET => Elapsed)` — the one way ladder stores a
 non-BOOL (coils only assign BOOL). `=>` works in ST and FBD calls too.
+`ET => Elapsed` stores exactly as `Elapsed := t2.ET` would, so it follows the
+assignment's type rules and is refused where the assignment is: a REAL output
+bound to an INT names the same error as `MyInt := pid1.CV`.
 
 An instance is a local of its program, so **another task's program cannot
 name it**: tasks share only tags. `t2.Q` there — or `Owner.t2.Q` through
@@ -246,7 +249,10 @@ Logix controller scope is.
 - **Its type** is the tag's `type:` (any elementary type, a project `TYPE`,
   or an `ARRAY` of either), else the type its `init:` implies (`TRUE` BOOL,
   a number REAL, `T#5s` TIME, other text STRING). A tag with neither cannot
-  be typed; naming it is an error that says to give it a `type:`.
+  be typed; naming it is an error that says to give it a `type:`. A tag
+  typed only by a number `init:` is a REAL, so passing it to an INT input of
+  a block is refused, and the error says so: `tag In has no type:, so it
+  is REAL; give it type: INT`.
 - **`VAR_EXTERNAL` stays legal**, as IEC's explicit form, and must agree with
   a stated `type:` (an error at the declaration otherwise). Two programs
   binding one untyped tag with different types is an error naming both.
@@ -311,6 +317,9 @@ details, `type:` forms and `init:` forms (TIME members, arrays).
   the way of ordinary mixed arithmetic.
 - `TIME` counts **milliseconds** internally. Literals: `T#500MS`, `T#5S`,
   `T#2M30S`. TIME values compare with the ordinary comparisons.
+- Numeric literals take single `_` separators between digits, as IEC
+  61131-3 writes them: `1_000_000`, `16#FFFF_FFFF`, `2#1010_1010`,
+  `DINT#16#FF_FF`, `1_000.5`. Pinned in `lang/conformance/st-literal-underscores`.
 - Mixed numeric arguments promote to REAL; comparing or combining a
   STRING with a number is an error, not a coercion.
 - A `TYPE` is a first-class type: a UDT can be a variable, a tag, a struct
@@ -538,6 +547,13 @@ and words 0..1, so `d.%X32` or `w.16` on a `WORD` is a compile error that
 names the type. Ladder contacts and coils and FBD wires take every form
 (`Alarms.%X3`). Pinned in `lang/conformance/st-partial-access`.
 
+A value from outside the program can sit outside its type's range (an
+`INT` forced to 70000; see the integer rules above). A bit or part write
+that holds the sign bit cuts it to the declared width: `x.15 := TRUE` on
+that `INT` gives 16#9170, -28304. Any other bit or part write leaves the
+bits above the width as they are (`x.%B0 := 1` gives 16#1_1101), and the
+program's next assignment of `x` cuts them.
+
 Shifts and rotates act on the first operand's declared width (#782): `ROL`
 of a `WORD` at 16#8000 by 1 is 1, `SHL` past 16 bits leaves 0, and
 `ROL(BYTE#1, 9)` is 2. A computed operand keeps its type (`w AND 16#FFFF`
@@ -570,7 +586,8 @@ clamp to the string instead of faulting.
 `FIRST_SCAN()` is how a program seeds state from the world once: a ladder
 function contact `FIRST_SCAN() { next := Clock.SECOND }`, or
 `IF FIRST_SCAN() THEN … END_IF;` in ST. Each task's program has its own
-first scan. On a Logix controller it is the status flag `S:FS`.
+first scan. At start it waits for the field drivers' first delivery (up
+to 2 s), so it reads live inputs, not their `init:` values. On a Logix controller it is the status flag `S:FS`.
 
 ### Redundancy
 
@@ -1069,7 +1086,6 @@ The rules, all of them enforced at compile time:
 | The argument must be **assignable**: a variable, a struct field, an array element, or a `VAR_EXTERNAL` tag | the block writes back to it; an expression has nowhere to write |
 | The argument's type must match the pin **exactly** | a reference cannot convert, so an `INT` variable does not stand in for a `REAL` pin |
 | Every `VAR_IN_OUT` must be bound at **every** call site | there is no default for a reference |
-| The pin's own type may not be a function block | an instance is retained state, not a value; nothing in the language copies one |
 
 Mechanically the pin is copied in before the block's body runs and copied
 back to the same variable after it — the observable behaviour of "by
@@ -1077,6 +1093,38 @@ reference" for scan code, and what makes a `VAR_IN_OUT` bound to a
 `VAR_EXTERNAL` UDT round-trip through the tag store as one whole-struct
 write. Two calls in one scan bound to different variables each see and
 update their own.
+
+#### A block instance as a VAR_IN_OUT
+
+A `VAR_IN_OUT` may be a function block (IEC 61131-3 ed.3; a Logix AOI
+InOut of another AOI's type). The caller passes one of its own
+instances, a local, an array element, or a global instance its PROGRAM
+calls, and for that call the pin **is** that instance: the block's call of
+the pin steps it, and its member reads and writes land in it. Nothing is
+copied:
+
+```iecst
+FUNCTION_BLOCK Monitor
+VAR_IN_OUT AI : Analog; END_VAR
+VAR_OUTPUT Seen : REAL; END_VAR
+AI(Raw := 5.0);      (* steps the caller's Analog *)
+Seen := AI.Value;
+END_FUNCTION_BLOCK
+```
+
+```iecst
+VAR a : Analog; m : Monitor; END_VAR
+m(AI := a);          (* a is the instance m steps *)
+```
+
+The argument must be an instance of that very block, never an expression,
+and the pin is used through its members and calls, never assigned whole.
+Between calls the pin holds an empty instance of its block, never the
+caller's, so a watch, the API's live values and a retain save leave it
+out. A global instance may be passed only by the PROGRAM that calls it:
+passing it is calling it. The Logix writer emits the pin as an InOut
+parameter of the AOI's type; the Siemens writer does not translate it yet
+(`siemens/fb-inout-instance`).
 
 `FUNCTION`s have no `VAR_IN_OUT` (or `VAR_OUTPUT`): an IEC function is a
 single return value, and the compiler says so.

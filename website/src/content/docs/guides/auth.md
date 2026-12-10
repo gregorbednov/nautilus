@@ -25,17 +25,27 @@ naut run                               # restart it if it was running: auth: is 
 - **What it leaves alone.** Nothing else in the file changes. It refuses a manifest that already has an `auth:` block, and it checks that the result loads before writing it.
 - **Next steps.** Each command prints the next step.
 
+- **Another user, or another role:** `naut auth grant bob supervisor` writes `bob: [supervisor]` into `auth.users` (`--area <area>` to scope it). `naut auth revoke bob supervisor` takes it away again, and a user left with no role is removed. Either keeps the rest of the file, comments included, says what it changed, and refuses a role or area the block doesn't define, naming those there are. `naut users add bob --role supervisor` adds the password and the grant in one step, in a project's checkout. `--oidc` does the same for an OIDC name in `auth.oidc.users`. Add `--host <controller>` to any of them and the running controller takes the change at once, with no restart (see [Changing a role on a running controller](#changing-a-role-on-a-running-controller)).
 - **A token for a script or VS Code:** `naut users token alice`.
 - **An OPC UA client that writes as itself:** `naut opcua trust <thumbprint> --as scada:operator` (see [OPC UA](#opc-ua)).
-- **Restart `naut run` after a change to `nautilus.yaml`.** The `auth:` block is read at start. Changes to users and tokens (`naut users`) take effect at once.
+- **Restart `naut run` after a change to `nautilus.yaml`.** The `auth:` block is read at start. Changes to users and tokens (`naut users`) take effect at once, and so does a grant or revoke given `--host`.
 
 With `auth:`, every request needs a credential, reads included, unless you set `anonymous: viewer`.
+
+**Try it from a terminal.** A browser is the usual way in. From a script, send a personal access token (`naut users token alice` prints it once). The controller's self-signed certificate is not trusted by `curl` yet, hence `-k`; the endpoints are in the [HTTP API](/guides/http-api/):
+
+```sh
+curl -sk https://localhost:8080/api/me -H "Authorization: Bearer $TOKEN"
+curl -sk -X POST https://localhost:8080/api/tags -H "Authorization: Bearer $TOKEN" -d '{"name":"Setpoint","value":61.5}'
+```
+
+A sign-in with `curl` (`POST /api/signin`) must send an `Origin` header that is the controller's own (`-H 'Origin: https://localhost:8080'`), the same rule as a browser write. A forced tag refuses a write (`409`) until the force is removed. Values written this way are kept across a restart only when the project has a `retain:` section.
 
 ## The `auth:` block
 
 ```yaml
 auth:
-  anonymous: none            # what a request with no credential may do: none or viewer
+  anonymous: none            # what a request with no credential may do: none, viewer, or a role that only views
   token-role: administrator  # NAUTILUS_TOKEN's role (the default)
   session: 12h               # how long a browser sign-in lasts (1m to 168h)
   elevation: 15m             # how long its password counts for the elevated permissions (1m to 12h)
@@ -94,7 +104,7 @@ With an `auth:` block, reading needs the `read` permission (every built-in role 
 - **Every `GET` under `/api/`**: tags, the live stream, alarms, forces, the program, I/O, `/api/cluster`, `/api/history` and the rest. No credential is a `401`, a role without `read` a `403`, an unknown token a `401` (never taken as anonymous).
 - **A page.** A browser that opens the dashboard or an HMI screen without a session is sent to `/signin`, and comes back to the page afterwards. The page's own files (scripts, styles, fonts, images) are served to anyone: they hold no tag values, though an HMI build does name its tags.
 - **Without a credential**, only `GET /api/me`, the sign-in page and routes, `/healthz` and `/readyz` answer.
-- **`anonymous: viewer`** lets a request with no credential read, as before `auth:` existed (a wall screen nobody signs in to). `anonymous: none` is the default.
+- **`anonymous: viewer`** lets a request with no credential read, as before `auth:` existed (a wall screen nobody signs in to). `anonymous: none` is the default. To let it view less, name a role of your own that allows nothing beyond `read` and `camera`. For a lobby screen that shows the plant but not its cameras, add `lobby: {inherits: viewer, deny: [camera]}` under `roles:`, then set `anonymous: lobby`. A role that allows anything more is refused when the manifest loads. With `camera`, a request with no credential watches cameras but cannot stop one (`ptz/stop` needs a sign-in).
 - **An open live stream ends** when its session does: at sign-out, when the user is disabled, removed or given a new password, and when the session expires. A stream opened with a personal access token ends within about two seconds of the token being revoked or its user disabled. The page shows the stream as lost; reloading it goes to the sign-in page.
 
 **Monitoring, scripts and other services send a token.** A probe or monitor that reads `/api/cluster` or `/api/history`, the historian, or a script reading tags needs a credential that holds `read`: a service token with the `viewer` role (`service-tokens: {monitor: viewer}`), or a personal access token of a user with that role. To find the leader without a credential, use `/readyz`.
@@ -105,7 +115,7 @@ With an `auth:` block, reading needs the `read` permission (every built-in role 
 
 | | `200 ok` | `503 not ready` |
 |---|---|---|
-| `GET /healthz` | the controller serves HTTP (every replica) | never |
+| `GET /healthz` | the controller serves HTTP (a standby too) | never |
 | `GET /readyz` | a controller without redundancy, or the leader | a standby, no leader known, or a leader whose scans have stopped |
 
 Point a liveness probe at `/healthz` (a standby answers it, so it is never restarted for standing by) and a load balancer or floating address that should reach only the leader at `/readyz`. The deployment `naut new --deploy` generates probes `/healthz`.
@@ -116,6 +126,7 @@ A user named in `auth.users` signs in with a password kept on the controller. `n
 
 ```sh
 sudo naut users add akhan          # asks for the password twice
+naut users add bob --role operator # in a checkout: the password and bob's grant in auth.users
 sudo naut users passwd akhan
 sudo naut users disable akhan      # no sign-in, and none of akhan's tokens works
 sudo naut users token akhan        # a personal access token, shown once
@@ -126,11 +137,59 @@ sudo naut users list               # also the OIDC pins
 ```
 
 - **Where the file lives.** The users file (`users.json`, argon2id password hashes and SHA-256 token hashes) is kept in the controller's state directory: `auth.state-dir`, else systemd's `$STATE_DIRECTORY` (`/var/lib/nautilus` on a box `naut deploy` set up). It is never inside the project. On the box, the built controller answers the same subcommands: `sudo /opt/nautilus/current/controller users --state-dir /var/lib/nautilus list`.
-- **Changes take effect at once.** A running controller picks a change up within a second. It journals each one (`users.change`) under the operating-system user who made it.
+- **Changes take effect at once.** A running controller re-reads the file within a second, and at once when a sign-in or token it doesn't know comes in (at most four times a second, however many). It journals each change (`users.change`) under the operating-system user who made it.
 - **Fails closed.** If the controller can't read the file, or others may read it, no local user can sign in or use a token until it is fixed. The system alarm `nautilus.users-file` is up meanwhile.
 - **A box user the manifest doesn't name can't sign in.** The file holds credentials only; `auth.users` grants the roles.
 
 A **personal access token** acts as its user, with the user's roles. Scripts and the VS Code extension (`nautilus.token`) use one.
+
+## Changing a role on a running controller
+
+`--host` sends a grant or revoke to the running controller, which applies it to the next request. It sends `NAUTILUS_TOKEN`, which must hold the `users` permission (an administrator's personal access token, or the controller's own token):
+
+```sh
+export NAUTILUS_TOKEN=...                          # naut users token <you> on the box
+naut auth revoke jsmith operator --host plc1      # the manifest here, and plc1 now
+naut auth grant --oidc lee@corp.example viewer --host plc1
+```
+
+- **In a project's checkout** the command edits `nautilus.yaml` as without `--host`, then changes the controller. It prints both. If the controller refuses, it says the manifest changed and the controller did not.
+- **On the box, or anywhere without the project**, it changes the controller only and says so: make the same change in the project, or the next deploy shows a difference (below). A built controller answers the same commands (`/opt/nautilus/current/controller auth revoke jsmith operator --host <its address>`).
+- **What changes:** a local user's grants and an OIDC name's (`auth.oidc.users`). Roles, areas, `anonymous`, `token-role`, service tokens, OPC UA certificates, OIDC groups, `session` and `elevation` still take a restart.
+
+**A revoke takes effect when the command returns.** If it takes away anything the person held, even one role of two:
+
+- every browser session they hold ends, so their next page asks them to sign in again
+- their open live streams and camera views are checked again at once, and close if they may no longer read or view
+- their personal access tokens, OPC UA sessions and subscriptions, ack links and push subscriptions are judged against the new grants at their next use (an OPC UA subscription within its next sweep, 100 ms by default)
+
+A grant that only adds ends nothing.
+
+**Where it is kept.** The controller writes the change to `live-grants.json` beside the users file (same directory, mode 0600, controller-owned). Each entry holds the person's whole grant list and the manifest's list it replaced. When the controller starts, it holds each entry against the manifest it was built with:
+
+| The manifest says | What applies | Journal |
+| --- | --- | --- |
+| the same as the live change (it reached git and was deployed) | the manifest's; the entry is dropped | `auth.grants-reconciled` |
+| what the live change replaced (an older build) | the live change | `auth.grants-kept` |
+| something else (git changed since) | the **lesser** of the two: only what both allow | `auth.grants-differ` |
+
+A difference raises the `nautilus.live-grants` system alarm until someone settles it. `naut auth status --host <controller>` lists every entry, and for a difference names both lists and the command that settles it: `naut auth reset <name> --host <controller>`, which takes the manifest's grants. A grant to that person is refused until then (their live list alone may hold more than the lesser does). A revoke is allowed and keeps the lesser.
+
+**A revoke never comes back by accident.** A restart on a manifest that still grants the role keeps it revoked. Once a deploy carries the revoke, the entry is dropped and the manifest rules again: deploying an older build after that (a rollback) brings back what that build grants, as it would without live changes. If `live-grants.json` cannot be read (bad JSON, open to other users, not the controller's own), no local user and no OIDC name holds any role until it is fixed and the controller restarted: the alarm stands and the journal says `auth.live-grants-unavailable`. OIDC groups, service tokens and `NAUTILUS_TOKEN` keep working, so an administrator can still get in.
+
+**Who may change what.** A grant gives only a role whose permissions the giver holds: a custom role with `users` and little else can't make anyone an administrator. A revoke that would leave no one able to manage users (no user, OIDC name or group, service token or `NAUTILUS_TOKEN` with `users`) is refused, since no deploy would undo it.
+
+**The journal** records each change as `auth.grant`, `auth.revoke` or `auth.reset`. The row is under who sent it (`token`, `user:<name>`), with the target `user:<name>` or `oidc:<name>`. Its detail holds the role, and the answer holds the grants before and after, and how many sessions ended.
+
+**On a redundant pair** (`redundancy:` with `peers:` and a witness) a grant, revoke or reset goes through the pair's operator-intent log, as an acknowledgement does. Send it to either controller (mid-deploy, the one whose manifest you are changing from). It applies on both as it commits: each writes it to its own `live-grants.json` and holds it against its own manifest, as at a start. Each controller ends the person's sessions there and journals `auth.grants-sessions-ended`, naming the sessions. The controller that did not take the request journals `auth.grants-applied`. A takeover keeps the change, and so does a controller whose disk was wiped: a start replays the log over the file. What the log carries is the person's name and the role and area names, never a password or token, and the witness holds a copy too.
+
+- **Both controllers must run a build that applies it.** Until the other controller has said so (`naut redundancy status` shows it answering), a grant, revoke or reset is refused and names why: an older build would keep the change without applying it, and a takeover onto it would undo it. Finish the upgrade on both, then change roles. The check is made when the change is taken. A controller rolled back to an older build after a change keeps that change without applying it: after a rollback, settle each live change with `naut auth reset` or the manifest.
+- **Without a majority it is refused,** with the same reason an acknowledgement gives, and nothing is queued. A change passed to the log but not confirmed answers "outcome unknown". Check with `naut auth status --host`.
+- **Two changes at once,** one on each controller, can't undo each other. The log orders them; the second applies nowhere and answers `409`. Look again and repeat it.
+- **A takeover onto a controller that was cut off** when a revoke committed (the old leader and the witness held it) applies the revoke during the takeover's catch-up. Until that apply, the revoked person could sign in again with a password on the new leader, or use a token there. The apply then ends that session and journals it. A session from before the revoke is not honoured there until the catch-up is done. The window lasts until the catch-up completes. On the test rig (two controllers on one host, the standby restarted and taking over from the witness's copy) the apply came 40 to 80 ms after the takeover, as close as the test's 20 ms checks can tell.
+- **Mid-deploy,** when the two controllers' manifests differ, the change applies on each against its own manifest. Where that manifest is not the one the change was made against, the lesser of the two applies and the `nautilus.live-grants` alarm says so, as at a start.
+- **After a person accepts a lost log** (`naut redundancy vouch`), the controller whose log was replaced holds its live changes alone until each is settled. The controller that vouched keeps its log, and its changes stay on both. While a change is held alone, the `nautilus.live-grants` alarm stands, `naut auth status` lists it, and a grant or revoke on that name is refused there. A change the kept history carries onto it can only take from it, so a revoke is never undone. `naut auth reset <name> --host` settles each one on both controllers: it puts back the manifest's grants, so revoke again afterwards if the manifest still grants the role.
+- **Under the Kubernetes Lease mode** (`redundancy:` without `peers:`) there is no operator log. A grant or revoke is refused there: change the manifest and deploy it to both. A live change made on a box before it joined a pair is not on its partner. It raises the `nautilus.live-grants` alarm until `naut auth reset` settles it.
 
 ## Browser sign-in
 
@@ -182,6 +241,27 @@ auth:
     # redirect-url: https://plc1.plant.lan:8443/auth/oidc/callback
 ```
 
+### Registering the controller at the provider
+
+Do this once per provider. In both, the redirect URI is `https://<the controller's host>/auth/oidc/callback`, exactly as the browser reaches the controller (https, the port if it has one, no trailing slash). Set `redirect-url` to the same string when the host is not one the controller trusts. Keep the client secret out of the manifest and out of chat: put it in your password manager and hand it to the controller as `NAUTILUS_OIDC_SECRET`.
+
+**Microsoft Entra ID**
+
+1. Entra admin centre > Identity > Applications > App registrations > New registration. Name it; supported account types: *this organizational directory only* (single tenant); Redirect URI: platform **Web**, the URI above. Register.
+2. Copy *Application (client) ID* and *Directory (tenant) ID* from the Overview page.
+3. Certificates & secrets > New client secret. Copy the **Value** column (not *Secret ID*) at once: Entra shows it only until you leave the page.
+4. The default `User.Read` permission is enough (`openid`, `profile` and `email` are sign-in scopes, not API permissions). Leave the implicit grant boxes unticked.
+5. `issuer: https://login.microsoftonline.com/<tenant id>/v2.0`, `client-id:` the application id. The default username claim, `preferred_username`, is the person's sign-in address. For a first test grant by `users:`. To grant by `groups:` (object ids), add the claim first: Token configuration > Add groups claim > Security groups (ID token), ideally *Groups assigned to the application*, since Entra leaves the claim out when a person is in too many groups and the sign-in is then refused.
+
+**Google** (Google Cloud console)
+
+1. Create a project. APIs & Services > OAuth consent screen (called Google Auth Platform in newer consoles): choose **Internal** for a Google Workspace organization (only its people can sign in, and no Google verification is needed); otherwise External, with yourself under Test users (an External app left in Testing is limited to those users).
+2. Credentials > Create credentials > OAuth client ID > **Web application**; under Authorized redirect URIs add the URI above; leave the JavaScript origins empty.
+3. Copy the client ID and the client secret when the dialog shows them.
+4. `issuer: https://accounts.google.com`, `client-id:` the id. Google sends no `preferred_username` and no groups: set `username-claim: email` and grant by `users:` (the address).
+
+After the first sign-in, `naut users list` shows the pinned account. Entra and Google are not yet tested against a real tenant here (Keycloak is).
+
 - **The redirect URI.** Register `https://<the controller's host>/auth/oidc/callback` at the provider. `naut run` prints the one to register when it starts. Without `redirect-url` the controller builds it from the address the browser used, but only for a host it trusts (`localhost`, an IP address, or a name in `NAUTILUS_ALLOWED_HOSTS`); any other is refused.
 - **The sign-in page** shows "Sign in with <provider>" beside the password form (only the button when no local user is granted anything). Same transport rule as passwords: HTTPS, or the controller's own loopback.
 - **Who is signed in.** A person acts as `oidc:<name>`, the username claim lowercased (ASCII letters, digits and `- _ . @ + '`; any other character is refused, never folded into a look-alike). Their roles come from `auth.oidc.groups` (each group id the token carries) and `auth.oidc.users` (their name), never from `auth.users`: `oidc:akhan` and `user:akhan` are two people.
@@ -194,7 +274,7 @@ auth:
 - **No tokens for OIDC names.** `naut users token` refuses an OIDC name: a personal access token would outlive the account's removal at the provider. Scripts and VS Code use a local user's token or a service token.
 - **Offline sites.** The provider must be reachable to sign in, not afterwards. Keep a local user (or `NAUTILUS_TOKEN`) for when it isn't.
 - **Upgrading.** A controller now takes the users lock (`.users.lock` in the state directory) at a name's first sign-in. One left owned by root by an older `sudo naut users` makes those sign-ins fail, with a message naming the `chown`; the next `sudo naut users` gives it back.
-- **Not on a redundant pair yet.** The pins are written by the box that signs a person in, and a pair doesn't share them yet (#710), so `auth.oidc` is refused with `redundancy:`. Use local users on a pair.
+- **On a redundant pair** each controller signs in at the provider itself, with its own copy of the block: deploy the same project to both and set `NAUTILUS_OIDC_SECRET` on each. Leave `redirect-url` empty and register both controllers' callback addresses at the provider, or set it to the pair's one floating address. A name's pin goes to the other controller with the sign-in (see [A redundant pair](#a-redundant-pair)).
 - **Tested against Keycloak** (`tools/keycloak/run.sh` runs the sign-in and the confirmation at the provider against a real Keycloak), in Chrome and Firefox. Entra ID, Google and Safari are not tested yet.
 
 The hops, for a proxy or firewall rule:
@@ -202,9 +282,9 @@ The hops, for a proxy or firewall rule:
 | | |
 |---|---|
 | `GET /auth/oidc/start?next=/path` | sends the browser to the provider (state, nonce and PKCE kept on the controller for ten minutes, bound to the browser by a short `SameSite=Lax` cookie) |
-| `GET /auth/oidc/callback` | the provider's answer: a page that moves the browser on to `next` (a same-site step, so the `SameSite=Strict` session cookie is sent with it); journalled as `auth.signin` |
+| `GET /auth/oidc/callback` | the provider's answer: a page that moves the browser on to `next` (a same-site step, so the `SameSite=Strict` session cookie is sent with it); journalled as `auth.signin`. Only the browser that started the sign-in (its cookie) uses up the state: a request without that cookie is refused and the sign-in still completes in the right browser |
 | `GET /auth/oidc/start?elevate=1&next=/path` | a signed-in OIDC session's [confirmation at the provider](#elevation): only from the controller's own pages, with the session's cookie |
-| `GET /auth/oidc/elevated?t=…` | a confirmation's second, same-site step: the session's cookie must be the one that started it; journalled as `auth.elevate` |
+| `GET /auth/oidc/elevated?t=…` | a confirmation's second, same-site step: the session's cookie must be the one that started it; journalled as `auth.elevate`. A cross-site request, plain HTTP, or a browser without the flow's cookie is refused without using up the confirmation, and is journalled under whoever sent it |
 
 ## Elevation
 
@@ -292,9 +372,22 @@ With `auth:`, an OPC UA client writes only as someone the block names. Both ways
   naut opcua trust 9f86d081884c7d65 --as scada:operator@receiving
   ```
 
-  `--as <name>:<role>[@<area>,...]` writes the `opcua-certificates` entry into `nautilus.yaml` and changes nothing else in the file. Before it moves the certificate, it checks the name, role and area. It refuses a project with no `auth:` block (run `naut auth init` first) and a name or certificate already mapped. The client can connect at once, read-only; restart `naut run` for the grant. On a box `naut deploy` set up there is no `nautilus.yaml` beside the store: `--as` prints the lines to add in the project's checkout, then deploy it.
+  `--as <name>:<role>[@<area>,...]` writes the `opcua-certificates` entry into `nautilus.yaml` and changes nothing else in the file. Before it moves the certificate, it checks the name, role and area. It refuses a project with no `auth:` block (run `naut auth init` first) and a name or certificate already mapped. The client can connect at once (it reads as anonymous until the grant is loaded); restart `naut run` for the grant. On a box `naut deploy` set up there is no `nautilus.yaml` beside the store: `--as` prints the lines to add in the project's checkout, then deploy it.
 
-A trusted certificate the block does not map is **read-only**: its client signs in with a user name to write. `opcua.anonymous-writes` can't be used with `auth:` (the load refuses it). Either way, the tag must also be open in `opcua.writable`. Without `auth:`, a trusted certificate writes what `opcua.writable` opens, as before.
+A trusted certificate the block does not map **writes nothing**: its client signs in with a user name to write. It reads as anonymous (below). `opcua.anonymous-writes` can't be used with `auth:` (the load refuses it). Either way, the tag must also be open in `opcua.writable`. Without `auth:`, a trusted certificate writes what `opcua.writable` opens, as before.
+
+### OPC UA reads
+
+An OPC UA session reads, browses and subscribes under the same rule as the HTTP API: it needs `read`, and `read` covers the whole controller (an area does not limit it). Who the session is:
+
+- **A user** (UserName token) reads as that user; **a mapped certificate** reads as its `auth.opcua-certificates` name.
+- **Anyone else** (the None endpoint, a certificate the block does not map) reads as anonymous: what `auth.anonymous` grants. With `anonymous: viewer` that is everything, as before `auth:` existed. With `anonymous: none` (the default) it is nothing.
+
+A session without `read` is refused `Bad_UserAccessDenied` on a Read of the project's nodes (every attribute, a node's name included), on a Call of one of their methods, and on each item it tries to monitor. Browse and BrowseNext refuse them, and the project's folder is not listed under Objects; TranslateBrowsePaths finds nothing. The server's own nodes (its status, its namespace array) stay readable: they carry no tag data, though they do show the project's name.
+
+It is checked at every request, and a subscription is checked again at every sweep: a user removed, disabled or given a new password, a role without `read`, or a certificate no longer trusted or expired stops reading at once. A subscription that loses `read` tells each item `Bad_UserAccessDenied` once, then sends nothing, and sends the current value again if `read` comes back. A certificate that is no longer valid is never read as anonymous, as an invalid token never is on the HTTP API.
+
+**Adding `auth:` to a project with an OPC UA server and `anonymous: none` stops its anonymous clients reading.** `naut check` and `naut run` say so. To let them read, set `anonymous: viewer`, or have the client sign in with a UserName token, or map its certificate under `auth.opcua-certificates`. Reads are not journalled, as on the HTTP API.
 
 ## Sparkplug
 
@@ -331,20 +424,22 @@ Every command write is journalled, written or refused: action `tag.write`, sourc
 
   Without `public-urls` the `503` names no address: the `peers:` addresses are the pair's own and are never shown to a browser.
 - **Behind a load balancer or a Kubernetes Service**, a browser lands on the standby on about half its connections and gets the `503`. Give the balancer a health check on [`/readyz`](#probes) so it sends browsers only to the leader. `public-urls` names the pair's controllers `a` and `b`. The two-replica Deployment `naut new --deploy` generates has no stable pod names for it, so there the `503` names no leader and the `/readyz` health check is the way in. Its Service still sends token clients to either pod: a standby forwards their requests to the leader.
-- **A failover signs browser users out.** The new leader doesn't know the old one's sessions, so its users sign in again there. The old leader ends its sessions as soon as it is a standby, so they don't come back if it leads again (journalled as `auth.sessions-ended`).
+- **A takeover on a pair (`peers:`) keeps browser users signed in** when they use one address for the pair (a floating address or a proxy): each sign-in, password or OIDC, goes to the other controller through the operator log (see [the redundancy guide](/guides/redundancy/)). Through each controller's own address the browser has no cookie for the new leader, so the person signs in again there. An elevated action asks for the password, or the provider, again. Under the Kubernetes Lease mode a failover signs browser users out, and the old leader ends its sessions as soon as it is a standby (journalled as `auth.sessions-ended`).
+- **An OIDC name's pin goes with the sign-in.** The other controller pins the name to the same account when it takes the sign-in from the operator log (or at the session's first use there, if its copy of the log was still catching up), so while that session lasts no other account can take the name there after a takeover. A name already pinned there to another account keeps that pin: the session does not act there, and the journal's `auth.pin` entry says to run `naut users unpin <name>` on both controllers. Run `naut users unpin` on both controllers in any case: each keeps its own pins file. A name is not pinned on a controller that never held one of its sessions: one signed in while the operator log could not commit, or signed in and out (or expired) while that controller was down. There the next sign-in pins it, as on a single controller.
+- **Not with the Kubernetes Lease mode.** Its replicas share no operator log, so `auth.oidc` is refused with `redundancy:` without `peers:`.
 - **During an election** a controller that knows no leader refuses a new sign-in (`503`, try again shortly). Sessions it issued still work there and can be signed out. If it then leads again without ever having seen another leader, those sessions carry on: no failover happened as far as it knows.
 - **`naut users signout` reaches one box.** Sessions live on the leader, so run it there.
+- **A role change with `--host` reaches both controllers** through the operator log, once both run a build that applies it (see [Changing a role on a running controller](#changing-a-role-on-a-running-controller)). Under the Kubernetes Lease mode it is refused: change the manifest and deploy it to both.
 - **Sign-out needs the leader.** If no leader is reachable, signing out can't revoke the session. It ends at the next failover or when it expires.
 - **A standby never reads for a browser.** A browser's read reaching a standby gets the same `503` with the leader's address, even for `/api/cluster` and `/api/history`, which the standby otherwise answers itself.
 - **A view of both controllers** (each one's `/api/cluster`, read from one page) needs a token or `anonymous: viewer`: a browser's session cookie belongs to one controller and is never sent to the other.
-- **One address for the pair** (a floating address, so a browser never has to be sent anywhere) is #716. `/readyz` tells it which controller leads.
+- **One address for the pair** is the optional [floating address](/guides/redundancy/#redundancy) (`redundancy.floating-ip`), so a browser never has to be sent anywhere. `/readyz` tells which controller leads.
 
 ## Limits
 
-- **A pair's controllers trust each other's journal names.** A change passed between them through the operator-intent log carries who made it. A peer that holds the cluster token is trusted to say so truthfully, just as it is trusted with the change itself.
+- **A pair's controllers trust each other's journal names.** A change passed between them through the operator-intent log carries who made it. The controller that passes it on is trusted to say so truthfully, just as it is trusted with the change itself. With peer TLS (the default), the leader takes a change passed on to it only from the controller its certificate names, as that controller; the witness passes on none. The witness still holds a copy of the log, which a new leader may catch up from, so it is trusted with the log's content as the controllers are. With `--peer-tls=off` (the lab opt-out) nothing binds a passed-on change to a box: any holder of the cluster token can pass one on as either controller.
 - **A Sparkplug command is not authenticated.** Its principal, `sparkplug:<host>`, is a label: anyone who can publish to the broker has `sparkplug:`'s grants (see [Sparkplug](#sparkplug)). The broker's own access control decides who may publish.
-- **OPC UA reads are not gated by `auth:` yet.** Reading, browsing and subscribing stay open to every session, anonymous ones included. OPC UA writes are covered (see [OPC UA](#opc-ua)). `naut run` prints a warning saying so whenever `auth:` is set.
 - **`naut historian`'s own port is not covered.** It answers its archive by `localhost`, an IP address or an allowed name, or with `NAUTILUS_TOKEN`, as before, with no roles. Reads through the controller's `/api/history` need `read`; keep the historian's port off networks that shouldn't read the archive.
 - **A standby answers some reads from its own users file.** `/api/cluster` and `/api/history` are answered by the standby itself, so a token revoked or a user disabled only on the leader can still read them there until the users file is copied to the standby.
 - **Sessions live on the leader.** On a redundant pair a failover signs browser users out (see [A redundant pair](#a-redundant-pair)).
-- **Not behind a load balancer that spreads requests over replicas.** A replica that isn't leading refers a signed-in browser to the leader. Point browsers at the leader (`/readyz`), or wait for the pair's floating address (#716).
+- **Not behind a load balancer that spreads requests over controllers.** A controller that isn't leading refers a signed-in browser to the leader. Point browsers at the leader (`/readyz`), or give the pair a [floating address](/guides/redundancy/#redundancy).

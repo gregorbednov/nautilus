@@ -7,11 +7,15 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/joyautomation/nautilus/audit"
 	"github.com/joyautomation/nautilus/internal/project"
 	"github.com/joyautomation/nautilus/lang/l5x"
 	"github.com/joyautomation/nautilus/logix/deploy"
@@ -34,6 +38,8 @@ running Logix PLC. No Rockwell software is involved; this is the same
 EtherNet/IP driver ` + "`naut run`" + ` uses.
 
 Point the extension at it with the nautilus.runtimeUrl setting.
+Its address in a browser shows the gateway's status: the controller, the
+poll rate, the last poll's age and read latency (not the controller's scan).
 
 A write from the editor goes to the controller, and the value you then see
 is what the next poll read back. Program endpoints answer honestly: there is
@@ -58,7 +64,14 @@ Flags:
               (PUT /api/program) deploys it as an ONLINE EDIT through
               logixd ($NAUTILUS_LOGIXD_URL / _TOKEN, or target.logix.agent).
               A change that needs a download is refused with the command
-              that does it. POST /api/logix/deploy is the editor's
+              that does it. An online edit is warm (seconds) when
+              target.logix.host is set: each edit reads the
+              controller's change counters first, and if an edit or a
+              download from elsewhere moved them, it reads the
+              controller again (about a minute) and refuses an edit
+              that now plans differently. Without target.logix.host,
+              every edit reads the controller first.
+              POST /api/logix/deploy is the editor's
               "Push Online Edit" and "Download Project" commands: the same
               online edit, or a DOWNLOAD (stops the controller; the body
               must say "yes": true; tag values are kept as by
@@ -67,6 +80,17 @@ Flags:
               --host defaults to target.logix.host. The project's auth:
               block decides every write and deploy, as under naut run;
               each service token's secret is NAUTILUS_TOKEN_<NAME>.
+  --comm-path The FactoryTalk Linx path to the controller (with --project,
+              target.logix.comm-path). Turns on GET /api/logix/l5x: the
+              project the controller holds, uploaded through logixd and
+              kept (about 40 s an upload; the first GET answers 503 with
+              Retry-After while it runs). POST /api/logix/l5x/refresh
+              uploads again, as does every online edit or download from
+              the editor. Reads only; needs no --project.
+  --agent     logixd base URL (default $NAUTILUS_LOGIXD_URL, then
+              target.logix.agent, then http://127.0.0.1:8188)
+  --token-file A file holding the logixd bearer token (default
+              $NAUTILUS_LOGIXD_TOKEN)
 
 Writes are open to non-browser clients and same-origin pages on
 localhost, an IP address or a name in NAUTILUS_ALLOWED_HOSTS, like
@@ -85,6 +109,8 @@ func runLogixServe(args []string) int {
 	listen := fs.String("listen", "localhost:8080", "API address")
 	l5xPath := fs.String("l5x", "", "L5X export for tag descriptions")
 	projectDir := fs.String("project", "", "nautilus project with a target: logix section")
+	commPath := fs.String("comm-path", "", "FactoryTalk Linx path to the controller: serves its project on GET /api/logix/l5x")
+	agent, token := agentFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -114,14 +140,20 @@ func runLogixServe(args []string) int {
 		if *port == 0 {
 			*port = p.port
 		}
-		agentURL := os.Getenv("NAUTILUS_LOGIXD_URL")
-		if agentURL == "" {
-			agentURL = p.agent
+		// --agent, then $NAUTILUS_LOGIXD_URL, then the project's.
+		if *agent == "" && os.Getenv("NAUTILUS_LOGIXD_URL") == "" {
+			*agent = p.agent
 		}
 		if p.target.CommPath == "" {
 			fmt.Fprintln(os.Stderr, "naut logix serve: --project needs target.logix.comm-path, the FactoryTalk Linx path logixd deploys to")
 			return 2
 		}
+		// One controller: the one deploys go to is the one uploaded from.
+		if *commPath != "" && *commPath != p.target.CommPath {
+			fmt.Fprintf(os.Stderr, "naut logix serve: --comm-path %s is not the project's target.logix.comm-path %s; pass one or the other\n", *commPath, p.target.CommPath)
+			return 2
+		}
+		*commPath = p.target.CommPath
 		// The project's auth: block decides its writes, deploys included,
 		// as under naut run (#708): a viewer token may not download.
 		tlsCfg = p.tls
@@ -133,8 +165,11 @@ func runLogixServe(args []string) int {
 		if p.auth != nil {
 			fmt.Fprint(os.Stderr, authFacadeNotice)
 		}
-		client := logixd.New(agentURL, os.Getenv("NAUTILUS_LOGIXD_TOKEN"))
-		plane, release = logixProgramPlane(*projectDir, p, client)
+		plane, release = logixProgramPlane(*projectDir, p, logixd.New(*agent, *token))
+	}
+	var l5xSrc *facade.L5XSource
+	if *commPath != "" {
+		l5xSrc = logixL5XSource(logixd.New(*agent, *token), *commPath)
 	}
 	// Stopping the serve lets go of the online session the editor's edits
 	// keep warm; left open, logixd holds the project online until its idle
@@ -176,6 +211,7 @@ func runLogixServe(args []string) int {
 		Meta:    meta,
 		Server:  sopts,
 		Program: plane,
+		L5X:     l5xSrc,
 	})
 	cancel()
 	if err != nil {
@@ -240,6 +276,25 @@ func displayAddr(a net.Addr) string {
 	return tcp.String()
 }
 
+// logixL5XSource uploads the controller's project for GET /api/logix/l5x,
+// saying so on stderr: an upload is about 40 s of the agent's time.
+func logixL5XSource(client *logixd.Client, commPath string) *facade.L5XSource {
+	return &facade.L5XSource{
+		CommPath: commPath,
+		Upload: func(ctx context.Context) ([]byte, error) {
+			t0 := time.Now()
+			fmt.Fprintf(os.Stderr, "l5x: uploading the project from %s\n", commPath)
+			raw, _, err := client.UploadL5X(ctx, commPath, newRunID(), false)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "l5x: upload from %s failed: %v\n", commPath, err)
+				return nil, err
+			}
+			fmt.Fprintf(os.Stderr, "l5x: uploaded %d bytes from %s in %s\n", len(raw), commPath, time.Since(t0).Round(100*time.Millisecond))
+			return raw, nil
+		},
+	}
+}
+
 // logixProgramPlane is the program plane `--project` turns on: online
 // edits on the warm path, downloads on the cold one, and every progress
 // line both on stderr and to the editor that asked. release closes the
@@ -261,7 +316,7 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 		sink.Store(&progress)
 		return func() { sink.Store(nil) }
 	}
-	dopts := deploy.Options{Client: client, Target: p.target, Mode: deploy.Online, Log: logf}
+	dopts, signalAt := sessionOptions(client, p, logf), signalHost(p)
 	// The Download button is the warm path: one project held open and
 	// online, an edit is one rung import. The session opens on the first
 	// edit and reopens itself if the agent drops it.
@@ -283,7 +338,12 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 		mu.Lock()
 	}
 	release = func() {
-		mu.Lock()
+		if !mu.TryLock() {
+			// A write to the controller, once begun, runs to its end
+			// (#1404): say why the stop waits, and how not to.
+			logf("waiting for the deploy under way to end; Ctrl-C again to leave now (a write to the controller already begun is then in doubt)")
+			mu.Lock()
+		}
 		defer mu.Unlock()
 		if sess != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -297,10 +357,30 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 		Source:     p.source,
 		Controller: p.target.Controller,
 		CommPath:   p.target.CommPath,
+		Language:   p.target.Language,
 		Deploy: func(ctx context.Context, src string, progress func(string)) (*deploy.Report, error) {
 			lock(progress)
 			defer mu.Unlock()
 			defer attach(progress)()
+			// The manifest as it is now, as Download reads it: an alias
+			// moved, a tag retyped or a channel changed in nautilus.yaml
+			// while the server runs is what this edit is compared with
+			// (#1700). A held session was opened with the old target:
+			// open it again with the new one.
+			fresh, err := loadLogixProject(dir)
+			if err != nil {
+				return &deploy.Report{}, err
+			}
+			if fresh.target.CommPath == "" {
+				fresh.target.CommPath = p.target.CommPath
+			}
+			if followManifest(&dopts, &signalAt, fresh) && sess != nil {
+				logf("nautilus.yaml changed: opening the online session again with it")
+				cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				_ = sess.Close(cctx)
+				ccancel()
+				sess = nil
+			}
 			if sess == nil {
 				logf("opening the online session (upload, open, go online): the first edit takes about a minute")
 				s, err := deploy.Connect(ctx, dopts)
@@ -324,26 +404,103 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 			if fresh.target.CommPath == "" {
 				fresh.target.CommPath = p.target.CommPath
 			}
+			// With audit.path in the manifest, the download leaves an
+			// intent in the project's journal right before anything
+			// changes the controller, then how it ended (#1795). Opened
+			// first, so a journal that refuses it costs nothing.
+			rec, err := serveDownloadAudit(dir, fresh, client, do)
+			if err != nil {
+				return &deploy.Report{}, err
+			}
+			// Whatever happens below, the intent is resolved (unknown
+			// when nothing else said how it ended).
+			code := 1
+			defer func() { rec.Close(code) }()
 			// The held session is online with the project the download
 			// replaces: let go of it first.
 			if sess != nil {
 				logf("closing the online session: the download replaces its project")
-				_ = sess.Close(ctx)
+				// Its own bounded time, as release does (#1410): a request
+				// that is already gone must not leave the agent holding the
+				// project online.
+				cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				_ = sess.Close(cctx)
+				ccancel()
 				sess = nil
 			}
-			if w := writer.LocalModuleWarning(fresh.target.Processor); w != "" {
-				logf("warning: %s", w)
+			if w := writer.LocalModuleWarning(fresh.target.Processor); w != "" && !fresh.target.Quiet[writer.LocalModuleRule] {
+				logf("warning: %s [%s]", w, writer.LocalModuleRule)
 			}
-			o := dopts
-			o.Target, o.Mode, o.ProgramMode, o.ResetValues = fresh.target, deploy.Download, do.ProgramMode, do.ResetValues
+			o := downloadOptions(dopts, fresh, deploy.Download, do)
+			if rec != nil {
+				o.BeforeDownload = func(rep *deploy.Report) (string, error) {
+					rec.fromReport(rep)
+					return rec.Intent()
+				}
+			}
 			rep, err := deploy.Run(ctx, src, o)
+			rec.deployOutcome(rep, err)
+			code = exitOf(err)
 			if err != nil {
 				return rep, err
 			}
 			// The next online edit edits what was downloaded. Warm opens
 			// its session once this report is out.
-			dopts.Target = fresh.target
+			followManifest(&dopts, &signalAt, fresh)
 			return rep, nil
+		},
+		// What a download would do: the build and the comparison, the
+		// controller untouched (the online session, if open, stays).
+		Plan: func(ctx context.Context, src string, do facade.DownloadOptions, progress func(string)) (*deploy.Report, error) {
+			lock(progress)
+			defer mu.Unlock()
+			defer attach(progress)()
+			fresh, err := loadLogixProject(dir)
+			if err != nil {
+				return &deploy.Report{}, err
+			}
+			if fresh.target.CommPath == "" {
+				fresh.target.CommPath = p.target.CommPath
+			}
+			return deploy.Run(ctx, src, downloadOptions(dopts, fresh, deploy.BuildOnly, do))
+		},
+		// Back in Run after a verified download that found it running
+		// (the plane checks that): the editor's second confirmation.
+		// With audit.path in the manifest, it leaves the mode change's
+		// intent and outcome in the project's journal, as naut logix
+		// mode does (#1837).
+		RunAfter: func(ctx context.Context, who facade.Requester) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			fresh, err := loadLogixProject(dir)
+			if err != nil {
+				return "", err
+			}
+			rec, err := serveModeAudit(dir, fresh, client, dopts.Target, who)
+			if err != nil {
+				return "", err
+			}
+			code := 1
+			defer func() { rec.Close(code) }()
+			var before func(string) error
+			if rec != nil {
+				before = func(modeBefore string) error {
+					rec.set(map[string]any{"modeBefore": modeBefore})
+					note, err := rec.Intent()
+					if err == nil {
+						logf("%s", strings.TrimPrefix(note, "; "))
+					}
+					return err
+				}
+			}
+			logf("putting the controller at %s back in Run", dopts.Target.CommPath)
+			modeBefore, mode, err := deploy.PutInRun(ctx, client, dopts.Target.CommPath, before)
+			rec.modeOutcome(modeBefore, mode, err)
+			if err == nil {
+				code = 0
+				logf("the controller at %s is in %s", dopts.Target.CommPath, mode)
+			}
+			return mode, err
 		},
 		// Warm the next online edit after a download, so it is a rung
 		// import and not another minute. Best effort: the edit opens the
@@ -365,4 +522,108 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 			}
 		},
 	}, release
+}
+
+// serveDownloadAudit opens the journal a download from the editor
+// records in (#1795): the manifest's audit.path (nil, and the download
+// goes as before, without one). Its entries name the request's caller
+// and address beside the OS user serve runs as, and say the name was
+// typed in the editor: nothing on the wire proves a person typed it.
+func serveDownloadAudit(dir string, fresh *logixProject, client *logixd.Client, do facade.DownloadOptions) (*downloadAudit, error) {
+	rec, err := openOptionalAudit(fresh.audit, "naut logix serve (editor download)", actionLogixDownload, "a download", os.Getenv, os.Stderr)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Join(dir, project.ManifestName), err)
+	}
+	if rec == nil {
+		return nil, nil
+	}
+	rec.keepSecret(client.Token)
+	rec.keepSecret(os.Getenv("NAUTILUS_LOGIXD_TOKEN"))
+	rec.keepSecret(os.Getenv("NAUTILUS_TOKEN"))
+	rec.source = audit.SourceIDE
+	rec.setTarget(fresh.target.Controller)
+	// confirm and plan are the request's own words: capped.
+	rec.set(map[string]any{"commPath": fresh.target.CommPath, "confirm": capText(do.Confirm, 200), "plan": capText(do.Plan, 200),
+		"confirmedIn": "editor (a name typed, as the request says)", "caller": do.Caller, "from": do.From,
+		"programMode": do.ProgramMode, "resetValues": do.ResetValues, "removeModules": do.RemoveModules,
+		"agent": agentURL(client.BaseURL)})
+	return rec, nil
+}
+
+// serveModeAudit opens the journal the editor's Run button records in
+// (#1837): the manifest's audit.path, as serveDownloadAudit. Nil without
+// one.
+func serveModeAudit(dir string, fresh *logixProject, client *logixd.Client, target deploy.Target, who facade.Requester) (*downloadAudit, error) {
+	rec, err := openOptionalAudit(fresh.audit, "naut logix serve (editor run)", actionLogixMode, "a mode change", os.Getenv, os.Stderr)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Join(dir, project.ManifestName), err)
+	}
+	if rec == nil {
+		return nil, nil
+	}
+	rec.source = audit.SourceIDE
+	rec.keepSecret(client.Token)
+	rec.keepSecret(os.Getenv("NAUTILUS_LOGIXD_TOKEN"))
+	rec.keepSecret(os.Getenv("NAUTILUS_TOKEN"))
+	rec.setTarget(target.Controller)
+	rec.set(map[string]any{"commPath": target.CommPath, "modeWanted": string(logixd.ModeRun),
+		"confirmedIn": "editor (Run after a verified download, as the request says)", "caller": who.Caller, "from": who.From,
+		"agent": agentURL(client.BaseURL)})
+	return rec, nil
+}
+
+// exitOf is a command's exit status for err: 0 without one.
+func exitOf(err error) int {
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+// sessionOptions are the online session's options for project p. The
+// session reads the controller's change counters at target.logix.host
+// before each edit's import, and reads the controller again when they
+// moved (#1757); without a host, every edit reads it again first.
+func sessionOptions(client *logixd.Client, p *logixProject, logf func(string, ...any)) deploy.Options {
+	return deploy.Options{Client: client, Target: p.target, Mode: deploy.Online, Log: logf, ChangeSignal: sessionSignal(p)}
+}
+
+// sessionSignal is the online session's change signal for a project:
+// logixChangeSignal. A test stands a fake controller's counters in.
+var sessionSignal = logixChangeSignal
+
+// followManifest brings the session's options up to the manifest as it
+// is now (fresh): its target (#1700) and the change signal at its
+// target.logix.host, read at *at (#1757). True when either changed: a
+// held session was opened with the old ones and must be opened again.
+func followManifest(o *deploy.Options, at *string, fresh *logixProject) bool {
+	if reflect.DeepEqual(fresh.target, o.Target) && signalHost(fresh) == *at {
+		return false
+	}
+	o.Target = fresh.target
+	o.ChangeSignal, *at = sessionSignal(fresh), signalHost(fresh)
+	return true
+}
+
+// signalHost is where a project's change counters are read: its
+// target.logix host, slot and port.
+func signalHost(p *logixProject) string {
+	return fmt.Sprintf("%s/%d/%d", p.host, p.slot, p.port)
+}
+
+// downloadOptions are a plan's or a download's options for one request,
+// from the manifest as it is now (fresh): its target, and the change
+// signal at its target.logix.host, never the one the server started
+// with. A plan (BuildOnly) and the download that confirms it read the
+// same host, so a checked plan's token matches a checked download's.
+func downloadOptions(base deploy.Options, fresh *logixProject, mode deploy.Mode, do facade.DownloadOptions) deploy.Options {
+	o := base
+	o.Target, o.Mode, o.ProgramMode, o.ResetValues, o.RemoveModules = fresh.target, mode, do.ProgramMode, do.ResetValues, do.RemoveModules
+	o.ChangeSignal = logixChangeSignal(fresh)
+	if mode == deploy.Download {
+		// A person typed the name in the editor: Typed, said explicitly,
+		// because a download whose confirmation is unset is refused.
+		o.Confirm, o.Plan, o.ByFlags = do.Confirm, do.Plan, deploy.Typed
+	}
+	return o
 }

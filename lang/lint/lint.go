@@ -99,6 +99,7 @@ func (c Config) On(id string) bool { return !c.Disabled[id] }
 var (
 	allowRe   = regexp.MustCompile(`\(\*\s*@allow\b`)
 	idTokRe   = regexp.MustCompile(`^[A-Za-z]+[0-9][A-Za-z0-9]*$`)
+	targetRe  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*/[A-Za-z0-9][A-Za-z0-9-]*$`)
 	pouOpenRe = regexp.MustCompile(`(?i)^\s*(PROGRAM|FUNCTION_BLOCK|FUNCTION)\b`)
 	pouEndRe  = regexp.MustCompile(`(?i)^\s*END_(PROGRAM|FUNCTION_BLOCK|FUNCTION)\b`)
 	rungRe    = regexp.MustCompile(`(?i)^\s*RUNG\b`)
@@ -115,7 +116,94 @@ const PragmaRule = "@allow"
 // file outside every POU).
 type allowance struct {
 	rules    map[string]bool
+	targets  []TargetID
 	from, to int
+	// reason is false when nothing follows the ID list; line and col place
+	// the pragma (1-based).
+	reason    bool
+	line, col int
+}
+
+// TargetID is a deploy target's rule ID an @allow pragma names, such as
+// logix/fb-pin, lower-cased, with where it is written. Structure
+// lint leaves these alone: the target's writer owns its rules, switches
+// off its own warnings and says when an ID is one of its errors, which no
+// pragma switches off.
+type TargetID struct {
+	ID        string
+	Line, Col int // 1-based
+}
+
+// TargetAllow is one @allow pragma's target IDs and the lines it covers
+// (the same scope as for a structure rule: the rung, the POU or the file).
+type TargetAllow struct {
+	IDs      []TargetID
+	From, To int
+	Reason   bool // the pragma says why (see ReasonFindings)
+}
+
+// TargetAllows lists the target rule IDs every @allow pragma in src names,
+// with the lines each covers, for a target writer to filter its warnings.
+func TargetAllows(src string) []TargetAllow {
+	allows, _ := pragmas(src)
+	var out []TargetAllow
+	for _, a := range allows {
+		if len(a.targets) > 0 {
+			out = append(out, TargetAllow{IDs: a.targets, From: a.from, To: a.to, Reason: a.reason})
+		}
+	}
+	return out
+}
+
+// AllowsWithReason says whether src has an @allow pragma that names the
+// target rule id and gives a reason: the one definition of "has a reason"
+// (ReasonFindings warns of the ones that do not). A project-level rule,
+// which has no line to be covered on, is silenced by it anywhere.
+func AllowsWithReason(src, id string) bool {
+	for _, a := range TargetAllows(src) {
+		if !a.Reason {
+			continue
+		}
+		for _, t := range a.IDs {
+			if t.ID == strings.ToLower(id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Covers says whether the pragma switches id off on line.
+func (a TargetAllow) Covers(id string, line int) bool {
+	if line < a.From || line > a.To {
+		return false
+	}
+	for _, t := range a.IDs {
+		if t.ID == strings.ToLower(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// NoReasonRule is the rule of the warning an @allow pragma gets when
+// nothing follows its ID list: every pragma says why (`naut check` reports
+// it, for ladder, FBD, SFC and ST files alike; the pragma still takes
+// effect).
+const NoReasonRule = "lint/allow-no-reason"
+
+// ReasonFindings warns of each @allow pragma in src with no reason: the
+// text after the ID list, a colon first or not.
+func ReasonFindings(src string) []Finding {
+	allows, _ := pragmas(src)
+	var out []Finding
+	for _, a := range allows {
+		if !a.reason {
+			out = append(out, Finding{Rule: NoReasonRule, Line: a.line, Col: a.col,
+				Message: "this @allow pragma gives no reason: write why after the IDs, as (* @allow LD003: the vendor's rungs, kept as imported *)"})
+		}
+	}
+	return out
 }
 
 // Filter drops the findings cfg disables and those an `(* @allow ID … *)`
@@ -128,9 +216,12 @@ type allowance struct {
 // the whole file. One in a ladder rung's header, `RUNG r4 (* @allow LD006:
 // … *)`, covers that rung only. The IDs come first, separated by spaces or
 // commas; a colon, or the first word not shaped like an ID (letters, then
-// digits), ends the list and starts the reason:
+// digits, or a target's target/rule), ends the list and starts the reason:
 //
 //	(* @allow LD003 LD005: the vendor's rungs, kept as imported *)
+//
+// A target's rule (logix/fb-pin) is listed the same way; Filter
+// leaves it to the target's writer (TargetAllows).
 func Filter(src string, cfg Config, fs []Finding) []Finding {
 	allows, bad := pragmas(src)
 	out := fs[:0:0]
@@ -204,7 +295,7 @@ func pragmas(src string) ([]allowance, []Finding) {
 	var bad []Finding
 	for _, loc := range allowRe.FindAllStringIndex(src, -1) {
 		line := strings.Count(src[:loc[0]], "\n") + 1
-		a := allowance{rules: map[string]bool{}, from: 1, to: len(lines)}
+		a := allowance{rules: map[string]bool{}, from: 1, to: len(lines), line: line, col: loc[0] - strings.LastIndex(src[:loc[0]], "\n")}
 		// The ID list runs from after @allow to a colon, the first word not
 		// shaped like an ID, or the comment's end.
 		rest := src[loc[1]:]
@@ -223,6 +314,11 @@ func pragmas(src string) ([]allowance, []Finding) {
 				n = len(rest)
 			}
 			tok := rest[:n]
+			if targetRe.MatchString(tok) {
+				a.targets = append(a.targets, TargetID{ID: strings.ToLower(tok), Line: strings.Count(src[:off], "\n") + 1, Col: off - strings.LastIndex(src[:off], "\n")})
+				rest, off = rest[n:], off+n
+				continue
+			}
 			if !idTokRe.MatchString(tok) {
 				break
 			}
@@ -237,6 +333,7 @@ func pragmas(src string) ([]allowance, []Finding) {
 			}
 			rest, off = rest[n:], off+n
 		}
+		a.reason = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rest), ":")) != ""
 		for _, p := range pous {
 			if line >= p.from && line <= p.to {
 				a.from, a.to = p.from, p.to
@@ -244,9 +341,10 @@ func pragmas(src string) ([]allowance, []Finding) {
 			}
 		}
 		// In a rung header: that rung, to the line before the next RUNG
-		// header, END_LD or the POU's end.
+		// header, END_LD or the POU's end. The header runs from the RUNG
+		// line to the end of its (* … *) comment, which can span lines.
 		for k, r := range rungs {
-			if r != line {
+			if line < r || line > rungHeaderEnd(lines, r) {
 				continue
 			}
 			to := len(lines)
@@ -258,13 +356,43 @@ func pragmas(src string) ([]allowance, []Finding) {
 					to = e - 1
 				}
 			}
-			a.from, a.to = line, to
+			a.from, a.to = r, to
 			break
 		}
 		out = append(out, a)
 	}
 	return out, bad
 }
+
+// rungHeaderEnd is the 1-based line on which the RUNG header on line r
+// ends: r itself, or the line closing a header comment that opens on r
+// right after the RUNG keyword and name (comments nest, as in IEC 61131-3).
+func rungHeaderEnd(lines []string, r int) int {
+	l := lines[r-1]
+	m := rungHeadRe.FindStringIndex(l)
+	if m == nil || !strings.HasPrefix(l[m[1]:], "(*") {
+		return r
+	}
+	depth, i, col := 0, r-1, m[1]
+	for ; i < len(lines); i, col = i+1, 0 {
+		for t := lines[i]; col+1 < len(t); col++ {
+			switch t[col : col+2] {
+			case "(*":
+				depth++
+				col++
+			case "*)":
+				depth--
+				col++
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+	}
+	return r
+}
+
+var rungHeadRe = regexp.MustCompile(`(?i)^\s*RUNG\b(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*`)
 
 // ── shared rule helpers ────────────────────────────────────────────────────
 

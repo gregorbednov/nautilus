@@ -44,9 +44,9 @@ into another's.
 
 | Context | Packages | Language | Upstream of | Translation |
 |---|---|---|---|---|
-| **Languages** | `lang/st` `lang/ld` `lang/fbd` `lang/sfc` `lang/ir` `lang/fbcatalog` `lang/stgen` `internal/stproject` | IEC 61131-3: POU, program, function block, task, retain, rung, network, step, transition. `lang/ir` is the substrate every other context shares for types and values. | Runtime, Authoring, Logix target, every codegen | `lang/l5x` turns a Logix export into ladder and ST (an importer, see Logix target) |
+| **Languages** | `lang/st` `lang/ld` `lang/fbd` `lang/sfc` `lang/ir` `lang/fbcatalog` `lang/stgen` `internal/stproject` | IEC 61131-3: POU, program, function block, task, retain, rung, network, step, transition. `lang/ir` is the substrate every other context shares for types and values. | Runtime, Authoring, Logix target, every codegen | `lang/l5x` turns a Logix export into ladder, FBD and ST (an importer, see Logix target; FBD is drawn, never executed) |
 | **Runtime** | `runtime` `io` `retain` `leader` | scan, task, tag store, quality, generation, lateness, force, retained, coordinator, elector. `io.Driver` is the published seam; `io.Quality` the one quality enum; `leader.Elector` the one interface both electors (the Kubernetes Lease and the quorum pair) meet. | Operator surface, Sparkplug edge, Verification, Logix facade | Manifest tags become `runtime.TagDef` in `internal/project` |
-| **Field drivers** | `modbus/…` `eip/…` (`cip`, `logix`, `codegen`) `optommp/…` `plcnext/…` `profinet/…` `sparkplug/host/…` `replay` (and the pending `opcua` client) | each protocol's own: register, coil, holding; CIP path, symbol, UDT; AR, IOCR, IOPS, station name; metric, NBIRTH. | nothing above the seam | **Anti-corruption layer.** The protocol's names stop at the package. What crosses is `io.Driver` upward and `internal/tagfile.Tag` into the tag file. |
+| **Field drivers** | `modbus/…` `eip/…` (`cip`, `logix`, `codegen`) `optommp/…` `plcnext/…` `profinet/…` `sparkplug/host/…` `replay` `siemens/live` (and the pending `opcua` client) | each protocol's own: register, coil, holding; CIP path, symbol, UDT; AR, IOCR, IOPS, station name; metric, NBIRTH; Web API symbol, datatype (`siemens/live`, which imports only `io` and `siemens/webapi`). | nothing above the seam | **Anti-corruption layer.** The protocol's names stop at the package. What crosses is `io.Driver` upward and `internal/tagfile.Tag` into the tag file. |
 | **IT drivers** | `hw` `snmp/…` `redfish/…` `prom/…` | source, scan class, the shared UDT set (SwitchPort, PSU, …), counter→rate. `hw` is to these what `runtime` is to the languages. | nothing above the seam | Same ACL rule as field drivers; `hw` owns the shared UDTs so a port is one struct whether it came from IF-MIB or REST |
 | **Sparkplug edge** | `sparkplug` `sparkplug/spb` | node, device, metric, birth, rebirth, NCMD, RBE. | Sparkplug host (payload codec) | The one adapter that imports `runtime` directly: it publishes a runtime's store, so it is downstream of Runtime, not a driver |
 | **Alarms** | `alarm` `alarm/escalate` `alarm/oncall` `alarm/channel` `alarm/channel/send` `alarm/pgjournal` `alarm/rationalize` `alarm/acklink` | ISA-18.2: definition, rule, active, unacked, shelved, journal, notifier; escalation policy, level, step, roster, on call, channel, contact; ack link, link id, spent, reply code, inbound, provider signature (#715); consequence, response, rationalization, master, flood, chattering, bad actor, stale (#715). | Operator surface | Imports only `lang/ir` and `retain`; the manifest hands it a tag store. It does not import `runtime`, and that is the point. `alarm/escalate` reads the engine's records and is gated by the write gate the manifest hands it. `alarm/oncall` keeps the contacts and channel secrets on the box; `alarm/channel/send` turns a principal into an address there and sends (email, SMS, voice, webhook) |
@@ -54,15 +54,21 @@ into another's.
 | **Manifest** | `internal/project` `internal/dialect` `cmd/naut` | `nautilus.yaml` nouns: tags, tasks, drivers, alarms, scene, dialect. | nothing; it is the composition root | Every context's manifest form lives here (`project.TagConfig` ↔ `runtime.TagDef`). It is the only package allowed to import everything |
 | **Verification** | `acceptance` `lang/conformance` `internal/vcs` | suite, case, expect, virtual time, corpus. | CLI, Authoring | Composes whatever it tests; held to no import rule |
 | **Authoring** | `internal/lsp` `tools/vscode-iec` | diagnostics, hover, completion, diagram editor, live values, component preview, kind editor. | the person | Reads the Manifest and Languages; the only non-CLI importer of `internal/project` |
-| **Logix target** | `logix/writer` `logix/importer` `logix/deploy` `logix/logixd` `logix/facade` `lang/l5x` `eip/logixserver` | Rockwell's: L5X, controller, routine, rung, AOI, alias tag, download. | nothing | **Anti-corruption layer, both directions.** Writer and importer are the only places vendor spellings may appear (see *Language stays vendor-neutral*). `logix/facade` is an application layer for `naut logix serve`, so it may import Runtime and Operator surface |
-| **Siemens target** | `siemens/station` `siemens/tiad` `siemens/webapi` `siemens/writer` `siemens/facade`, and `siemens/importer` (planned) ([siemens-ide.md](siemens-ide.md)) | Siemens': OB, FB, DB, SCL, tag table, station, GSDML device, download, online compare. | nothing | **Anti-corruption layer, both directions**, like the Logix target. Writer, agent client and importer are the only places Siemens spellings may appear. `siemens/facade` is an application layer for `naut siemens serve` and may import Runtime and Operator surface |
+| **Logix target** | `logix/writer` `logix/importer` `logix/fbdmap` `logix/deploy` `logix/logixd` `logix/facade` `lang/l5x` `eip/logixserver` | Rockwell's: L5X, controller, routine, rung, AOI, alias tag, download. | nothing | **Anti-corruption layer, both directions.** Writer and importer are the only places vendor spellings may appear (see *Language stays vendor-neutral*). `logix/fbdmap` is the one FBD instruction table both of them read, so a mapping changes in both directions at once. `logix/facade` is an application layer for `naut logix serve`, so it may import Runtime and Operator surface |
+| **CODESYS interop** | `lang/plcopen` `codesys/importer` ([codesys-interop.md](codesys-interop.md)) | PLCopen TC6 XML: project, POU, `localId`/`refLocalId` graph, `addData`, resource, task, GVL. CODESYS's own `addData` extensions (method, property, interface). | nothing | **Anti-corruption layer, in direction (a writer comes later).** `lang/plcopen` is a leaf over the standard library and keeps unknown `addData` verbatim; `codesys/importer` is the only place CODESYS spellings may appear. A CODESYS runtime target is deferred |
+| **Siemens target** | `siemens/station` `siemens/tiad` `siemens/webapi` `siemens/writer` `siemens/facade`, and `siemens/importer` (planned) ([siemens-ide.md](siemens-ide.md)) | Siemens': OB, FB, DB, SCL, tag table, station, GSDML device, download, online compare. | Field drivers (`siemens/live` reads the CPU through `siemens/webapi`) | **Anti-corruption layer, both directions**, like the Logix target. Writer, agent client and importer are the only places Siemens spellings may appear. `siemens/facade` is an application layer for `naut siemens serve` and may import Runtime and Operator surface; it reads the CPU through the field driver `siemens/live`, the live data path a nautilus program's `type: siemens` driver also uses (#1500) |
 | **HMI 2D** | `hmi` (npm) | mimic, component, port, catalog, realtime, trend, quality, alarms view. | the operator | Consumes Operator surface over HTTP/SSE; no Go |
 | **HMI 3D** | `hmi-3d` (npm) `internal/scene` | scene, kind, node, pipe, port, look, assembly. `internal/scene` is the offline half (`naut check`, `naut scene init`). | the operator, Authoring | Consumes Operator surface. **Open edge:** argonaut's `parts` format is a second model of the same things; §2.4 |
-| **Plant model** | `internal/plant` ([plant-model.md](plant-model.md)) | plant, area, equipment, asset type, class, flow, nozzle. `plant.yaml` is the one list of what is in the plant and what feeds what; mimics and 3D scenes draw it and reference its ids. | Manifest (`internal/project` reads `plant:` and checks it against tags, devices and alarms), HMI 2D and 3D (a drawing names a plant id), CLI (`naut hmi build` generates asset pages from it) | **Published language** (`internal/plant`, a leaf like `devprofile`: the file format and its own rules). Equipment classes follow DEXPI's names where an obvious match exists and connections run equipment to equipment through a named nozzle, so a future DEXPI importer is a mapping (nothing is imported today). The manifest resolves a row's `tag`/`device` against the tags and device rows; the leaf knows neither |
-| **Tag file** | `internal/tagfile` | one row: name, role, type, init, unit, desc, alias. | every codegen, `lang/l5x` | **Shared kernel.** The one format every importer renders and the manifest reads |
+| **Plant model** | `internal/plant` ([plant-model.md](plant-model.md)) | plant, area, equipment, asset type, class, flow, nozzle. `plant.yaml` is the one list of what is in the plant and what feeds what; mimics and 3D scenes draw it and reference its ids. | Manifest (`internal/project` reads `plant:` and checks it against tags, devices and alarms), HMI 2D and 3D (a drawing names a plant id), CLI (`naut hmi build` generates asset pages from it), playground (`cmd/naut-wasm` hands the same pages to the screen builder) | **Published language** (`internal/plant`, a leaf like `devprofile`: the file format and its own rules). Equipment classes follow DEXPI's names where an obvious match exists and connections run equipment to equipment through a named nozzle, so a future DEXPI importer is a mapping (nothing is imported today). The manifest resolves a row's `tag`/`device` against the tags and device rows; the leaf knows neither. `internal/assetpages` turns a plant, the device rows and the I/O list's signals (all passed in, never the manifest or the list) into the HMI's asset and area descriptors, for the CLI and the playground alike; equipment with only signals gets a page of readings |
+| **Tag file** | `internal/tagfile` | one row: name, role, type, init, unit, desc, alias. | every codegen, `lang/l5x`, `codesys/importer` | **Shared kernel.** The one format every importer renders and the manifest reads |
 | **Device library** | `devprofile` `devbind` | device profile, point, doc (provenance), simulator source, built-in profile, vendored profile; device (a `devices:` row), device type, command tag, member. A profile's point rows reuse the driver manifests' column names. | Manifest, Languages (`internal/stproject` composes the device types), Virtual devices, CLI | **Published language** (`devprofile`, a leaf: one file per device type). `devbind` derives what a row means (the type, the tags, the drivers' manifests) and adapts a driver so a device arrives as one struct; the drivers themselves never learn of it |
+| **Struct wiring** | `wiring` `wirebind` ([one-struct-model.md](one-struct-model.md)) | wiring, instance, member kind (from, to, memory, expr, both), source, fill, param, read-back. A wiring says where each member of a plain IEC `TYPE` comes from; an instance is a tag of the type. | Manifest, Device library (`devbind` produces wiring), Languages (the expression compile), CLI | **Published language** (`wiring`, a leaf: the file format, kinds, params and its checks; imports only `lang/ir` and `lang/st`, and learns drivers and types through hooks the manifest hands it). `wirebind` resolves the instances (params, overrides, kinds) and derives each driver's manifest, naming each binding by the member's full path, the key the runtime delivers and pushes, so the drivers never learn of it (Modbus from slice 5) |
+| **I/O list** | `internal/iolist` `iobind` ([io-list.md](io-list.md)) | I/O list, module, signal, I/O channel, group, spare, networked device, row bound elsewhere, bindings off, fail-state. `io.yaml` is the one table of field signals: what each is and where it lands. | Manifest (`internal/project` reads `io-list:`, resolves the rows against the plant, tags, devices and wiring, and runs the IO0xx rules), CLI (`naut io render`) | **Published language** (`internal/iolist`, a leaf like `internal/plant`: the format and its own rules; standard library and YAML only, so it knows no plant, tag or driver). `iobind` derives what a list means from resolved inputs it is handed (rows, declared tag names, driver names, `bind`), never the manifest: the tag declarations with no build tag (the playground derives the bench's tags under js), and each driver's manifest additions `!js`, through `wirebind`'s merge, so the drivers never learn of the list |
+| **Requirements** | `internal/reqs` ([requirements.md](requirements.md)) | requirement, ID, leaf, parent, cite, covered, verification method (test, fat), dropped. `requirements.yaml` is the one list of what the system must do, numbered as the narrative numbers it; a test cites a requirement by starting its name with the ID. | Manifest (`internal/project` reads `requirements:` and validates `check.disable`'s REQ IDs against `reqs.Rules`; it resolves nothing), CLI (`naut check` hands it the plant ids, tags, alarms and every suite's tests, and runs REQ001..REQ008), tools/agents-eval (scores by `reqs.Cited`) | **Published language** (`internal/reqs`, a leaf like `internal/plant`: the format, the ID grammar, the tree and its own rules; standard library and YAML only, so it knows no plant, tag, alarm or test runner). The names it checks against are resolved by the caller and handed in (`reqs.Env`). `acceptance` gains nothing: the CLI reads the suites through its exported API. The runtime never reads the file, and `naut build` leaves it out like the suites |
+| **Rendered documents** | `internal/docs` ([docs.md](docs.md)) | document, I/O list document, functional spec, FAT procedure (#1705 part 5). A document is a function of the plant model, the I/O list, the requirements file and the values they name; it is never a source. | CLI (`naut docs`) | **Downstream of three published languages.** It imports `internal/plant`, `internal/iolist` and `internal/reqs` and nothing else; the CLI reads the manifest and the tags and alarms and hands them in. Only the CLI imports it, and the playground never links it |
 | **IO-Link** | `iolink/iodd` `iolink` (planned, [iolink.md](iolink.md)) | IODD, port, port device, process data in and out, record item, identity, ISDU, variable. | Device library (`devbind` reads a master's `ports:`), CLI | **Published language** (`iolink/iodd`, a leaf like `devprofile`: the IODD model and the process data codec). `iolink` derives a port device's type and tags from its IODD and the master profile's `iolink:` block, and adapts the master's driver so a port arrives decoded and identity-checked; the IODD's names stop there |
 | **Virtual devices** | `virtdev` | instance, simulator, process model, plant, wire face, in-process face. | CLI, Verification | Serves a device's store through the protocol packages' servers (`modbus/slave`, `opcua/server`); hosts its simulators and process model in a plant `runtime`. A test-time context: only the CLI and Verification import it, and it imports no manifest |
+| **Problem reports** | `internal/report` | report, field, scrubber, placeholder, declared name, allowed value (#1600). | CLI (`naut report`) | **Leaf, standard library only.** The CLI hands it the names a report takes out (the manifest's, the host's, the user's); it learns no manifest, store or driver. It cannot reach the network or start a program: a report is sent only by the person who reads it. Never linked by the playground |
 
 Two packages are substrates rather than contexts and import nothing of
 ours: `lang/ir` (types and values) and `io` (the driver seam and `Quality`).
@@ -113,6 +119,11 @@ break one changes this section first and says why.
   redundancy design §3.4) imports only `io`, so every field and IT driver
   may use it without learning the vote protocol: the pair's gate reaches a
   driver only as `io.SendGate`.
+- `internal/report` (the problem report `naut report` builds, #1600)
+  imports only the standard library, and not `net`, `net/http`,
+  `crypto/tls` or `os/exec`: a controller never calls out, so a report
+  is built here and sent only by the person who reads it. Only the CLI
+  imports it, and the playground never links it.
 - `internal/floatip` (the pair's floating address, #716) imports no other
   nautilus package, and only the manifest (`internal/project`, to check
   `redundancy.floating-ip`) and the CLI import it: it is given the write gate
@@ -122,6 +133,12 @@ break one changes this section first and says why.
   (its READ/WRITE channels' sends run on a fenced context, redundancy design §3.4; fence
   imports only `io`).
   It never knows a driver, the server, alarms or the manifest.
+- `internal/stproject` composes a file's prelude from the profiles alone
+  (`devprofile`); the full device types, IO-Link port types included, need
+  `devbind` and the IODD reader, which the runtime must not link. So
+  `stproject.DeviceTypes` is a seam: a func the manifest
+  (`internal/project`, `!js`) sets at init, and stproject falls back to the
+  profiles when it is unset (the playground) or answers no.
 - Alarms import only `lang/ir`, `retain` and each other. `alarm/escalate`
   (escalation policies, on-call rosters and the dispatcher, #715) imports
   only `alarm`: it learns who leads only through the gate function the
@@ -184,11 +201,23 @@ break one changes this section first and says why.
 - The Siemens target's `siemens/station`, `siemens/tiad`, `siemens/webapi`,
   `siemens/writer` and `siemens/importer` keep the same distance. Only `siemens/facade`
   composes the runtime side.
+- `lang/plcopen` (the PLCopen TC6 reader) imports only the standard library;
+  `codesys/importer` is an anti-corruption layer and keeps the Siemens
+  target's distance: it never imports `runtime`, `server`, `alarm`,
+  `acceptance`, `internal/project`, `internal/lsp` or the CLI.
+- `siemens/live` (the Web API's values codec and poller, #1500) imports only
+  `io` and `siemens/webapi`: a field driver, which `siemens/facade` composes.
 - The operator surface never imports a protocol package, the Logix or
   Siemens target, or the manifest.
 - `devprofile` imports no other nautilus package: the profile format is
   read by the manifest, virtual devices and the CLI, and depends on none
   of them.
+- `wiring` imports only `lang/ir` and `lang/st`: the format is read by the
+  manifest, the device library and the CLI, and depends on none of them.
+  `wirebind` keeps `devbind`'s distance, and may import the drivers'
+  manifest packages and `hw`. Field and IT drivers never import `wiring` or
+  `wirebind`; `devbind` may import both; the operator surface imports neither
+  (the Runtime carries what it needs, one `runtime.InstanceDef` per instance).
 - `devbind` never imports `runtime`, `server`, `alarm`, `acceptance`,
   `internal/project`, `virtdev` or the CLI: the manifest composes it.
   Field drivers never import `devbind`, `devprofile` or `iolink`.
@@ -196,6 +225,23 @@ break one changes this section first and says why.
   nautilus package. `iolink` keeps devbind's distance: no `runtime`,
   `server`, `alarm`, `acceptance`, `internal/project`, `internal/lsp`,
   `virtdev` or the CLI. `devbind` may import either.
+- `internal/docs` (the rendered documents, #1705 part 5) imports only
+  `internal/plant`, `internal/iolist` and `internal/reqs`, and only the CLI
+  imports it: a controller and the playground never render a document.
+- `internal/iolist` (the I/O list format and its own rules) imports no other
+  nautilus package. `iobind` keeps `devbind`'s distance: no `runtime`,
+  `server`, `alarm`, `acceptance`, `internal/project`, `internal/lsp`,
+  `virtdev` or the CLI; it may import `internal/iolist`, `lang/ir`, the
+  drivers' manifest packages (in its `!js` half) and `wirebind`. Field drivers
+  and the operator surface never import either.
+- `internal/assetpages` (the plant's asset pages) is handed a plant, the
+  device rows and the I/O list's signals as its own `assetpages.Signal`
+  rows: it never imports `internal/project`, `internal/iolist`, `iobind`,
+  `runtime`, `server` or the CLI.
+- `internal/reqs` (the requirements format and its own rules) imports no
+  other nautilus package. The manifest imports it only for its rule table
+  (`check.disable`), so the playground carries the table and the ID
+  grammar, not the trace.
 - `virtdev` is imported only by the CLI and Verification: virtual
   devices are a test and commissioning context, never part of a running
   controller.
@@ -283,7 +329,14 @@ Legitimate per-context meanings, so nobody "deduplicates" them:
 | **Quality** | One meaning, `io.Quality`, in every context. Keep it that way |
 | **Component** | HMI 2D: a mimic symbol (`*.component.json` + `.svelte`). HMI 3D uses **kind** (`*.kind.json`) for the same role on purpose, so the two are never confused |
 | **Scene** | HMI 3D only. The 2D equivalent is **mimic** |
-| **Source** | Field and IT drivers: one polled endpoint (`Source`, `SourceConfig`, `SourceHealth`). Languages: a file of IEC text. Say "IEC source" when both are in play |
+| **Instance** | IEC: a function block instance. Virtual devices: a simulated device (`virtdev.Instance`). Struct wiring: a tag of a wired type (`wiring.Instance`) |
+| **Parameter** | The parameters workflow (`naut params`): a scalar setpoint with a literal `init:`, tuned live. Struct wiring and device profiles: a `{name}` an instance gives and a wiring substitutes into addresses (`params:`) |
+| **Source** | Field and IT drivers: one polled endpoint (`Source`, `SourceConfig`, `SourceHealth`). Struct wiring: a named connection in a wiring (`wiring.Source`), which a driver makes one or more polled endpoints of. Languages: a file of IEC text. Say "IEC source" when both are in play |
+| **Module** | Go: a Go module (`go.mod`). PLCnext and EPIC manifests: an I/O card in a slot. I/O list: anything a row is wired to, a card, a rack or a networked device (`iolist.Module`); its id is also its driver source's id |
+| **Signal** | I/O list: one row, `<equipment>.<name>` (`iolist.Signal`). Not a term anywhere else; a signal's tag is what a program reads |
+| **Requirement** | Requirements: one numbered statement in `requirements.yaml` (`reqs.Req`), `R<n>` or `R<n>.<m>`. A **leaf** has no live children; a **parent** is the heading of its children. Not a term anywhere else |
+| **Cite** | Requirements: a test cites a requirement when its name starts with the ID (`R4.1 low suction trips`). A requirement is **covered** when a test that is not skipped cites it (a leaf), or when every child is covered (a parent). Its **verification method** is `test` (the default) or `fat` (checked by hand at FAT) |
+| **Channel** | Manifest: a communication channel the programs' READ and WRITE blocks name by ID (`channels:`, IEC 61131-5), one peer reached by one protocol. I/O list: a numbered point on a module (`RIO.AI0`). Say "I/O channel" when both are in play |
 
 Known duplicates, kept on purpose under §2.3:
 

@@ -40,13 +40,16 @@ func (n *Node) birth() error {
 		ready = ready && n.hostOnline
 	}
 	n.mu.Unlock()
-	if !ready {
+	if !ready || !n.gateOpen() {
 		return nil
 	}
 
+	extra := n.extraMetrics() // outside n.mu: it reads the pair's status
+	q := n.memberQualities()  // outside n.mu: it asks the runtime
 	snap := n.rt.Tags().Snapshot()
 
 	n.mu.Lock()
+	n.tickQ = q
 	n.seq = 0
 	n.births++
 	session := n.births
@@ -72,11 +75,17 @@ func (n *Node) birth() error {
 	if !n.flatten {
 		nbirth = append(nbirth, n.templateDefs(snap, ts)...)
 	}
+	n.extraSet = extraNames(extra)
 	for _, name := range nodeTags {
+		if n.extraSet[name] {
+			n.warnShadowLocked(name) // the node's own metric of that name wins
+			continue
+		}
 		if m, ok := n.birthMetric(name, snap[name], ts); ok {
 			nbirth = append(nbirth, n.expand(m)...)
 		}
 	}
+	nbirth = append(nbirth, n.birthExtraLocked(extra, ts)...)
 	nbirthSeq := n.seq
 
 	// Build DBIRTH payloads for healthy devices.
@@ -115,6 +124,11 @@ func (n *Node) birth() error {
 			return err
 		}
 		dbirthPayloads[b.device] = p
+	}
+	if !n.gateOpen() {
+		// The gate closed while the birth was built: nothing goes out.
+		n.mu.Unlock()
+		return nil
 	}
 	n.born = true
 	n.rebirthPending = false // this NBIRTH answers any rebirth requested before now
@@ -168,8 +182,24 @@ func (n *Node) birthMetric(name string, v ir.Value, ts uint64) (Metric, bool) {
 	delete(n.unpublishable, name)
 	m.Timestamp = ts
 	attachMeta(&m, name, n.rt.Meta())
+	if tm, ok := m.Value.(*Template); ok && tm != nil && n.instances[ir.NameKey(name)] {
+		// A birth gives an instance the type's parameters with its own
+		// values; a data message does not repeat them.
+		tm.Parameters = n.instanceParams(ir.NameKey(tm.TemplateRef), ir.NameKey(name))
+	}
+	// A birth states each instance member's quality too: an instance born
+	// while a connection is down is stale from its first message.
+	// So does a plain tag's refused member (memberQualities).
+	qs := n.tickQ[ir.NameKey(name)]
+	attachQuality(&m, name, qs)
+	if qs != nil && !n.instances[ir.NameKey(name)] {
+		if n.qName == nil {
+			n.qName = map[string]string{}
+		}
+		n.qName[name] = ir.NameKey(name)
+	}
 	n.known[name] = true
-	st := &rbeState{}
+	st := &rbeState{q: qs}
 	// gen 0: a birth has no store generation to hand on (it works from a
 	// plain Snapshot), so the first publish pass after a birth compares
 	// values once — conservative, and births are rare.
@@ -256,7 +286,8 @@ func (n *Node) deviceReadyLocked(d Device, has func(string) bool, now time.Time)
 // instead of someone retyping them on the SCADA side. A template instance's
 // members are documented under their dotted path (`Motor1.Speed`), the same
 // key a manifest's tag-meta: uses. Births only: data messages carry no
-// properties (see collectChanged).
+// documentation (an instance member's Quality is the one property they
+// carry, quality.go).
 func attachMeta(m *Metric, path string, meta map[string]runtime.TagMeta) {
 	if tm, ok := meta[path]; ok {
 		if tm.Unit != "" {

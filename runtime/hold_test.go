@@ -471,6 +471,8 @@ func TestTakeoverHoldReleasesAtMaxWhenOptedIn(t *testing.T) {
 func TestTakeoverHoldReleaseTagIsTheProgramsOnly(t *testing.T) {
 	cfg := holdCfg
 	r := newHoldRig(t, &cfg)
+	r.stream(t, nil)
+	r.takeOver(t) // a standby refuses every write first (#1788)
 	tags := r.stby.Tags()
 	if err := tags.Write([]WriteOp{{Path: "Go", Value: true}})[0]; !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("an external write of the release tag: %v, want ErrReadOnly", err)
@@ -557,8 +559,8 @@ func TestTakeoverHoldRidesInTheImage(t *testing.T) {
 	if err := DecodeImage(b2, &back); err != nil || back.Holding {
 		t.Fatalf("format 2: holding %v, err %v; want no hold", back.Holding, err)
 	}
-	if !slices.Contains(ImageFormats, 3) || ImageFormatFor(ImageFormats) != 3 {
-		t.Fatalf("formats %v: a leader of this build sends 3 to a standby of this build", ImageFormats)
+	if !slices.Contains(ImageFormats, 3) || ImageFormatFor(ImageFormats) != imageFormat {
+		t.Fatalf("formats %v: a leader of this build sends %d to a standby of this build", ImageFormats, imageFormat)
 	}
 }
 

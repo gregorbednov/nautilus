@@ -49,8 +49,8 @@ What each role does at run time:
 | **[Sparkplug](/guides/sparkplug/#writes) NCMD/DCMD** | refused (logged and counted in `commandsRefused`), whatever `sparkplug.writable` opens | written when `sparkplug.writable` opens it | written when `sparkplug.writable` opens it | written when `sparkplug.writable` opens it |
 | **Kept across a restart** (needs a `retain:` section) | never; `retain: true` is a load error | never; `retain: true` is a load error | always | only with `retain: true` |
 | **Seeded from `init:`** | only when it has an `init:`, or when a [communications driver](#inputs-from-a-device-that-is-down) delivers it (then the zero of its type); otherwise a read before the first delivery faults the scan | its `init:`, else the zero of its `type:` ([not sent to the driver](#an-output-with-a-type-starts-at-zero) until something writes it); with neither, it exists from its first write | always: its `init:`, else the zero of its `type:` | always: its `init:`, else the zero of its `type:` |
-| **On a standby replica** | not read: a standby does no field I/O | not written: a standby runs no logic | not changed there: writes go to the leader | not changed there: a standby runs no logic |
-| **After a failover** | the new leader reads it on its first scan | the new leader writes every output on its first scan, except a typed one with no `init:` that nothing has written yet | reloaded from the retain store; with no `retain:` section, the new leader's own copy (its seed, on a replica that has never led) | the new leader's own copy (its seed, on a replica that has never led), unless `retain: true` reloads it from the retain store |
+| **On a standby** | not read: a standby does no field I/O | not written: a standby runs no logic | not changed there: writes go to the leader | not changed there: a standby runs no logic |
+| **After a failover** | the new leader reads it on its first scan | the new leader writes every output on its first scan, except a typed one with no `init:` that nothing has written yet | reloaded from the retain store; with no `retain:` section, the new leader's own copy (its seed, on a controller that has never led) | the new leader's own copy (its seed, on a controller that has never led), unless `retain: true` reloads it from the retain store |
 
 A `setpoint` or `state` tag with neither an `init:` nor a `type:` is a
 load error (`tag StartLevel: a setpoint needs init or type (its value from
@@ -220,6 +220,32 @@ Run := SkidRun AND Skid__Online;
 Once a real value arrives it replaces the seed. After a disconnect a tag
 holds its last value (quality `stale`), as it always has.
 
+### The first scan waits for the inputs
+
+A controller does not run its programs on nothing. At start, the first
+scan waits until every field driver has had its first try at its
+devices: each device has delivered a read, or failed its first attempt.
+While it waits, nothing scans: no program, no task, no output, no alarm.
+`FIRST_SCAN()` is then TRUE on that first real scan, which reads the
+delivered inputs, not their `init:` values. Timers start there, and the
+first scan's `dt` is one normal cycle, not the wait.
+
+The wait is usually short: a device that refuses the connection ends it
+when that first attempt fails. It is bounded at **2 seconds**, which a
+device that does not answer at all (a connect that times out) costs in
+full: past that the scan starts on what the drivers hold, the log says
+`inputs still not live` with the drivers still waited for, and those
+inputs read `notConnected` until they arrive. The rules in the table
+above still apply to their tags.
+
+`memory` and `replay` deliver at once, so a project without field
+hardware starts on its first tick, as before. While the wait lasts,
+`GET /api/state` and the `/api/stream` frames show it under `scan.inputsWait`, with `since` and
+`waitingFor` (the drivers by name). A redundant pair's takeover uses the
+same wait and the same bound
+([Redundancy](/guides/redundancy/)): a standby that polled all along takes over without
+waiting.
+
 ## Tags in scope: the rules
 
 - **A driver binding and its tag are spelled the same.** Programs read tag
@@ -293,18 +319,118 @@ error naming the tag and its type (`tag N (type INT): init: want INT, got a
 number`). A typed `setpoint` or `state` tag with no `init:` starts at the
 zero of its type. A type that is none of the above names what the project
 does declare (`type Widget is neither an IEC elementary type … nor a TYPE
-this project's ST declares (known: DoseRecipe, Motor)`); a function-block
-type is refused, since an instance is program state, not a tag. So is a
-type that holds one: an array of a block, standard or the project's own,
-at any nesting (`tag Timers: ARRAY[1..2] OF TON — TON is a function block;
-an instance is program state, not a tag`), and a TYPE whose STRUCT has a
-block member (`tag Line1: Station — member Delay is a TON, a function
-block; …`). A tag with no `type:` is held to the same rule through the
-type a program declares for it: `VAR_EXTERNAL Timers : ARRAY[1..2] OF
-TON;` naming a manifest tag is refused at load (`tag Timers: program Main
-declares it ARRAY[1..2] OF TON — TON is a function block; …`). An array of
-timers belongs in the program's `VAR`; publish the values it produces as
-tags.
+this project's ST declares (known: DoseRecipe, Motor)`). A function-block
+type is a tag's type only on a `state` tag, which then holds one block
+instance (a [global block instance](#a-global-block-instance)); on any
+other role it is refused (`TON is a function block — a tag holds a block
+instance only as role: state …`). A type that holds blocks is refused on
+every role: an array of a block, standard or the project's own, at any
+nesting (`tag Timers: ARRAY[1..2] OF TON — TON is a function block; a tag
+holds one block instance, not an array of them …`), and a TYPE whose
+STRUCT has a block member (`tag Line1: Station — member Delay is a TON, a
+function block; …`). A tag with no `type:` is held to the same rule
+through the type a program declares for it: `VAR_EXTERNAL Timers :
+ARRAY[1..2] OF TON;` naming a manifest tag is refused at load (`tag
+Timers: program Main declares it ARRAY[1..2] OF TON — TON is a function
+block; …`). An array of timers belongs in the program's `VAR`; publish the
+values it produces as tags.
+
+## A global block instance
+
+A `state` tag can hold one function-block instance, the IEC
+`VAR_GLOBAL` of a block type. Declare it in the manifest or in a GVL file:
+
+```yaml
+tags:
+  - { name: Mix1, role: state, type: MixCtl, init: { Batch: 500 } }
+```
+
+```iecst
+VAR_GLOBAL
+  Mix1 : MixCtl;
+END_VAR
+```
+
+One program calls it, and that program owns its state: it uses the
+instance the way it uses a local one. Every other program, and any block
+that names it in its own `VAR_EXTERNAL`, reads its inputs and outputs and
+writes its inputs. The caller's next call takes those inputs in.
+
+```iecst
+PROGRAM Mixing          (* the caller *)
+Mix1(Start := StartPB);
+END_PROGRAM
+
+PROGRAM Panel           (* in another task *)
+Running := Mix1.Running;   (* an output *)
+Mix1.Hold := HoldPB;       (* an input *)
+END_PROGRAM
+```
+
+The rules, each a `naut check` error that names the instance:
+
+- **One caller.** Two programs calling one instance is refused at load
+  (`global block instance Mix1 is called by program Mixing (task main) and
+  program Panel (task panel) …`), and so is an online edit that would add
+  a second caller. A `FUNCTION_BLOCK` or `FUNCTION` body cannot call one
+  yet.
+- **Others write inputs.** Writing an output or an internal variable from
+  a program that does not call the instance is refused (`Mix1.Running is
+  an output of the global block instance Mix1; only the program that calls
+  Mix1 writes it …`). Reading an internal is refused the same way.
+- **`init:`** names inputs and outputs (the IEC structured
+  initialization); the rest start at their declared initial values.
+
+Every program sees the instance whole, as of the caller's last scan, like
+any other tag: a program in the caller's task that runs later sees this
+scan's outputs, and a program in another task sees the last committed
+ones. An input another task writes while the caller's scan runs is kept,
+unless the caller changes that input in the same scan.
+
+A global instance is used by its members and by its caller's call, never
+as a whole value: `L := Mix1;`, `Mix1 := L;` or passing `Mix1` (or a block
+inside it) to a block's input or a function is refused.
+
+Across a restart and a takeover a global instance behaves as a local
+instance in the program that calls it. A start, or a cold takeover, resets
+it to its declaration (and `init:`). Under `retain:` (or `VAR_GLOBAL
+RETAIN`) it is then restored as a `VAR RETAIN` local instance is: every
+variable by name, its edge memory too, so a counter's input held TRUE
+through the restart does not count again. A variable the block no longer
+has is dropped, and a new one, or one whose saved value no longer fits its
+type, takes its declaration or `init:`. A block that keeps time against the
+clock (TON, TOF, TP, PID) is not kept and starts over. A
+[redundant pair](/guides/redundancy/) carries it in the state
+image, so a hot takeover goes on with its timer and its count.
+
+An online edit may change the block a global instance holds, or move its
+call from one program to another, when every program that binds the
+instance changes in the same step: an
+[activation](/guides/program-history/) of a commit swaps every program at
+once, and a single program's edit does when no other program binds the
+instance. The instance then restarts at its declaration (and `init:`), as
+a local instance of an edited block does, and the edit names it
+(`instanceResets`); a dry run (`"dryRun": true`) names it before, and the
+VS Code download shows it in its confirmation. An edit of one program
+that would leave another reading the instance by the old layout is
+refused. Two tasks that compile the held block differently are refused at
+load, and in an edit.
+
+Not yet ([#1661](https://github.com/joyautomation/nautilus/issues/1661)),
+refused rather than silently dropped: on a [redundant
+pair](/guides/redundancy/), an online edit that changes the layout of the
+block a global instance holds (deploy that change instead; a call move and
+an edit of the block's body that keeps its layout go through). The Logix and Siemens writers do not translate a global
+instance yet and say so (`naut check --target`). The tag API shows the instance's members; writing one
+through the API, and publishing it over Sparkplug or OPC UA, come later in
+#1661. An array of instances, or a STRUCT holding one, is not a manifest
+tag; a GVL may still declare one as data, its members read and written,
+never called.
+
+Upgrading: a GVL block global (`VAR_GLOBAL T1 : TON;`) that no program
+calls was read and written member by member. Its outputs and internals are
+now written only by the program that calls it, so a program writing
+`T1.Q` must call `T1` itself, or keep that value in a tag of its own.
 
 `GET /api/meta` reports each tag's declared type beside its `desc` and
 `unit`, and an enumeration's members, so a client can tell an enumerated
@@ -428,8 +554,11 @@ plant is already running on.
   test's `given:` do: `"T#1m30s"`, `"TIME#500ms"`. A string that is no
   duration is the wrong kind of value, like text for a `REAL`. A literal
   finer than a millisecond (`"T#1.5ms"`) or longer than a `TIME` holds is
-  a `400`, as `2.5` is: a write is never rounded or wrapped (`init:`
-  rounds to the millisecond). The same rules hold for a whole tag, a member, every
+  a `400`, as `2.5` is: a write is never rounded or wrapped, and neither
+  is `init:`: `init: T#1500us` is refused by line, as in ST. A duration
+  is a number then a unit, units once and largest first (`d h m s ms us
+  ns`), a fraction only on the last, and `_` only between two digits or
+  between a unit and the next number (`T#1h_30m`, `T#1_000ms`). The same rules hold for a whole tag, a member, every
   member of an object `value` and every element of a list, and for an
   output no scan has written yet. What the program itself produced is not
   held to them: a retained value comes back after a restart exactly as the

@@ -18,13 +18,17 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/joyautomation/nautilus/audit"
+	"github.com/joyautomation/nautilus/internal/project"
 	"github.com/joyautomation/nautilus/lang/l5x"
+	"github.com/joyautomation/nautilus/logix/deploy"
 	"github.com/joyautomation/nautilus/logix/logixd"
 )
 
@@ -34,9 +38,12 @@ const logixAgentUsage = `naut logix — agent-backed verbs (need a logixd agent)
                                   machine, and if not, which of the three
                                   licensing gates failed?
   naut logix agent            Agent health, open sessions, work directory.
-  naut logix browse           Every controller FactoryTalk Linx can reach,
-                                  with the comm path that reaches it — so no
-                                  one transcribes one out of a GUI tree.
+  naut logix browse           Every comm path the agent knows (its
+                                  LOGIXD_COMM_ALLOW list and what FactoryTalk
+                                  Linx saved), each checked with one
+                                  ListIdentity: live, STALE (a different
+                                  device answers there now), no answer.
+                                  --json for tools.
   naut logix convert <in> <out>
                                   Convert between ACD, L5K and L5X in either
                                   direction. --detailed adds References,
@@ -48,27 +55,59 @@ const logixAgentUsage = `naut logix — agent-backed verbs (need a logixd agent)
                                   -o writes the built project back.
   naut logix push <project> <rungs.L5X>
                                   Import rungs into a routine. With
-                                  --comm-path and --accept or --finalize this
-                                  is an ONLINE EDIT of a running controller.
+                                  --comm-path and --finalize this is an
+                                  ONLINE EDIT of a running controller.
   naut logix download <project.ACD>
                                   Download a whole project to a controller.
                                   STOPS IT and resets its tags — requires
-                                  --yes, and --comm-path.
+                                  --yes --confirm <name> and --project <dir>
+                                  whose target.logix names the controller
+                                  and says downloads: allowed; its agent
+                                  (the default logixd) and serial, when
+                                  set, must match.
   naut logix drift <local.L5X>
                                   Upload what is really in the controller,
                                   normalize both sides, and report whether
                                   the controller matches the repo.
+  naut logix upload --comm-path <path> [-o file.L5X]
+                                  Upload what is really in the controller
+                                  and write it as L5X (stdout by default).
+                                  Reads only. A project directory in place
+                                  of --comm-path uses its target: logix.
 
 Common flags:
   --agent      logixd base URL (default $NAUTILUS_LOGIXD_URL, else
                http://127.0.0.1:8188)
-  --token      bearer token (default $NAUTILUS_LOGIXD_TOKEN)
+  --token-file a file holding the bearer token (copy %ProgramData%\logixd\logixd.token
+               from the agent's machine; keep it readable by you alone)
+  --token      bearer token (default $NAUTILUS_LOGIXD_TOKEN); shows in the
+               process list, so prefer --token-file or the variable
 `
 
-// agentFlags registers the flags every agent-backed verb shares.
+// agentFlags registers the flags every agent-backed verb shares. The token
+// comes from --token-file (read as the flags are parsed, so it is never in
+// argv), --token, or NAUTILUS_LOGIXD_TOKEN (logixd.New's default). --token
+// still works, and warns: any process list shows a command line.
 func agentFlags(fs *flag.FlagSet) (agent, token *string) {
 	agent = fs.String("agent", "", "logixd base URL")
-	token = fs.String("token", "", "logixd bearer token")
+	token = new(string)
+	fs.Func("token", "logixd bearer token: shows in the process list; prefer --token-file or $NAUTILUS_LOGIXD_TOKEN", func(v string) error {
+		fmt.Fprintln(os.Stderr, "naut logix: warning: --token puts the token in the process list (ps, /proc/<pid>/cmdline); use --token-file <file> or NAUTILUS_LOGIXD_TOKEN")
+		*token = v
+		return nil
+	})
+	fs.Func("token-file", "a file holding the logixd bearer token (its first line)", func(path string) error {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		line, _, _ := strings.Cut(string(raw), "\n")
+		if line = strings.TrimSpace(line); line == "" {
+			return fmt.Errorf("%s holds no token", path)
+		}
+		*token = line
+		return nil
+	})
 	return
 }
 
@@ -198,10 +237,21 @@ func runLogixAgent(args []string) int {
 	}
 	fmt.Printf("%s %s at %s\n", h.Service, h.Version, c.BaseURL)
 	fmt.Printf("SDK client %s, %d open session(s)\n", h.SDKClient, h.Sessions)
+	switch h.SDKService {
+	case "": // a logixd older than #1759 does not say
+	case "stopped":
+		fmt.Println("Logix Designer SDK service: STOPPED. Every SDK call fails until it runs; it may have crashed (see the\n" +
+			"  Application event log on the agent's machine). Start it there: Start-Service LdSdkService")
+	default:
+		fmt.Printf("Logix Designer SDK service: %s\n", h.SDKService)
+	}
+	if h.SDKServiceRestarts > 0 {
+		fmt.Printf("  it has restarted %d time(s) since the agent started: the sessions open then lost their projects\n", h.SDKServiceRestarts)
+	}
 	if len(h.CommAllowlist) > 0 {
 		fmt.Printf("comm-path allowlist: %s\n", strings.Join(h.CommAllowlist, ", "))
 	} else {
-		fmt.Println("comm-path allowlist: (empty — any path is accepted; set LOGIXD_COMM_ALLOW)")
+		fmt.Println("comm-path allowlist: (empty — reads reach any controller, controller writes are refused; set LOGIXD_COMM_ALLOW)")
 	}
 	if wd, err := c.WorkDir(ctx); err == nil {
 		fmt.Printf("work directory: %s\n", wd)
@@ -221,6 +271,7 @@ func runLogixAgent(args []string) int {
 func runLogixBrowse(args []string) int {
 	fs := flag.NewFlagSet("logix browse", flag.ContinueOnError)
 	agent, token := agentFlags(fs)
+	asJSON := fs.Bool("json", false, "print the rows as JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -228,32 +279,91 @@ func runLogixBrowse(args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	paths, err := c.CommPaths(ctx)
+	b, err := c.Browse(ctx)
 	if err != nil {
 		return reportErr("browse", err)
 	}
-	if len(paths) == 0 {
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(b); err != nil {
+			return reportErr("browse", err)
+		}
+		if len(b.Rows) == 0 {
+			return 1
+		}
+		return 0
+	}
+	for _, w := range b.Warnings {
+		fmt.Fprintln(os.Stderr, "warning: "+printable(w))
+	}
+	if len(b.Rows) == 0 {
 		fmt.Fprintln(os.Stderr,
-			"No controllers found in the agent's FactoryTalk Linx configuration.\n"+
-				"Browse to the controller once in the FactoryTalk Linx Network Browser —\n"+
-				"nautilus reads what FT Linx has already discovered, it does not scan.")
+			"No controllers found: the agent has no LOGIXD_COMM_ALLOW list and its FactoryTalk Linx\n"+
+				"configuration names none. Browse to the controller once in the FactoryTalk Linx Network\n"+
+				"Browser, or name it in the agent's LOGIXD_COMM_ALLOW.")
 		return 1
 	}
-	width := 0
-	for _, p := range paths {
-		if len(p.Path) > width {
-			width = len(p.Path)
-		}
-	}
-	for _, p := range paths {
-		line := fmt.Sprintf("%-*s  %s", width, p.Path, p.Controller)
-		if p.Catalog != "" {
-			line += "  (" + p.Catalog + ")"
-		}
-		fmt.Println(line)
-	}
-	fmt.Fprintf(os.Stderr, "\nPass one as --comm-path to `naut logix push` or `drift`.\n")
+	printBrowse(os.Stdout, b)
 	return 0
+}
+
+// A product name comes straight off the wire, and a newline or an ANSI
+// escape in it could forge a row or repaint the screen: every field goes
+// through printable (opcuacerts.go). --json needs nothing, the encoder
+// escapes them.
+
+// printBrowse writes one line per path (path, status, the controller FT
+// Linx saved there, where the path came from) and the reason under it.
+func printBrowse(w io.Writer, b logixd.Browsed) {
+	width := 0
+	for _, r := range b.Rows {
+		width = max(width, len(r.Path))
+	}
+	for _, r := range b.Rows {
+		status := r.Status
+		if status == logixd.StatusStale {
+			status = "STALE"
+		}
+		saved := "-"
+		if r.Controller != "" {
+			saved = r.Controller
+			if r.Catalog != "" {
+				saved += " (" + r.Catalog + ")"
+			}
+		}
+		var from []string
+		for _, src := range r.Sources {
+			switch src {
+			case logixd.SourceAllowlist:
+				from = append(from, "allowlist")
+			case logixd.SourceFTLinx:
+				from = append(from, "FT Linx")
+			}
+		}
+		access := "agent: reads only"
+		switch r.Access {
+		case logixd.AccessReadWrite:
+			access = "agent: reads + writes"
+		case logixd.AccessRefused:
+			access = "agent refuses this path"
+		}
+		fmt.Fprintf(w, "%-*s  %-10s  %s  [%s; %s]\n", width, printable(r.Path), status, printable(saved), strings.Join(from, ", "), access)
+		if r.Detail != "" {
+			fmt.Fprintf(w, "    %s\n", printable(r.Detail))
+		}
+	}
+	fmt.Fprintf(w, "\n"+
+		"Controller names are as FactoryTalk Linx saved them. live/STALE come from one\n"+
+		"ListIdentity to the address in each path: they prove the device AT that address,\n"+
+		"not the controller in a slot behind it. STALE means a different device answers\n"+
+		"there now than the one FT Linx saved.\n")
+	if len(b.Allowlist) == 0 {
+		fmt.Fprintln(w, "This agent has no LOGIXD_COMM_ALLOW, so it changes no controller (reads only).")
+	} else {
+		fmt.Fprintln(w, "This agent reaches only the paths in its LOGIXD_COMM_ALLOW; it refuses every other one, reads included.")
+	}
+	fmt.Fprintln(w, "Pass a path as --comm-path to `naut logix push`, `drift` or `upload`.")
 }
 
 // --- convert --------------------------------------------------------------
@@ -362,7 +472,7 @@ func runLogixPush(args []string) int {
 	at := fs.Uint("at", 0, "rung number to insert at")
 	replace := fs.Uint("replace", 0, "how many existing rungs to replace, starting at --at")
 	commPath := fs.String("comm-path", "", "controller to go online to; omit to stay offline")
-	accept := fs.Bool("accept", false, "online: accept the edits and send them to the controller")
+	accept := fs.Bool("accept", false, "REFUSED (#1645): use --finalize")
 	finalize := fs.Bool("finalize", false, "online: accept, send, and assemble if the controller is in Run")
 	outPath := fs.String("o", "", "write the modified project back to this path")
 	if err := fs.Parse(args); err != nil {
@@ -390,20 +500,29 @@ func runLogixPush(args []string) int {
 	} else {
 		projArg, rungArg = fs.Arg(0), fs.Arg(1)
 	}
-	if *accept && *finalize {
-		fmt.Fprintln(os.Stderr, "naut logix push: --accept and --finalize are alternatives")
+	// --accept (the SDK's AcceptEdits) is refused before the agent is
+	// asked anything (#1645). It sends the edits to the controller WITHOUT
+	// assembling them, and accepted edits lock the program: every later
+	// online import fails, and the SDK has no call to assemble or cancel
+	// them, so only Studio 5000 or a download gets the program back.
+	// Measured on Echo in Run. The flag stays so a script that passes it
+	// gets this explanation instead of "flag provided but not defined".
+	if *accept {
+		fmt.Fprintln(os.Stderr,
+			"naut logix push: --accept is refused. It sends the edits to the controller without\n"+
+				"assembling them, and accepted-but-unassembled edits LOCK the program: every later\n"+
+				"online import fails until they are assembled or cancelled, and the Logix Designer SDK\n"+
+				"can do neither (only Studio 5000 or a download, which stops the controller, can).\n"+
+				"Use --finalize: it accepts, sends and, in Run, assembles in one step.")
 		return 2
 	}
 	opt := logixd.LeaveEdits
-	switch {
-	case *finalize:
+	if *finalize {
 		opt = logixd.FinalizeEdits
-	case *accept:
-		opt = logixd.AcceptEdits
 	}
 	if opt != logixd.LeaveEdits && *commPath == "" {
 		fmt.Fprintln(os.Stderr,
-			"naut logix push: --accept and --finalize change a RUNNING controller, so\n"+
+			"naut logix push: --finalize changes a RUNNING controller, so\n"+
 				"--comm-path is required. Without it the import is offline and the option\n"+
 				"would be silently ignored.")
 		return 2
@@ -465,7 +584,15 @@ func runLogixPush(args []string) int {
 	res, evs, err := s.ImportRungs(ctx, xpath, uint32(*at), uint32(*replace), rungRel, opt)
 	printEvents(evs)
 	if err != nil {
-		return reportErr("push", err)
+		code := reportErr("push", err)
+		// Online, an import the agent did not settle may have reached the
+		// controller (#1759): in doubt, never "did not take".
+		if *commPath != "" && deploy.Unsettled(err) {
+			fmt.Fprintf(os.Stderr, "\nOUTCOME UNKNOWN: the controller at %s may hold the rungs, in part or in whole, in %s/%s.\n"+
+				"Check what it runs before anything else: `naut logix drift --logic --comm-path ... <project.L5X>` compares\n"+
+				"it with a project and changes nothing.\n", *commPath, *program, *routine)
+		}
+		return code
 	}
 	fmt.Printf("imported rungs at %d (replacing %d) in %s/%s — %s, %s\n",
 		res.InsertPosition, res.ReplaceCount, *program, *routine, res.OnlineOption,
@@ -496,19 +623,25 @@ func runLogixPush(args []string) int {
 // A download is the one verb here that can stop a plant. It therefore
 // refuses to run on a flag it could have been given by accident: --yes is
 // required, and the message says exactly what will happen. Anything less
-// and a shell-history recall at the wrong moment is an outage.
-func runLogixDownload(args []string) int {
+// and a shell-history recall at the wrong moment is an outage. And --yes
+// --confirm is a download confirmed by flags, so, as with naut logix
+// deploy, it goes only to a controller a project's manifest names and
+// opts in for (target.logix.downloads: allowed, #1758): --project, whose
+// target.logix.agent and serial, when set, bind it too.
+func runLogixDownload(args []string) (code int) {
 	fs := flag.NewFlagSet("logix download", flag.ContinueOnError)
 	agent, token := agentFlags(fs)
 	commPath := fs.String("comm-path", "", "controller to download to (required)")
 	programMode := fs.Bool("program-mode", false,
 		"put the controller in Program mode first; the SDK will NOT do this for you")
 	yes := fs.Bool("yes", false, "confirm: this stops the controller and resets its tags")
+	confirm := fs.String("confirm", "", "the controller's name, typed to confirm which controller stops")
+	projectDir := fs.String("project", "", "the project whose target.logix names this controller and allows downloads confirmed by flags")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() != 1 || *commPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: naut logix download --comm-path <path> [--program-mode] --yes <project.ACD>")
+	if fs.NArg() != 1 || *commPath == "" && *projectDir == "" {
+		fmt.Fprintln(os.Stderr, "usage: naut logix download --project <dir> [--comm-path <path>] [--program-mode] --yes --confirm <controller name> <project.ACD>")
 		return 2
 	}
 	if !*yes {
@@ -517,44 +650,260 @@ func runLogixDownload(args []string) int {
 				"  A download STOPS the controller at %s and RESETS its tags to\n"+
 				"  project values. Unlike Logix Designer, the SDK will not change the\n"+
 				"  controller mode for you and does not check that it is right.\n\n"+
-				"  Re-run with --yes when you mean it.\n", *commPath)
+				"  Re-run with --yes --confirm <controller name> when you mean it.\n", *commPath)
+		return 2
+	}
+	tgt, auditCfg, refusal, code := downloadTarget(*projectDir, *commPath)
+	if code != 0 && refusal == "" {
+		return code
+	}
+	// The project allows it, so it leaves an audit entry (#1784): the
+	// journal first, and one that cannot be opened is a refusal.
+	rec, err := openDownloadAudit(auditCfg, filepath.Join(*projectDir, project.ManifestName), "naut logix download", os.Getenv, os.Stderr)
+	if err != nil {
+		if refusal != "" {
+			fmt.Fprintln(os.Stderr, "naut logix download: "+refusal)
+		}
+		fmt.Fprintln(os.Stderr, "naut logix download: refusing a download confirmed by flags:", err)
+		return 4
+	}
+	defer func() { rec.Close(code) }()
+	rec.keepSecret(*token)
+	rec.keepSecret(os.Getenv("NAUTILUS_LOGIXD_TOKEN"))
+	rec.setTarget(tgt.Controller)
+	if *commPath == "" {
+		*commPath = tgt.CommPath
+	}
+	rec.set(map[string]any{"commPath": *commPath, "confirm": *confirm, "file": filepath.Base(fs.Arg(0)),
+		"options": map[string]any{"programMode": *programMode}})
+	if refusal != "" {
+		rec.Refused(refusal)
+		fmt.Fprintln(os.Stderr, "naut logix download: "+refusal)
+		return code
+	}
+	*commPath = tgt.CommPath
+	fail := func(err error) int {
+		rec.Refused(err.Error())
+		return reportErr("download", err)
+	}
+	if strings.TrimSpace(*confirm) == "" {
+		rec.Refused("no --confirm")
+		fmt.Fprintf(os.Stderr,
+			"naut logix download: refusing without --confirm.\n\n"+
+				"  Type the name of the controller at %s that this download stops\n"+
+				"  (--confirm <controller name>): it is checked against the controller\n"+
+				"  and against the project before anything is sent.\n", *commPath)
 		return 2
 	}
 
+	// The project's logixd unless --agent or the environment names one;
+	// a manifest that names its logixd is the only one this goes through
+	// (two identical skids, the same name and address behind two logixds).
+	if *agent == "" && os.Getenv("NAUTILUS_LOGIXD_URL") == "" {
+		*agent = tgt.Agent
+	}
 	c := logixd.New(*agent, *token)
+	rec.set(map[string]any{"agent": agentURL(c.BaseURL)})
+	if msg := otherAgent(c.BaseURL, tgt.Agent); msg != "" {
+		rec.Refused(msg)
+		fmt.Fprintln(os.Stderr, "naut logix download: "+msg)
+		return 4
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
 	defer cancel()
+
+	// A target.logix.serial pin is checked before anything is staged:
+	// another unit, or a serial that cannot be read, is refused.
+	if err := deploy.CheckSerial(ctx, c, *commPath, tgt.Serial); err != nil {
+		rec.Refused(err.Error())
+		fmt.Fprintf(os.Stderr, "naut logix download: %v\n", err)
+		return 1
+	}
+	// A pinned serial was just read and matched.
+	rec.set(map[string]any{"serial": tgt.Serial})
 
 	runID := newRunID()
 	rel, err := stage(ctx, c, runID, fs.Arg(0))
 	if err != nil {
-		return reportErr("download", err)
+		return fail(err)
+	}
+	// The name gate: the controller the person typed is the one at the
+	// path, and the project is for it. Nothing is sent before.
+	ctrl, proj, err := downloadNames(ctx, c, runID, rel, *commPath)
+	if err != nil {
+		return fail(err)
+	}
+	if msg := downloadGate(ctrl, proj, *confirm); msg != "" {
+		rec.Refused(msg)
+		fmt.Fprintln(os.Stderr, "naut logix download: "+msg)
+		return 1
+	}
+	if !strings.EqualFold(proj.Name, tgt.Controller) {
+		msg := fmt.Sprintf("refusing a download confirmed by flags: %s is project %q, and the target.logix.downloads opt-in in %s covers controller %q; nothing sent",
+			filepath.Base(fs.Arg(0)), proj.Name, filepath.Join(*projectDir, project.ManifestName), tgt.Controller)
+		rec.Refused(msg)
+		fmt.Fprintln(os.Stderr, "naut logix download: "+msg)
+		return 4
 	}
 	s, err := c.Open(ctx, rel)
 	if err != nil {
-		return reportErr("download", err)
+		return fail(err)
 	}
 	defer s.Close(context.Background())
 
 	if _, err := s.SetCommPath(ctx, *commPath); err != nil {
-		return reportErr("download", err)
+		return fail(err)
 	}
 	if mode, err := s.Mode(ctx); err == nil {
-		fmt.Printf("controller at %s is %s\n", *commPath, mode)
+		rec.set(map[string]any{"modeBefore": string(mode)})
+		fmt.Printf("controller %s at %s is %s; the download STOPS it and replaces its project with %s (%s)\n",
+			*confirm, *commPath, mode, filepath.Base(fs.Arg(0)), proj.ProcessorType)
 	}
+	// The intent, durable before the controller is changed: a journal
+	// that cannot take it refuses the download, nothing sent.
+	note, err := rec.Intent()
+	if err != nil {
+		return fail(&deploy.RecordError{Err: err})
+	}
+	fmt.Println(deploy.LoudLine(*confirm, *commPath, c.BaseURL) + note)
 	evs, err := s.Download(ctx, *programMode)
 	printEvents(evs)
 	if err != nil {
-		return reportErr("download", err)
+		// A plain download to a controller in Run: the SDK refused it
+		// before it began, and nothing changed. The kind first: an answer
+		// that the SDK service died is in doubt whatever it quotes.
+		if !*programMode && !deploy.Unsettled(err) && strings.Contains(err.Error(), "RxE_INVALID_START_STATE") {
+			return fail(err)
+		}
+		// Anything else may follow a partial download, or the switch to
+		// Program mode the agent makes in the same call: in doubt, never
+		// a plain failure.
+		rec.Outcome(audit.ResultUnknown, outcomeUnknown, map[string]any{"step": "download", "reason": capText(err.Error(), 2000)})
+		reportErr("download", err)
+		fmt.Fprintf(os.Stderr, "\nOUTCOME UNKNOWN: the controller at %s may hold part or all of %s, and be stopped in Program mode.\n"+
+			"Check what it runs before anything else: `naut logix drift --logic --comm-path ... <project.L5X>` compares\n"+
+			"it with a project and changes nothing; `naut logix mode` reads its mode.\n", *commPath, filepath.Base(fs.Arg(0)))
+		return 1
 	}
 	fmt.Printf("downloaded %s to %s\n", filepath.Base(fs.Arg(0)), *commPath)
+	modeAfter := ""
 	if mode, err := s.Mode(ctx); err == nil {
+		modeAfter = string(mode)
 		fmt.Printf("controller is now %s — the SDK does not put it back in Run for you\n", mode)
 	}
+	// This command does not read the controller back: what it says is
+	// that the download was taken, never that it was verified.
+	rec.Outcome(audit.ResultOK, outcomeNotVerified, map[string]any{"modeAfter": modeAfter})
 	if _, err := s.GoOffline(context.Background()); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: going offline: %v\n", err)
 	}
 	return 0
+}
+
+// downloadNames reads the controller's name and processor (from its
+// upload; nil for a controller with no project) and the project's (from
+// the staged ACD, converted).
+func downloadNames(ctx context.Context, c *logixd.Client, runID, acdRel, commPath string) (ctrl, proj *l5x.Controller, err error) {
+	read := func(acd, out string) (*l5x.Controller, error) {
+		if _, evs, err := c.Convert(ctx, acd, out, false); err != nil {
+			printEvents(evs)
+			return nil, err
+		}
+		raw, err := c.GetFile(ctx, out)
+		if err != nil {
+			return nil, err
+		}
+		f, err := l5x.Parse(raw)
+		if err != nil {
+			return nil, err
+		}
+		if f.Controller == nil {
+			return nil, fmt.Errorf("%s: no controller in the export", acd)
+		}
+		return f.Controller, nil
+	}
+	if proj, err = read(acdRel, path.Join(runID, "project.L5X")); err != nil {
+		return nil, nil, fmt.Errorf("reading the project's name: %w", err)
+	}
+	up := path.Join(runID, "controller.ACD")
+	if evs, err := c.UploadToNew(ctx, commPath, up); err != nil {
+		if strings.Contains(err.Error(), "RxE_NOT_FOUND") {
+			return nil, proj, nil // holds no project: a first download
+		}
+		printEvents(evs)
+		return nil, nil, fmt.Errorf("reading the controller's name: %w", err)
+	}
+	if ctrl, err = read(up, path.Join(runID, "controller.L5X")); err != nil {
+		return nil, nil, fmt.Errorf("reading the controller's name: %w", err)
+	}
+	return ctrl, proj, nil
+}
+
+// downloadTarget is the target.logix a download confirmed by flags goes
+// to: the project's, which must name the controller, allow downloads
+// confirmed by flags, and be the controller at commPath ("" for the
+// target's own). Anything else is refused, nothing sent: the exit status
+// (4; 2 for a manifest that does not read) and the message are printed.
+func downloadTarget(dir, commPath string) (tgt *project.LogixTarget, auditCfg *project.AuditConfig, refusal string, code int) {
+	refuse := func(format string, a ...any) (*project.LogixTarget, *project.AuditConfig, string, int) {
+		fmt.Fprintf(os.Stderr, "naut logix download: refusing a download confirmed by flags: "+format+"; nothing sent\n", a...)
+		return nil, nil, "", 4
+	}
+	if dir == "" {
+		return refuse("pass --project <dir>, a project whose nautilus.yaml has target.logix with this controller's comm-path and controller name and downloads: allowed. " +
+			"--yes --confirm is what a script or pipeline can type, so the opt-in lives in a reviewed project file, never on the command line")
+	}
+	m, err := project.ReadManifest(os.DirFS(dir), "")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "naut logix download:", err)
+		return nil, nil, "", 2
+	}
+	manifest := filepath.Join(dir, project.ManifestName)
+	if m.Target == nil || m.Target.Logix == nil {
+		return refuse("%s declares no target: logix section", manifest)
+	}
+	tgt = m.Target.Logix
+	allowed, err := tgt.DownloadsAllowed()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "naut logix download: %s: %v\n", manifest, err)
+		return nil, nil, "", 2
+	}
+	if !allowed {
+		return refuse("%s does not allow it (target.logix.downloads is not allowed; the default is refused). Set target.logix.downloads: allowed to let a script or pipeline download to this controller", manifest)
+	}
+	// Allowed: the refusals from here on are the caller's to record in
+	// the project's journal before it says them.
+	why := ""
+	switch {
+	case tgt.CommPath == "":
+		why = fmt.Sprintf("%s sets no target.logix.comm-path: the opt-in covers the controller it names", manifest)
+	case strings.TrimSpace(tgt.Controller) == "":
+		why = fmt.Sprintf("%s sets no target.logix.controller: the opt-in covers the controller it names", manifest)
+	case commPath != "" && !sameCommPath(commPath, tgt.CommPath):
+		why = fmt.Sprintf("--comm-path %s is not %s's target.logix.comm-path %q, and the opt-in covers that controller only", commPath, manifest, tgt.CommPath)
+	}
+	if why != "" {
+		return tgt, m.Audit, "refusing a download confirmed by flags: " + why + "; nothing sent", 4
+	}
+	return tgt, m.Audit, "", 0
+}
+
+// downloadGate is why a download of proj to ctrl, confirmed as typed, is
+// refused; "" lets it go.
+func downloadGate(ctrl, proj *l5x.Controller, typed string) string {
+	want := proj.Name
+	if ctrl != nil {
+		want = ctrl.Name
+	}
+	switch {
+	case typed != want:
+		return fmt.Sprintf("the confirmation %q is not the controller's name %q: nothing sent", typed, want)
+	case ctrl != nil && !strings.EqualFold(ctrl.Name, proj.Name):
+		return fmt.Sprintf("the controller holds project %q, and this file is project %q: a download would replace another project; nothing sent", ctrl.Name, proj.Name)
+	case ctrl != nil && ctrl.ProcessorType != "" && proj.ProcessorType != "" && !strings.EqualFold(ctrl.ProcessorType, proj.ProcessorType):
+		return fmt.Sprintf("the controller is a %s, and this project is for a %s: nothing sent", ctrl.ProcessorType, proj.ProcessorType)
+	}
+	return ""
 }
 
 // --- drift ----------------------------------------------------------------
@@ -661,6 +1010,66 @@ func runLogixDrift(args []string) int {
 	return 1
 }
 
+// --- upload ---------------------------------------------------------------
+
+// runLogixUpload writes what is actually in a controller as L5X: the
+// project a reader or a viewer starts from when there is no repo file, or
+// none it trusts. It only reads the controller.
+func runLogixUpload(args []string) int {
+	fs := flag.NewFlagSet("logix upload", flag.ContinueOnError)
+	agent, token := agentFlags(fs)
+	commPath := fs.String("comm-path", "", "controller to upload from")
+	out := fs.String("o", "-", "where to write the L5X (- is stdout)")
+	detailed := fs.Bool("detailed", false, "a detailed export (References, Context, ProductDefinedTypes, IOTags); the default lean export diffs better")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	// Either --comm-path, or a project directory whose target: logix names
+	// the controller (and, failing --agent and the variable, the agent).
+	if fs.NArg() == 1 {
+		p, err := loadLogixProject(fs.Arg(0))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "naut logix upload:", err)
+			return 2
+		}
+		if *commPath == "" {
+			*commPath = p.target.CommPath
+		} else if p.target.CommPath != "" && *commPath != p.target.CommPath {
+			fmt.Fprintf(os.Stderr, "naut logix upload: --comm-path %s is not the project's target.logix.comm-path %s; pass one or the other\n", *commPath, p.target.CommPath)
+			return 2
+		}
+		if *agent == "" && os.Getenv("NAUTILUS_LOGIXD_URL") == "" {
+			*agent = p.agent
+		}
+	}
+	if fs.NArg() > 1 || *commPath == "" {
+		fmt.Fprintln(os.Stderr, "usage: naut logix upload [-o file.L5X] [--detailed] (--comm-path <path> | <project-dir>)")
+		return 2
+	}
+
+	c := logixd.New(*agent, *token)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	raw, evs, err := c.UploadL5X(ctx, *commPath, newRunID(), *detailed)
+	printEvents(evs)
+	if err != nil {
+		return reportErr("upload", err)
+	}
+	if *out == "-" {
+		if _, err := os.Stdout.Write(raw); err != nil {
+			fmt.Fprintln(os.Stderr, "naut logix upload:", err)
+			return 1
+		}
+		return 0
+	}
+	if err := os.WriteFile(*out, raw, 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "naut logix upload:", err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "uploaded %s → %s (%d bytes)\n", *commPath, *out, len(raw))
+	return 0
+}
+
 // wrapIndent breaks text to width and prefixes every line, so a remedy sits
 // under its gate as a readable block rather than one long line.
 func wrapIndent(text string, width int, indent string) []string {
@@ -686,7 +1095,10 @@ func wrapIndent(text string, width int, indent string) []string {
 // runLogixMode reads or changes a controller's mode. A change is a
 // consequential act — Program stops the logic, Run starts it against
 // whatever the outputs are wired to — so it needs --yes, like download.
-func runLogixMode(args []string) int {
+// Given a project directory whose manifest sets audit.path, a change
+// leaves an intent in its journal before it is asked of the controller,
+// then how it ended (#1795): a journal it cannot write refuses it.
+func runLogixMode(args []string) (code int) {
 	fs := flag.NewFlagSet("logix mode", flag.ContinueOnError)
 	agent, token := agentFlags(fs)
 	commPath := fs.String("comm-path", "", "controller (required)")
@@ -698,9 +1110,12 @@ func runLogixMode(args []string) int {
 	// the controller — the form with no quoting at all, which is what a
 	// shell permission rule can match.
 	args = fs.Args()
+	var proj *logixProject
+	var projDir string
 	if *commPath == "" && len(args) > 0 {
 		if p, err := loadLogixProject(args[len(args)-1]); err == nil {
 			*commPath = p.target.CommPath
+			proj, projDir = p, args[len(args)-1]
 			args = args[:len(args)-1]
 		}
 	}
@@ -728,6 +1143,22 @@ func runLogixMode(args []string) int {
 	}
 
 	c := logixd.New(*agent, *token)
+	// A change to a project's controller leaves its entries in the
+	// project's journal, when the manifest names one.
+	var rec *downloadAudit
+	if want != "" && proj != nil {
+		var err error
+		rec, err = openOptionalAudit(proj.audit, "naut logix mode", actionLogixMode, "a mode change", os.Getenv, os.Stderr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "naut logix mode: %s: %v\n", filepath.Join(projDir, project.ManifestName), err)
+			return 4
+		}
+		defer func() { rec.Close(code) }()
+		rec.keepSecret(*token)
+		rec.keepSecret(os.Getenv("NAUTILUS_LOGIXD_TOKEN"))
+		rec.setTarget(proj.target.Controller)
+		rec.set(map[string]any{"commPath": *commPath, "modeWanted": string(want), "agent": agentURL(c.BaseURL)})
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	// The SDK changes a controller's mode through a project that is
@@ -753,10 +1184,38 @@ func runLogixMode(args []string) int {
 		fmt.Printf("%s is %s\n", *commPath, mode)
 		return 0
 	}
+	rec.set(map[string]any{"modeBefore": string(mode)})
+	note, err := rec.Intent()
+	if err != nil {
+		rec.Refused(fmt.Sprintf("the intent could not be journalled: %v", err))
+		fmt.Fprintf(os.Stderr, "naut logix mode: the mode change's audit entry could not be written before it (%v): nothing sent\n", err)
+		return 4
+	}
+	if note != "" {
+		fmt.Fprintln(os.Stderr, strings.TrimPrefix(note, "; "))
+	}
 	after, err := s.SetMode(ctx, want)
 	if err != nil {
-		return reportErr("mode", err)
+		code := reportErr("mode", err)
+		if deploy.Unsettled(err) { // #1759
+			rec.Outcome(audit.ResultUnknown, outcomeUnknown, map[string]any{"reason": capText(err.Error(), 2000)})
+			fmt.Fprintf(os.Stderr, "\nOUTCOME UNKNOWN: the controller at %s may have changed to %s, or be changing.\n"+
+				"Read its mode before anything else: `naut logix mode --comm-path ...` changes nothing.\n", *commPath, want)
+		} else if now, rerr := s.Mode(ctx); rerr == nil && now == mode {
+			// The agent answered, and the controller is still in the
+			// mode it was in: the SDK refused the change.
+			rec.Refused(err.Error())
+		} else {
+			// logixd changes the mode and then reads it back in one
+			// call: an error from the read-back may follow a change.
+			// Still in doubt unless the controller says it did not move.
+			rec.Outcome(audit.ResultUnknown, outcomeUnknown, map[string]any{"reason": capText(err.Error(), 2000), "modeNow": string(now)})
+			fmt.Fprintf(os.Stderr, "\nOUTCOME UNKNOWN: the agent answered with an error, but the controller at %s is no longer in %s (or its mode cannot be read).\n"+
+				"Read its mode before anything else: `naut logix mode --comm-path ...` changes nothing.\n", *commPath, mode)
+		}
+		return code
 	}
+	rec.Outcome(audit.ResultOK, outcomeModeChanged, map[string]any{"modeAfter": string(after)})
 	fmt.Printf("%s: %s → %s\n", *commPath, mode, after)
 	return 0
 }

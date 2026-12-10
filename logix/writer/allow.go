@@ -1,0 +1,98 @@
+package writer
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/joyautomation/nautilus/lang/lint"
+)
+
+// warningRules are the Logix target's rules that warn: the writer writes
+// the construct, just not as nautilus would. An `(* @allow <rule>: reason
+// *)` pragma switches one off over its scope (the POU it sits in, as for
+// a structure rule). Every other rule is an error, a construct the writer
+// cannot write, and no pragma switches it off.
+var warningRules = map[string]bool{
+	PairStateRule:   true,
+	LocalModuleRule: true,
+	RestartRule:     true,
+	// Project-level, naut check (#1795): check.disable only.
+	DownloadsNoAgentRule:  true,
+	DownloadsNoSerialRule: true,
+	// Two aliases of one input point: legal on Logix, and in imported
+	// controllers; two of one output point is logix/alias-shared, an error.
+	AliasSharedInputRule: true,
+}
+
+// IsWarningRule says whether id is one of the target's warning rules,
+// which a project's check.disable or a POU's @allow switches off; known
+// says whether it is a rule of the target at all (an error otherwise).
+func IsWarningRule(id string) (warning, known bool) {
+	id = strings.ToLower(id)
+	return warningRules[id], isRule(id)
+}
+
+// WarningRules lists the warning rules, sorted.
+func WarningRules() []string { return warningIDs() }
+
+// tagged is a warning's text as Options.Warn hands it on: the message,
+// then its rule, as naut check prints a diagnostic.
+func tagged(rule, msg string) string { return msg + " [" + rule + "]" }
+
+// logixAllows reads the @allow pragmas in src for the Logix target: the
+// ones that switch a warning off, and a warning on each ID a pragma names
+// that it cannot switch off (an error rule, or no Logix rule at all).
+func logixAllows(src string) (allows []lint.TargetAllow, notes []Diag) {
+	for _, a := range lint.TargetAllows(src) {
+		for _, id := range a.IDs {
+			if !strings.HasPrefix(id.ID, "logix/") || warningRules[id.ID] {
+				continue
+			}
+			msg := "@allow " + id.ID + ": "
+			if isRule(id.ID) {
+				msg += id.ID + " is an error, not a warning, so this pragma does not switch it off: the writer cannot write what it reports; change the construct"
+			} else {
+				msg += id.ID + " is not a Logix target rule, so this pragma switches nothing off"
+				if ids := warningIDs(); len(ids) > 0 {
+					msg += "; the warnings it can switch off are " + strings.Join(ids, ", ")
+				} else {
+					msg += "; the Logix target has no warning to switch off"
+				}
+			}
+			notes = append(notes, Diag{Rule: lint.PragmaRule, Line: id.Line, Message: msg})
+		}
+		allows = append(allows, a)
+	}
+	return allows, notes
+}
+
+// allowed says whether a pragma switches the warning rule off on line.
+func allowed(allows []lint.TargetAllow, rule string, line int) bool {
+	if !warningRules[rule] {
+		return false
+	}
+	for _, a := range allows {
+		if a.Covers(rule, line) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRule(id string) bool {
+	for _, r := range Rules {
+		if r.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func warningIDs() []string {
+	ids := make([]string, 0, len(warningRules))
+	for id := range warningRules {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}

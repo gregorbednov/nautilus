@@ -33,6 +33,7 @@ import (
 //     claiming that name: EventDuplicateMember.
 //   - Caps: what this build does that the other must too. KeepsLiveIO
 //     (#1013): it keeps a live I/O apply across a takeover.
+//     KeepsLiveGrants (#1568): it applies live role changes from the log.
 //   - API: the answerer's own tag API address (Options.SelfAPI), answers
 //     only. A standby proxies to the leader there and /api/cluster names
 //     it: the peer's real port, which need not be this controller's.
@@ -40,6 +41,12 @@ import (
 // KeepsLiveIO is the capability a build advertises when it keeps a live
 // I/O apply (retain io, #1010) across a takeover.
 const KeepsLiveIO = "keeps-live-io"
+
+// KeepsLiveGrants is the capability a build advertises when it applies
+// the role changes the operator-intent log carries (#1568, oplog.
+// KindGrants): a live grant or revoke waits until the peer says it, so a
+// takeover onto an older build cannot bring a revoked role back.
+const KeepsLiveGrants = "keeps-live-grants"
 
 // peerInfo is one side's part of the hello.
 type peerInfo struct {
@@ -52,6 +59,9 @@ type peerInfo struct {
 	// API is the answerer's tag API address (Options.SelfAPI), "" from a
 	// build before it: answers only.
 	API string
+	// Raises is the answerer's no-leader alarm word (raisesWord), "" from
+	// a build before it or while it raises none: answers only.
+	Raises string
 }
 
 func (e *Elector) selfInfo() peerInfo {
@@ -91,6 +101,11 @@ func infoMAC(peerToken, challenge string, asker, answerer quorum.NodeID, pi peer
 	if pi.API != "" && !mut("peer_api_unbound") {
 		// Likewise: a build before it sends none.
 		parts = append(parts, "api", pi.API)
+	}
+	if pi.Raises != "" && !mut("leaderless_word_unbound") {
+		// Likewise: a build before it sends none, and a forged word would
+		// silence the second controller's page.
+		parts = append(parts, "leaderless", pi.Raises)
 	}
 	for _, part := range parts {
 		m.Write([]byte(part))

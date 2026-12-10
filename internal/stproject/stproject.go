@@ -549,6 +549,14 @@ func IsLibrary(src string) bool {
 	return prog.TopKeyword != "PROGRAM" && len(prog.Statements) == 0
 }
 
+// DeviceTypes, when set, composes the struct types of the devices: of the
+// project in fsys in full: an IO-Link master's port types too, which need
+// the IODD reader this package does not link (so the runtime does not
+// either). ok false (no manifest, or a row the loader will refuse) falls
+// back to the profiles' types alone. internal/project sets it, so naut
+// check, the language server and Load see the same types.
+var DeviceTypes func(fsys fs.FS) (src string, ok bool)
+
 // dialectLibraries reads `dialect:` and `devices:` from the project's
 // nautilus.yaml (those keys, leniently: the manifest's own loader validates
 // the rest) and returns the dialect's embedded block library and the struct
@@ -561,8 +569,9 @@ func dialectLibraries(fsys fs.FS) ([]dialect.Library, error) {
 		return nil, nil
 	}
 	var m struct {
-		Dialect string `yaml:"dialect"`
-		Devices []struct {
+		Dialect        string `yaml:"dialect"`
+		DeviceCommands string `yaml:"device-commands"`
+		Devices        []struct {
 			Profile string   `yaml:"profile"`
 			Points  []string `yaml:"points"`
 		} `yaml:"devices"`
@@ -586,11 +595,25 @@ func dialectLibraries(fsys fs.FS) ([]dialect.Library, error) {
 		if err != nil {
 			continue
 		}
-		if pts, err := p.Select(d.Points); err == nil {
-			structs = append(structs, devprofile.Struct{Name: p.TypeName(), Points: pts})
+		if sel, err := p.SelectAll(d.Points); err == nil {
+			structs = append(structs, devprofile.Struct{Name: p.TypeName(), Points: sel.Points, Derived: sel.Derived})
 		}
 	}
-	if src := devprofile.TypesST(structs); src != "" {
+	typesST := devprofile.TypesST
+	if m.DeviceCommands == "members" {
+		typesST = devprofile.TypesSTMembers // devbind.CommandsMembers
+	}
+	if DeviceTypes != nil {
+		// The full composition, where the build links it (the IODD-derived
+		// port types the profiles alone do not give).
+		if src, ok := DeviceTypes(fsys); ok {
+			if src != "" {
+				out = append(out, dialect.Library{Path: devprofile.TypesPath, ST: src})
+			}
+			return out, nil
+		}
+	}
+	if src := typesST(structs); src != "" {
 		out = append(out, dialect.Library{Path: devprofile.TypesPath, ST: src})
 	}
 	return out, nil

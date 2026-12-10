@@ -1307,8 +1307,8 @@ func (rt *routine) ref(a string, blockType string) (string, *refusal) {
 	if f == nil {
 		return "", refuse("undefined", "tag %s is not in scope", base)
 	}
-	if f.alias != nil {
-		return "", f.alias
+	if f.refused != nil {
+		return "", f.refused
 	}
 	up := strings.ToUpper(f.dtype)
 	if up == "MESSAGE" {
@@ -1336,8 +1336,8 @@ func (rt *routine) ref(a string, blockType string) (string, *refusal) {
 				if g == nil {
 					return "", refuse("undefined", "index tag %s is not in scope", inner)
 				}
-				if g.alias != nil {
-					return "", g.alias
+				if g.refused != nil {
+					return "", g.refused
 				}
 				if !rt.im.declareFound(rt.sc, rt.p, g, "") {
 					return "", refuse("type", "%s has no nautilus declaration", inner)
@@ -1379,6 +1379,9 @@ func (rt *routine) ref(a string, blockType string) (string, *refusal) {
 	}
 	if blockType != "" {
 		return "", refuse("block-type", "%s is a %s, not a timer or counter", f.name, f.dtype)
+	}
+	if rt.im.sharedInstance(rt.sc, f) {
+		return "", sharedRefusal(f)
 	}
 	if !rt.im.declareFound(rt.sc, rt.p, f, "") {
 		return "", refuse("type", "%s: %s", f.name, typeMissing(f.dtype))
@@ -1437,8 +1440,8 @@ func (rt *routine) accessors(rest string) (string, *refusal) {
 				if f == nil {
 					return "", refuse("undefined", "index tag %s is not in scope", idx)
 				}
-				if f.alias != nil {
-					return "", f.alias
+				if f.refused != nil {
+					return "", f.refused
 				}
 				if !rt.im.declareFound(rt.sc, rt.p, f, "") {
 					return "", refuse("type", "%s: %s", f.name, typeMissing(f.dtype))
@@ -1591,10 +1594,32 @@ func (rt *routine) aoiCall(in *l5x.Instr) (text, powerOut string, err *refusal) 
 	if f == nil {
 		return "", "", refuse("undefined", "tag %s is not in scope", inst)
 	}
+	if f.refused != nil {
+		return "", "", f.refused
+	}
+	if rt.im.sharedInstance(rt.sc, f) {
+		return "", "", sharedRefusal(f)
+	}
 	if !strings.EqualFold(f.dtype, a.Name) {
 		return "", "", refuse("AOI", "%s is a %s, not a %s", inst, f.dtype, a.Name)
 	}
-	rt.p.declare(decl{Name: f.name, Type: l5x.Ident(a.Name), Section: "VAR", Comment: firstLine(descOf(f))})
+	d := decl{Name: f.name, Type: l5x.Ident(a.Name), Section: "VAR", Comment: firstLine(descOf(f))}
+	if f.ext && f.tag != nil {
+		rt.im.aoiDeclared[strings.ToLower(f.tag.Name)] = true
+	}
+	if f.ext && rt.sc.ctrl != nil {
+		// A controller-scoped instance a call declares is the program's
+		// in nautilus and written back at controller scope, as
+		// declareFound does (#371): one declaration, no tag-file entry.
+		d.Comment = strings.TrimSpace(movedComment + d.Comment)
+		rt.im.movedInstance(f)
+	}
+	if f.tag != nil {
+		// The call binds every Input, so only what the call leaves at its
+		// stored value (the Outputs) is carried.
+		d.Init = aoiInstanceInit(a, f.tag.Value, rt.im, true)
+	}
+	rt.p.declare(d)
 	var params []*l5x.Parameter
 	for i := range a.Parameters {
 		p := &a.Parameters[i]

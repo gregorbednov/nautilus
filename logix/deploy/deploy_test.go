@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/joyautomation/nautilus/lang/l5x"
@@ -29,12 +33,109 @@ type fakeAgent struct {
 	imports []map[string]any
 	// routineImports records whole-routine online imports (ST).
 	routineImports []map[string]any
-	mode           string
+	// routineKeeps makes a routine import leave the controller as it was,
+	// so the verify after it finds it different.
+	routineKeeps bool
+	// studioShape makes a routine import renumber an FBD routine's
+	// element IDs and reorder its elements, as Studio's import does
+	// (measured on Echo, 2026-12-02): a verify must not care.
+	studioShape bool
+	mode        string
 	// startState makes a download refuse unless it switches to Program
 	// mode, as the SDK does with a controller in Run.
 	startState bool
-	// modeFails makes the mode read answer an error.
+	// modeFails makes the mode read (not a mode change) answer an error.
 	modeFails bool
+	// modeSets are the modes asked for, in order; keyswitchRun keeps the
+	// controller in its mode whatever is asked (a keyswitch in RUN).
+	modeSets     []string
+	keyswitchRun bool
+	// identity, when set, is what ListIdentity answers.
+	identity *logixd.Identity
+	// route is what route-identity answers: the controller at the end of
+	// a routed path (routeReply), a raw reply (raw), no answer (why) or a
+	// refusal (forbid). Unset, the agent predates the route (404).
+	route struct {
+		id        *logixd.Identity
+		raw       []byte
+		why       string
+		forbid    string
+		commPaths []string
+	}
+	// hook, when set, sees each request before it is answered (#1404:
+	// a caller that goes away mid-call).
+	hook func(r *http.Request)
+	// callsMu guards calls: a call its caller abandoned is still being
+	// answered while the deploy makes the next one.
+	callsMu sync.Mutex
+	// downloadKeeps makes a download leave the controller as it was, so
+	// the verify after it finds it different.
+	downloadKeeps bool
+	// exportFails fails this many partial exports (a verify that cannot
+	// read the controller).
+	exportFails int
+	// importFails makes the SDK answer a rung import with an error:
+	// "refuse" (operation_failed, nothing taken), "refuse-took" (the same
+	// answer, but the controller took the rungs all the same) or "fatal"
+	// (operation_not_performed: the channel broke after the rungs went).
+	importFails string
+	// downloadErr, when set, is the agent's answer to a download: its
+	// error object (#1759).
+	downloadErr map[string]any
+	// importErr, when set, is the agent's answer to an online import (rung
+	// or routine): its error object, the import not taken (#1759).
+	importErr map[string]any
+	// gone makes the agent answer not_found (the session was reaped) to
+	// this many calls on a session route ending in the key (#1410).
+	gone map[string]int
+	// importLog makes an import's log carry these events: "skeleton" and
+	// "full" are the conversions of a two-step build's skeleton and of a
+	// whole project, "import" a program or rung import (aoidata.go).
+	importLog map[string][]any
+	// fbdOverwrite makes a partial import of an FBD routine partial
+	// (*.routine.L5X) into an open project do what Studio's overwrite
+	// import did on Echo: the routine and every context tag replaced by
+	// the partial's, data included (fbdOverwriteDoc). A download then
+	// sends that project. fbdTamper, when set, changes the result, as a
+	// Studio that did something the plan did not say.
+	fbdOverwrite bool
+	fbdTamper    func([]byte) []byte
+	// fbdAfter, when set, changes what the controller holds after an FBD
+	// download (a write that lands between the download and the verify).
+	fbdAfter func([]byte) []byte
+	project  string // the project the last session opened
+	imported string // the project the last FBD import went into
+	// edits and downloads are the controller's change counters (#1757),
+	// as Echo moves them: an online import that takes adds
+	// onlineEditStep to the first, a download resets it and moves the
+	// third. Read through signal (checked); guarded by callsMu.
+	edits     uint16
+	downloads uint32
+	// signalErr, when set, fails the counters' read.
+	signalErr error
+}
+
+// logFor is the import log the agent answers a call with.
+func (f *fakeAgent) logFor(r *http.Request, body map[string]any) []any {
+	kind := ""
+	switch {
+	case r.URL.Path == "/v1/convert":
+		in, _ := body["input"].(string)
+		out, _ := body["output"].(string)
+		switch {
+		case !strings.HasSuffix(out, ".ACD") || string(f.files[in]) == "UPLOADED":
+		case strings.HasSuffix(in, ".skeleton.L5X"):
+			kind = "skeleton"
+		default:
+			kind = "full"
+		}
+	case strings.HasSuffix(r.URL.Path, "/partial-import"), strings.HasSuffix(r.URL.Path, "/import-rungs"), strings.HasSuffix(r.URL.Path, "/partial-import-with-target"):
+		kind = "import"
+	}
+	if evs := f.importLog[kind]; kind != "" && evs != nil {
+		return evs
+	}
+	return []any{}
 }
 
 func newFakeAgent(t *testing.T, running []byte) (*fakeAgent, *logixd.Client) {
@@ -45,16 +146,43 @@ func newFakeAgent(t *testing.T, running []byte) (*fakeAgent, *logixd.Client) {
 }
 
 func (f *fakeAgent) serve(w http.ResponseWriter, r *http.Request) {
+	f.callsMu.Lock()
 	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	f.callsMu.Unlock()
+	if f.hook != nil {
+		f.hook(r)
+	}
 	w.Header().Set("Content-Type", "application/json")
-	ok := func(data any) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": data, "events": []any{}})
+	if r.Method != http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/sessions/") {
+		f.callsMu.Lock()
+		hit := false
+		for suffix, n := range f.gone {
+			if n > 0 && strings.HasSuffix(r.URL.Path, suffix) {
+				f.gone[suffix] = n - 1
+				hit = true
+			}
+		}
+		f.callsMu.Unlock()
+		if hit {
+			w.WriteHeader(404)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": map[string]any{"kind": "not_found", "message": "no session S1"}})
+			return
+		}
 	}
 	var body map[string]any
 	if r.Method != http.MethodGet && !strings.HasPrefix(r.URL.Path, "/v1/files/") {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 	}
+	ok := func(data any) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": data, "events": f.logFor(r, body)})
+	}
 	switch {
+	case strings.HasSuffix(r.URL.Path, "/download") && f.downloadErr != nil:
+		w.WriteHeader(503)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": f.downloadErr})
+	case (strings.HasSuffix(r.URL.Path, "/import-rungs") || strings.HasSuffix(r.URL.Path, "/partial-import-with-target")) && f.importErr != nil:
+		w.WriteHeader(502)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": f.importErr})
 	case strings.HasPrefix(r.URL.Path, "/v1/files/"):
 		name := strings.TrimPrefix(r.URL.Path, "/v1/files/")
 		if r.Method == http.MethodPut {
@@ -96,6 +224,7 @@ func (f *fakeAgent) serve(w http.ResponseWriter, r *http.Request) {
 		f.files[body["output"].(string)] = []byte("UPLOADED")
 		ok(map[string]any{})
 	case r.URL.Path == "/v1/sessions" && r.Method == http.MethodPost:
+		f.project, _ = body["project"].(string)
 		ok(map[string]any{"session": "S1", "project": body["project"]})
 	case strings.HasSuffix(r.URL.Path, "/build"):
 		ok(map[string]any{"target": "DefaultTarget", "elapsedMs": 7})
@@ -103,18 +232,66 @@ func (f *fakeAgent) serve(w http.ResponseWriter, r *http.Request) {
 		ok(map[string]any{})
 	case strings.HasSuffix(r.URL.Path, "/comm-path"), strings.HasSuffix(r.URL.Path, "/online"), strings.HasSuffix(r.URL.Path, "/offline"):
 		ok(map[string]any{"connected": "Online", "commPath": "x"})
-	case strings.HasSuffix(r.URL.Path, "/mode") && f.modeFails:
+	case strings.HasSuffix(r.URL.Path, "/mode") && f.modeFails && r.Method == http.MethodGet:
 		w.WriteHeader(500)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": map[string]any{"kind": "operation_failed", "message": "mode unavailable", "fatal": false}})
+	case strings.HasSuffix(r.URL.Path, "/mode") && r.Method == http.MethodPost:
+		f.modeSets = append(f.modeSets, fmt.Sprint(body["mode"]))
+		if !f.keyswitchRun {
+			f.mode = fmt.Sprint(body["mode"])
+		}
+		ok(map[string]any{"mode": f.mode})
 	case strings.HasSuffix(r.URL.Path, "/mode"):
 		ok(map[string]any{"mode": f.mode})
+	case r.URL.Path == "/v1/route-identity":
+		f.callsMu.Lock()
+		f.route.commPaths = append(f.route.commPaths, fmt.Sprint(body["commPath"]))
+		f.callsMu.Unlock()
+		switch {
+		case f.route.forbid != "":
+			w.WriteHeader(403)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": map[string]any{"kind": "forbidden", "message": f.route.forbid}})
+		case f.route.why != "":
+			ok(map[string]any{"commPath": body["commPath"], "answered": false, "why": f.route.why})
+		case f.route.raw != nil:
+			ok(map[string]any{"commPath": body["commPath"], "answered": true, "reply": base64.StdEncoding.EncodeToString(f.route.raw)})
+		case f.route.id != nil:
+			ok(map[string]any{"commPath": body["commPath"], "answered": true, "reply": base64.StdEncoding.EncodeToString(routeReply(*f.route.id))})
+		default:
+			w.WriteHeader(404)
+		}
+	case r.URL.Path == "/v1/list-identity":
+		if f.identity == nil {
+			ok(map[string]any{"address": body["address"], "answered": false, "why": "no answer"})
+			return
+		}
+		ok(map[string]any{"address": body["address"], "answered": true, "reply": f.identityReply()})
 	case strings.HasSuffix(r.URL.Path, "/partial-import-with-target"):
 		f.routineImports = append(f.routineImports, body)
+		if f.routineKeeps {
+			ok(map[string]any{})
+			return
+		}
 		file := body["file"].(string)
 		f.running = f.files[file]
 		if full, ok := f.files[strings.TrimSuffix(file, ".routine.L5X")+".L5X"]; ok {
 			f.running = full
 		}
+		if f.studioShape {
+			f.running = studioReshaped(f.running)
+		}
+		f.tookEdit()
+		ok(map[string]any{})
+	case strings.HasSuffix(r.URL.Path, "/partial-import") && f.fbdOverwrite && strings.HasSuffix(body["file"].(string), ".routine.L5X"):
+		cur := f.files[f.project]
+		if string(cur) == "UPLOADED" {
+			cur = f.running
+		}
+		merged := fbdOverwriteDoc(f.t, cur, f.files[body["file"].(string)])
+		if f.fbdTamper != nil {
+			merged = f.fbdTamper(merged)
+		}
+		f.files[f.project], f.imported = merged, f.project
 		ok(map[string]any{})
 	case strings.HasSuffix(r.URL.Path, "/partial-import"):
 		// A program imported over the skeleton: the project is now the
@@ -130,9 +307,24 @@ func (f *fakeAgent) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		ok(map[string]any{})
+	case strings.HasSuffix(r.URL.Path, "/partial-export") && f.exportFails > 0:
+		f.exportFails--
+		w.WriteHeader(500)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": map[string]any{"kind": "operation_failed", "message": "export failed", "fatal": false}})
 	case strings.HasSuffix(r.URL.Path, "/partial-export"):
 		f.files[body["output"].(string)] = f.running
 		ok(map[string]any{})
+	case strings.HasSuffix(r.URL.Path, "/import-rungs") && f.importFails != "":
+		kind, fatal := "operation_failed", false
+		if f.importFails == "fatal" {
+			kind, fatal = "operation_not_performed", true
+		}
+		if f.importFails != "refuse" {
+			f.running = f.files[body["file"].(string)]
+			f.tookEdit()
+		}
+		w.WriteHeader(500)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": map[string]any{"kind": kind, "message": "rung 1 does not verify", "fatal": fatal}})
 	case strings.HasSuffix(r.URL.Path, "/import-rungs"):
 		f.imports = append(f.imports, body)
 		// The controller now runs the imported rungs. The cold path staged
@@ -144,6 +336,7 @@ func (f *fakeAgent) serve(w http.ResponseWriter, r *http.Request) {
 		if full, ok := f.files[strings.TrimSuffix(file, ".rungs.L5X")+".L5X"]; ok {
 			f.running = full
 		}
+		f.tookEdit()
 		ok(map[string]any{"insertPosition": body["insertPosition"], "replaceCount": body["replaceCount"], "onlineOption": body["onlineOption"], "elapsedMs": 3})
 	case strings.HasSuffix(r.URL.Path, "/download"):
 		if f.startState && (f.mode == "Run" || body["ensureProgramMode"] == true) {
@@ -158,7 +351,19 @@ func (f *fakeAgent) serve(w http.ResponseWriter, r *http.Request) {
 				}})
 			return
 		}
-		f.running = f.generated()
+		switch {
+		case f.downloadKeeps:
+		case f.fbdOverwrite && f.imported != "":
+			f.running = f.files[f.imported]
+			if f.fbdAfter != nil {
+				f.running = f.fbdAfter(f.running)
+			}
+		default:
+			f.running = f.generated()
+		}
+		f.callsMu.Lock()
+		f.edits, f.downloads = 0, f.downloads+1
+		f.callsMu.Unlock()
 		f.mode = "Program"
 		ok(map[string]any{})
 	case r.Method == http.MethodDelete:
@@ -279,8 +484,8 @@ func TestOnlineEditRefusesATagChange(t *testing.T) {
 
 func TestDownloadVerifies(t *testing.T) {
 	src := demoSource(t)
-	f, c := newFakeAgent(t, []byte(`<?xml version="1.0"?><RSLogix5000Content><Controller Name="Empty"><Programs/></Controller></RSLogix5000Content>`))
-	rep, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ProgramMode: true})
+	f, c := newFakeAgent(t, []byte(`<?xml version="1.0"?><RSLogix5000Content><Controller Name="DemoLine"><Programs/></Controller></RSLogix5000Content>`))
+	rep, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed, ProgramMode: true, Confirm: "DemoLine"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +534,7 @@ func TestEmptyControllerNeedsADownload(t *testing.T) {
 	if !errors.As(err, &nd) || !nd.RoutineMissing {
 		t.Fatalf("online on an empty controller: err = %v", err)
 	}
-	rep, err = Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download})
+	rep, err = Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed})
 	if err != nil || rep.Applied != Download || !rep.Verified {
 		t.Fatalf("download: err = %v, report = %+v", err, rep)
 	}
@@ -342,18 +547,19 @@ func TestEmptyControllerNeedsADownload(t *testing.T) {
 // RxE_INVALID_START_STATE; the error says what to do instead and keeps
 // the SDK's own text underneath (#379). Asked for Program mode and still
 // refused (a keyswitch in RUN), the hint would be wrong: the SDK's answer
-// goes as it is.
+// goes as it is, in doubt, since the agent may have switched the mode in
+// the same call (#1404).
 func TestDownloadInRunSaysToSwitchToProgramMode(t *testing.T) {
 	src := demoSource(t)
 	f, c := newFakeAgent(t, nil)
 	f.startState = true
-	_, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download})
+	_, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed})
 	var se *StartStateError
 	if !errors.As(err, &se) {
 		t.Fatalf("err = %v (%T)", err, err)
 	}
 	if se.Mode != "Run" || !strings.Contains(err.Error(), "the controller is in Run mode") ||
-		!strings.Contains(err.Error(), `"Switch to Program Mode and Download"`) || !strings.Contains(err.Error(), "--program-mode") {
+		!strings.Contains(err.Error(), `"Show a New Plan…"`) || !strings.Contains(err.Error(), "--program-mode") {
 		t.Errorf("message = %q", err)
 	}
 	if strings.Contains(err.Error(), "RxE_") {
@@ -367,8 +573,9 @@ func TestDownloadInRunSaysToSwitchToProgramMode(t *testing.T) {
 	}
 
 	// Program mode asked for, and refused all the same.
-	_, err = Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ProgramMode: true})
-	if errors.As(err, &se) || err == nil || !strings.Contains(err.Error(), "RxE_INVALID_START_STATE") {
+	_, err = Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed, ProgramMode: true, Confirm: "DemoLine"})
+	var ou *OutcomeUnknownError
+	if errors.As(err, &se) || !errors.As(err, &ou) || !strings.Contains(err.Error(), "RxE_INVALID_START_STATE") {
 		t.Errorf("program mode, refused: %v (%T)", err, err)
 	}
 }
@@ -378,7 +585,7 @@ func TestSessionEditsWithoutReopening(t *testing.T) {
 	src := demoSource(t)
 	same, _, _ := writer.Write(src, writer.Options{Controller: "DemoLine"})
 	f, c := newFakeAgent(t, same)
-	s, err := Connect(context.Background(), Options{Client: c, Target: target()})
+	s, err := Connect(context.Background(), f.checked(Options{Client: c, Target: target()}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,8 +632,8 @@ func TestSessionEditsWithoutReopening(t *testing.T) {
 func TestSessionRefusesATagChange(t *testing.T) {
 	src := demoSource(t)
 	same, _, _ := writer.Write(src, writer.Options{Controller: "DemoLine"})
-	_, c := newFakeAgent(t, same)
-	s, err := Connect(context.Background(), Options{Client: c, Target: target()})
+	f, c := newFakeAgent(t, same)
+	s, err := Connect(context.Background(), f.checked(Options{Client: c, Target: target()}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +663,7 @@ func TestSessionEditsAnSTRoutine(t *testing.T) {
 	f, c := newFakeAgent(t, same)
 	tgt := target()
 	tgt.Language = "st"
-	s, err := Connect(context.Background(), Options{Client: c, Target: tgt})
+	s, err := Connect(context.Background(), f.checked(Options{Client: c, Target: tgt}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +690,7 @@ func TestDeployBuildsAnAOIProjectInTwoSteps(t *testing.T) {
 	tgt := target()
 	tgt.Libs = []string{string(motor)}
 	f, c := newFakeAgent(t, nil)
-	rep, err := Run(context.Background(), string(src), Options{Client: c, Target: tgt, Mode: Download})
+	rep, err := Run(context.Background(), string(src), Options{Client: c, Target: tgt, Mode: Download, ByFlags: Typed})
 	if err != nil || rep.Applied != Download || !rep.Verified {
 		t.Fatalf("err=%v report=%+v", err, rep)
 	}
@@ -530,8 +737,8 @@ func TestSessionEditsTheProgramNotTheSideProgram(t *testing.T) {
 	}
 	edited := strings.Replace(src, "/StopPB ( RunCmd )", "/StopPB /HiLevelAlm ( RunCmd )", 1)
 	for i := 0; i < 12; i++ {
-		_, c := newFakeAgent(t, same)
-		s, err := Connect(context.Background(), Options{Client: c, Target: tgt})
+		f, c := newFakeAgent(t, same)
+		s, err := Connect(context.Background(), f.checked(Options{Client: c, Target: tgt}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -562,7 +769,7 @@ func TestDownloadKeepsTheControllersValues(t *testing.T) {
 	// A new rung, so there is something to download.
 	src := strings.Replace(keepSource(t), "END_LD", "  RUNG extra\n    StopPB ( HiLevelAlm )\nEND_LD", 1)
 	var lines []string
-	rep, err := Run(context.Background(), src, Options{Client: c, Target: keepTarget(t), Mode: Download, ProgramMode: true,
+	rep, err := Run(context.Background(), src, Options{Client: c, Target: keepTarget(t), Mode: Download, ByFlags: Typed, ProgramMode: true, Confirm: "DemoLine",
 		Log: func(format string, a ...any) { lines = append(lines, fmt.Sprintf(format, a...)) }})
 	if err != nil || !rep.Verified {
 		t.Fatalf("err = %v, report = %+v", err, rep)
@@ -601,7 +808,7 @@ func TestDownloadKeepsTheControllersValues(t *testing.T) {
 
 	// --reset-values: the project's values, and no upload before the build.
 	f, c = newFakeAgent(t, running(t))
-	rep, err = Run(context.Background(), src, Options{Client: c, Target: keepTarget(t), Mode: Download, ResetValues: true, ProgramMode: true})
+	rep, err = Run(context.Background(), src, Options{Client: c, Target: keepTarget(t), Mode: Download, ByFlags: Typed, ResetValues: true, ProgramMode: true, Confirm: "DemoLine"})
 	if err != nil || rep.Values != nil {
 		t.Fatalf("err = %v, values = %+v", err, rep.Values)
 	}
@@ -634,7 +841,7 @@ func TestDownloadInRunRefusedBeforeBuild(t *testing.T) {
 		f, c := newFakeAgent(t, running(t))
 		f.mode = mode
 		f.startState = true
-		rep, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download})
+		rep, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed})
 		var se *StartStateError
 		if !errors.As(err, &se) || se.Mode != mode {
 			t.Fatalf("%s: err = %v (%T)", mode, err, err)
@@ -648,31 +855,29 @@ func TestDownloadInRunRefusedBeforeBuild(t *testing.T) {
 			}
 		}
 		// Reset-values downloads are refused early too.
-		if _, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ResetValues: true}); !errors.As(err, &se) {
+		if _, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed, ResetValues: true}); !errors.As(err, &se) {
 			t.Errorf("%s reset: err = %v", mode, err)
 		}
 	}
 }
 
-// Program mode asked for: no check, the download goes ahead. A mode that
-// is not Run goes ahead too.
+// Program mode asked for: the download goes ahead, the mode switched as a
+// step of its own first. A mode that is not Run goes ahead too.
 func TestDownloadProgramModeSkipsTheModeCheck(t *testing.T) {
 	src := demoSource(t)
 	f, c := newFakeAgent(t, running(t))
 	f.startState = false
-	rep, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ProgramMode: true, ResetValues: true})
+	rep, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed, ProgramMode: true, Confirm: "DemoLine", ResetValues: true})
 	if err != nil || rep.Applied != Download {
 		t.Fatalf("err = %v, report = %+v", err, rep)
 	}
-	for _, call := range f.calls {
-		if strings.HasSuffix(call, "/mode") && !strings.Contains(strings.Join(f.calls, " "), "/download") {
-			t.Errorf("mode read before the download: %v", f.calls)
-		}
+	if strings.Join(f.modeSets, ",") != "Program" {
+		t.Errorf("modes asked for = %v, want Program before the download", f.modeSets)
 	}
 	// Program mode on the controller: a plain download proceeds.
 	f2, c2 := newFakeAgent(t, running(t))
 	f2.mode = "Program"
-	if rep, err := Run(context.Background(), src, Options{Client: c2, Target: target(), Mode: Download}); err != nil || rep.Applied != Download {
+	if rep, err := Run(context.Background(), src, Options{Client: c2, Target: target(), Mode: Download, ByFlags: Typed}); err != nil || rep.Applied != Download {
 		t.Fatalf("program mode: err = %v", err)
 	}
 }
@@ -683,7 +888,7 @@ func TestDownloadModeReadFailureFallsThrough(t *testing.T) {
 	src := demoSource(t)
 	f, c := newFakeAgent(t, running(t))
 	f.modeFails, f.startState = true, true
-	_, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download})
+	_, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed})
 	var se *StartStateError
 	if !errors.As(err, &se) {
 		t.Fatalf("err = %v (%T)", err, err)
@@ -696,7 +901,66 @@ func TestDownloadModeReadFailureFallsThrough(t *testing.T) {
 		t.Errorf("the download did not get as far as the build: %v", f.calls)
 	}
 	f.startState = false
-	if rep, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download}); err != nil || rep.Applied != Download {
+	if rep, err := Run(context.Background(), src, Options{Client: c, Target: target(), Mode: Download, ByFlags: Typed}); err != nil || rep.Applied != Download {
 		t.Fatalf("download with a failing mode read: err = %v", err)
 	}
+}
+
+// A Logix warning the project switches off (Target.Quiet, from check:
+// disable:) is not in a deploy's report; on, it is, with its rule.
+func TestDeployLeavesOutAQuietWarning(t *testing.T) {
+	src := "PROGRAM Main\nVAR\n    a : BOOL;\nEND_VAR\na := PEER_READY();\nEND_PROGRAM\n"
+	tg := target()
+	tg.Language = "st"
+	same, _, _ := writer.WriteST(src, writer.Options{Controller: "DemoLine"})
+	_, c := newFakeAgent(t, same)
+	rep, err := Run(context.Background(), src, Options{Client: c, Target: tg, Mode: BuildOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Warnings) != 1 || !strings.HasSuffix(rep.Warnings[0], "[logix/pair-state]") {
+		t.Errorf("warnings %q, want the pair-state warning with its rule", rep.Warnings)
+	}
+	tg.Quiet = map[string]bool{writer.PairStateRule: true}
+	rep, err = Run(context.Background(), src, Options{Client: c, Target: tg, Mode: BuildOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Warnings) != 0 {
+		t.Errorf("switched off: warnings %q", rep.Warnings)
+	}
+}
+
+var (
+	fbdElementLineRe = regexp.MustCompile(`^\s*<(IRef|ORef|ICon|OCon|Block|AddOnInstruction|JSR|TextBox)\b`)
+	fbdIDRe          = regexp.MustCompile(`\b(ID|FromID|ToID)="(\d+)"`)
+)
+
+// studioReshaped is doc as Studio's import leaves an FBD routine: each
+// element and wire ID renumbered, and each sheet's elements in the other
+// order. One element per line, as the writer writes them.
+func studioReshaped(doc []byte) []byte {
+	lines := strings.Split(string(doc), "\n")
+	var out, els []string
+	flush := func() {
+		for i := len(els) - 1; i >= 0; i-- {
+			out = append(out, els[i])
+		}
+		els = nil
+	}
+	for _, l := range lines {
+		l = fbdIDRe.ReplaceAllStringFunc(l, func(m string) string {
+			sub := fbdIDRe.FindStringSubmatch(m)
+			n, _ := strconv.Atoi(sub[2])
+			return fmt.Sprintf(`%s="%d"`, sub[1], n+100)
+		})
+		if fbdElementLineRe.MatchString(l) {
+			els = append(els, l)
+			continue
+		}
+		flush()
+		out = append(out, l)
+	}
+	flush()
+	return []byte(strings.Join(out, "\n"))
 }

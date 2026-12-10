@@ -113,6 +113,159 @@ can predate the extension's release PR and so name the wrong version. For an
 offline install, take the VSIX from the latest `vscode-v*` release (stable).
 In the CLI release notes, name the extension versions that go with it.
 
+Minor release, docs: the site describes `main`, so a feature merged after the
+last release carries a version mark (a `:::note[Not in a release yet]` block, or an
+inline `(v0.24)` / `(v0.24 and later)`). In the release PR, grep the docs for
+`Not in a release yet` and for the new minor's `v0.NN` marks
+(`grep -rn 'Not in a release yet\|v0\.24' website/src/content/docs`), and
+delete or reword each one. Write every new mark in one of those two forms so
+the grep finds it.
+
+Before the tag, if `quorum.releasedWire` (`quorum/wirepin_test.go`) is not
+`quorum.WireVersion`, set it to that version in the release commit: the
+release then ships the vote protocol, and every later version must read its
+frames, so a redundant pair's rolling upgrade keeps a leader and pages
+nobody (design, "Wire"; #1436).
+
+publish.yml pins to the bump (#1578): GitHub keeps one pending run per
+concurrency group, so a version bump's run can be replaced by a later push's.
+Each publish job therefore checks out the commit that set the version it is
+publishing (`.github/scripts/bump-commit.sh`, table-tested) before it
+builds, so what reaches npm, the Marketplace and Open VSX under a version is
+always the tree that version was bumped in, whichever run survives. A
+package.json edit that keeps the version (a dependency bump) after the bump
+commit is NOT in that version's published package: it ships with the next bump.
+Runtime image (#1581): `release.yml`'s `image` job publishes
+`ghcr.io/joyautomation/naut` (linux/amd64 and linux/arm64) on every `v*`
+tag, built from the Release's own archives (`packaging/image/`), smoke-tested
+on both arches before the push. A stable tag pushes `vX.Y.Z`, plus `X.Y` when it is the highest patch of its
+minor and `latest` when it is the highest stable tag (v0.23.2 cut after
+v0.24.0 leaves `latest` on 0.24.x; the job fetches every tag to know); a prerelease pushes only its own tag (`packaging/image/tags.sh`,
+table-tested). After tagging: the job is green, then
+`docker buildx imagetools inspect ghcr.io/joyautomation/naut:vX.Y.Z` shows
+both platforms. The first push to a new package is private until its
+visibility is set to public once (GitHub: Packages, naut, Package settings),
+and linked to the repo through the `image.source` label. The base image is
+pinned by digest in `packaging/image/Dockerfile`; bump it on purpose. CI
+runs the same build without the push (the `image` job in `ci.yml`) only when
+`packaging/image/`, `release.yml`, `.goreleaser.yaml` or `ci.yml` change.
+A failed image job after a good Release: re-run it; it is idempotent.
+
+Patch releases (v0.23.1, 2026-11-30): cut from the minor's tag, not from
+main. Push the tag's commit as `release/v0.23.x`, cherry-pick (`-x`) only
+the named fixes on a branch off it, and open a draft PR into
+`release/v0.23.x` so CI (`ci-ok`) runs there (the ruleset covers the
+default branch only, and CI runs on pull requests and main). Tag the
+branch head on the lead's OK of that exact sha, close the PR unmerged, keep
+the branch. v0.23.1 left the vote protocol's wire version at 9, so a pair
+of v0.23.0 and v0.23.1 controllers upgrades one at a time.
+
+#1013: under the Kubernetes Lease a live I/O apply is refused at validate
+(`leaseModeRefusesKeep` in `internal/project/iokeep.go`), because a
+replica on v0.22.0 or older drops what a live apply keeps, and a
+Lease-mode replica cannot ask the others. Through every release of the
+first minor series after v0.22.0 (v0.23.x, if that is next), leave it as
+it is, and in that series' first release write its version here (first
+release that keeps a live apply: v0.23.0). In the next minor
+release (v0.24.0 then), in the release commit:
+
+- set `leaseModeRefusesKeep` to `false` and update its comment, or remove
+  it with `leaseModeKeepRefusal` and its case in `keptProblems`;
+- change `TestIOKeptRefusesLeaseMode` to expect the apply to validate;
+- in `guides/http-api.md`, replace the bullet "Not under the Kubernetes
+  Lease, for now" with one that says an upgrade straight from v0.22.0 or
+  older must deploy I/O changes, not apply them, until every replica runs
+  the new build (keep the pair's bullet, "Not while a pair runs mixed
+  versions");
+- in `guides/live-io-configuration.md`, the same for its Lease-mode
+  sentence;
+- in `docs/design/redundancy.md`, the sentence naming
+  `leaseModeRefusesKeep`;
+- and remove this paragraph.
+
+#1455: the first release that compacts a pair's operator-intent log
+(`compactRules` in `cmd/naut/pairrun.go`, set for the pair's log and the
+witness's). Before its tag:
+
+- [ ] **The compaction bench on a real Verdin**, only with the bench
+  owner's OK: not on the real-time core, nothing pinned to its cores,
+  nothing else running on the bench. Build it with `GOOS=linux
+  GOARCH=arm64 go test -c -tags oplogbench -o /tmp/oplog-bench.test
+  ./oplog` and copy it over. Run it on one core that is not the real-time
+  one, with its files on the eMMC, not a tmpfs:
+  `TMPDIR=<a directory on the eMMC> taskset -c <core> env GOMAXPROCS=1
+  GODEBUG=gctrace=1 OPLOG_BENCH_QUIET=130s OPLOG_BENCH_COMPACT=216000
+  ./oplog-bench.test -test.run '^TestOplogCompactBench$' -test.v
+  -test.timeout 2h`. Put its table on #1455. A write wait over 150 ms,
+  or a tick outside GC more than 5 ms later while compacting than in the
+  quiet window, holds the release.
+- [ ] **Record GC tick lateness on the real Verdin (quiet):** in the same
+  run's table, the quiet side of the "the same, all ticks" column (ticks
+  inside GC cycles included). Over 20 ms: open an issue before the tag.
+- [ ] **The release notes' "Upgrading" section carries these lines:**
+  - **The operator-intent log compacts itself** (#1455). Once all three
+    members run this release, the leader drops the log entries that no
+    longer decide anything (ended substitutes, cleared acknowledgements,
+    undone shelves, signed-out sessions). It keeps everything in force,
+    every note and checkout run, and the last 7 days. The first compaction
+    waits 7 days: the 7 days count from the first time all three members
+    run this release. A revert and a later re-upgrade do not restart them.
+    `naut redundancy status` says "compacted through seq N" once a log
+    is compacted.
+  - **Upgrade the witness too.** A member on an older release holds
+    compaction back. Once the log is big enough to compact and has
+    waited 7 days, the leader raises `oplog-compaction-blocked` naming it:
+    14 days after the upgrade at the earliest.
+  - **No downgrade past compaction.** Once its log is compacted, a
+    controller on an older release refuses to start ("compacted log:
+    update naut, or export notes and start a new log"), and a witness on
+    one answers 503 for the pair's log. The fix is to put this release
+    back. Going further back needs a new operator-intent log on all three
+    members, so the pair loses its acknowledgements, shelves, substitutes,
+    sessions, notes and checkout runs. Run `naut notes export` first; the
+    checkout runs have no export. The guide's "No downgrade past
+    compaction" has the details.
+
+After that release, remove this paragraph.
+
+#1661: the first release with global block instances (#1668, a tag of a
+block type, IEC `VAR_GLOBAL` of a block type, called by one program).
+Before its tag:
+
+- [ ] **The zero-alloc release gate (#1661):** the caller publishes a deep
+  copy of each global instance on every scan that changes it. Either the
+  zero-alloc publish has landed, or it is measured harmless on the Verdin
+  emulation (tick lateness and GC cycles with 60 busy instances) and the
+  numbers are on #1661.
+- [ ] **The release notes' "Upgrading" section carries these lines:**
+  - **A block declared in a GVL is a global instance** (#1660, #1668).
+    `VAR_GLOBAL T1 : TON; END_VAR` was one instance that every program
+    stepped and wrote unsynchronised. It is now called by one program
+    only. The others read its inputs and outputs and write its inputs;
+    its outputs and internals (`T1.Q`, `T1.ET`) change only when the
+    program that calls it runs. A project where two programs call it, or
+    where a program that does not call it writes an output, no longer
+    loads: `naut check` names both programs.
+  - **A pair carries a global instance, and retain keeps one** (#1661).
+    A hot takeover goes on with it, its timer moved to the new leader's
+    clock. A cold takeover, a start included, resets it with the
+    programs' frames. A retained one is then restored, as a `VAR RETAIN`
+    local instance is (a TON, TOF, TP or PID starts over). A rolling
+    upgrade's takeover is cold, as every takeover between two builds is.
+
+After that release, remove this paragraph.
+
+#1688: the first release where a multi-name declaration shares its
+initializer. Before its tag:
+
+- [ ] **The release notes' "Upgrading" section carries this line:**
+  - **`a, b : T := v` now starts `b` at `v` too, per IEC 61131-3**
+    (#1688). Before, only `a` started at `v` and `b` at its type's zero.
+    The FB palette already read it the IEC way, and so do the Logix
+    writers. No example or doc in the repo declares one.
+
+After that release, remove this paragraph.
+
 ## Guard rails
 
 The extension's channel logic lives in two scripts that every workflow

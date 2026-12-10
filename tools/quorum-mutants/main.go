@@ -1,13 +1,14 @@
 // Command quorum-mutants runs the vote protocol's mutation checks (test
-// plan §3.3): for each mutation in package quorum it runs the quorum tests
-// with that one rule broken (build tag quorum_mut, QUORUM_MUT=<name>), and
-// checks that the tests named for it go red. A mutation whose tests stay
-// green has survived: the suite has a hole. A build or setup failure is a
-// failure too, never a pass. The baseline (the tag on, no mutation) must
-// be all green first.
+// plan §3.3): for each mutation in package quorum it runs the tests named
+// for it with that one rule broken (build tag quorum_mut,
+// QUORUM_MUT=<name>), and checks that they go red. A mutation whose tests
+// stay green has survived: the suite has a hole. A build or setup failure
+// is a failure too, never a pass. The baseline (the tag on, no mutation,
+// the same tests) must be all green first.
 //
 //	go run ./tools/quorum-mutants            every mutation
 //	go run ./tools/quorum-mutants -mut no_rho one
+//	go run ./tools/quorum-mutants -shard 2/8   every 8th row from the third (the nightly's legs)
 //
 // It prints a Markdown table and exits non-zero if anything survived or
 // failed to build.
@@ -19,6 +20,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -52,6 +54,14 @@ var table = []mutation{
 	// catches this one (test plan §3.3).
 	{"renewals_unseen", []string{"TestVoterLeaderSeen"}},
 	{"no_reterm", []string{"TestStandbyRejoinsTheLeader", "TestMatrix", "TestSeeds"}},
+	// #1120: a re-term on a refusal from a voter that promised this leader
+	// its term only once the term stops renewing. The loopback regression
+	// (TestLoopbackSlowWritesAndAStandbyRestartKeepTheLease) skips under a
+	// core mutation, so the unit tests carry these rows.
+	{"reterm_with_majority", []string{"TestCandidateOwnPromiseRefusalReTermsOnlyWithoutAMajority"}},
+	{"reterm_on_own_promise", []string{"TestCandidateOwnPromiseRefusalReTermsOnlyWithoutAMajority"}},
+	{"own_promise_unchecked", []string{"TestCandidateRefusalFromAVoterThatNeverGrantedTheTermReTerms", "TestStandbyRejoinsTheLeader"}},
+	{"held_promise_answers", []string{"TestVoterReaskWhileItsWriteIsInFlightWaitsForIt"}},
 	// Since the handshake (H2) the two livelock seeds re-adopt the witness
 	// and elect with three voters, so only T1 pins the yield.
 	{"no_yield", []string{"TestTwoCountedVotersElect", "TestYieldCancelsOpenRounds"}},
@@ -363,7 +373,104 @@ var table = []mutation{
 	{"behind_counted", []string{"TestAPeerStillBehindDoesNotCount"}},
 	{"synced_before_commit", []string{"TestFirstChunkDoesNotSyncARebuiltReplica"}},
 	{"unsynced_self_counted", []string{"TestOnlyASyncedLeaderSyncsAFollower"}},
+	// #1455: one sync per batch of entries.
+	{"batch_not_synced", []string{"TestNoAckBeforeTheBatchSync", "TestFailedBatchSyncIsNotKept"}},
+	{"batch_kept_on_sync_failure", []string{"TestFailedBatchSyncIsNotKept"}},
+	{"catchup_commit_per_page", []string{"TestCatchUpTakesEachPageAsItArrives", "TestLapseSplitAcrossCatchUpPages"}},
+	{"follower_commit_mid_range", []string{"TestLapseSplitFromItsEntryByAChunk", "TestLateLapseAfterACurrentTermEntry"}},
+	{"have_past_proved", []string{"TestStaleTailOneEntryChunks", "TestStaleTailDefaultLimits"}},
+	// #1455 PR 2a-1: compaction carried out.
+	{"compact_digest_unchecked", []string{"TestACompactionThatDoesNotFitDiverges"}},
+	{"diverged_counts", []string{"TestACompactionThatDoesNotFitDiverges"}},
+	{"diverged_not_reset", []string{"TestACompactionThatDoesNotFitDiverges"}},
+	{"reset_answers_request", []string{"TestAWitnessStartedOverByACommitAnswersDiverged"}},
+	{"compact_floor_ignored", []string{"TestAHeldCompactionIsACommitFloor"}},
+	{"compact_carrier_lapses", []string{"TestAHeldCompactionIsACommitFloor"}},
+	{"compact_splits_lapse", []string{"TestCompactionDoesNotSplitALapse"}},
+	{"compact_page_served", []string{"TestNothingBelowTheBaseIsServedAsTheLog"}},
+	{"compact_resend_below_base", []string{"TestNothingBelowTheBaseIsServedAsTheLog"}},
+	{"compact_prev_unmatched", []string{"TestReplicationFromBelowTheBaseIsTaken"}},
+	{"compact_accept_below_base", []string{"TestReplicationFromBelowTheBaseIsTaken"}},
+	{"compact_lost_rule_off", []string{"TestAnOlderOrDamagedCompactedFileIsLost"}},
+	{"compact_header_unchecked", []string{"TestAnOlderOrDamagedCompactedFileIsLost"}},
+	{"compact_gen_unchecked", []string{"TestARewriteOvertakenByAResetIsThrownAway"}},
+	{"compact_precompact_renamed", []string{"TestCompactionSurvivesACrashAtEveryStep"}},
+	{"compact_disk_unchecked", []string{"TestTooLittleFreeDiskHoldsTheRewrite"}},
+	{"diverged_at_open_dropped", []string{"TestACompactionThatDoesNotFitAtStartDiverges"}},
+	{"compact_over_uncommitted", []string{"TestNoCompactionOverAnUncommittedOne"}},
+	{"compact_drops_named_lapse", []string{"TestTheKeepListKeepsALapseWithWhatItNames"}},
+	{"witness_diverged_waits", []string{"TestAWitnessThatDivergesAtStartStartsOver"}},
+	// #1455 PR 2a-2: compaction on the wire.
+	{"rules_advertised_unwired", []string{"TestAnUnwiredNodeSaysNothingOfCompaction"}},
+	{"rules_not_in_409", []string{"TestAWipedWitnessIsRefilledByPush", "TestAWipedControllerIsRefilledByPushWhileTheOtherLeads"}},
+	{"install_to_old_build", []string{"TestAnOldCopyBehindTheBaseIsNamedAndNotResentTo"}},
+	{"install_not_pushed", []string{"TestAWipedWitnessIsRefilledByPush", "TestAWipedControllerIsRefilledByPushWhileTheOtherLeads"}},
+	{"base_page_from_entries", []string{"TestAWipedWitnessIsRefilledByPush"}},
+	{"install_onto_applied", []string{"TestAnInstallOntoACommittedCopyIsRefused"}},
+	{"install_pages_unordered", []string{"TestInstallPagesAreTakenByPosition"}},
+	{"install_k_unchecked", []string{"TestAnInstallThatDoesNotCheckOutIsNotApplied"}},
+	{"install_digest_unchecked", []string{"TestAnInstallThatDoesNotCheckOutIsNotApplied"}},
+	{"install_k_tail_unchecked", []string{"TestATailCompactionThatIsNotTheInstalledOneDiverges"}},
+	{"reask_from_through_off", []string{"TestACopyHoldingThroughReadsOnFromIt"}},
+	{"compacted_read_fails", []string{"TestALostLeaderIsRefilledByPull", "TestAWipedFollowerIsRefilledByItsOwnPull"}},
+	{"install_have_unproved", []string{"TestAnInstallPageProvesNothingPastTheCommit"}},
+	{"staging_stale_kept", []string{"TestTheStagingSlotIsArbitrated"}},
+	{"installed_k_not_kept", []string{"TestAnInstalledBaseIsServedBeforeItsTail"}},
+	{"install_refusal_silent", []string{"TestACopyThatRefusesItsInstallIsNamed"}},
+	{"diverged_condition_dropped", []string{"TestADivergedControllerRestartsItselfOnlyUnderTheRule"}},
+	// #1455 PR 2b-1: the compaction's decision (dark).
+	{"decide_off", []string{"TestTheLoopCompactsByItself"}},
+	{"decide_no_shrink", []string{"TestAnOverSizeDecisionCompactsASmallerRange"}},
+	{"decide_never_wanted", []string{"TestTheLeaderCompactsOnceTheGateHolds"}},
+	{"blocked_since_now", []string{"TestBlockedSinceIsTheLogsNotTheProcesss"}},
+	{"blocked_since_unfloored", []string{"TestARollingUpgradeUnderSevenDaysRaisesNothing"}},
+	{"carrier_unmarked", []string{"TestALeaderOnTheRulesMarksItsTerm"}},
+	{"rules_mark_first_found", []string{"TestBlockedSinceIsTheLogsNotTheProcesss"}},
+	// #1455 PR 2b-1.9: the first compaction waits the margin from the switch-on.
+	{"first_compaction_unfloored", []string{"TestTheFirstCompactionWaitsSevenDaysFromTheSwitchOn", "TestAStaggeredUpgradeGetsSevenDaysFromTheLastMember"}},
+	{"all_marker_ignored", []string{"TestAStaggeredUpgradeGetsSevenDaysFromTheLastMember"}},
+	{"all_marker_ungated", []string{"TestABehindClockLeaderCannotShortenTheWait"}},
+	{"decide_transient_blocks", []string{"TestATransientReasonStartsNoWait"}},
+	{"decide_clock_spread_ignored", []string{"TestEachGateReasonBlocks"}},
+	{"decide_uncounted_peer", []string{"TestEachGateReasonBlocks"}},
+	{"decide_ignores_peer_commit", []string{"TestThroughIsCommittedEverywhere"}},
+	{"decide_base_unchecked", []string{"TestADecisionTheLogMovedUnderIsDiscarded"}},
+	{"decide_gate_unchecked", []string{"TestADecisionTheLogMovedUnderIsDiscarded"}},
+	{"base_hook_skipped", []string{"TestBaseIsToldBeforeACompactedReplay"}},
+	{"keep_drops_unclaimed", []string{"TestKeepDecisionMatchesTheFullLog"}},
+	{"keep_reads_ignored", []string{"TestKeepDecisionMatchesTheFullLog"}},
+	{"keep_no_forward_closure", []string{"TestKeepDecisionMatchesTheFullLog"}},
+	{"keep_lapse_split", []string{"TestKeepDecisionMatchesTheFullLog"}},
+	{"keep_check_refuses", []string{"TestKeepDecisionMatchesTheFullLog"}},
+	{"keep_undone_shelf_dropped", []string{"TestAnUnsyncedTakeoverSeesTheShelfTheLogUndid"}},
+	{"view_maybe_dropped", []string{"TestIntentViewKeepsARefusedStart"}},
+	{"marker_skips_lapses", []string{"TestTheRulesMarkerNamesWhatMustLapse"}},
+	{"diverged_restart_loops", []string{"TestADivergedControllerRestartsItselfOnlyUnderTheRule"}},
+	{"diverged_says_vouch", []string{"TestADivergedLogIsNotToldToVouch"}},
+	{"blocked_at_once", []string{"TestTheLogCompactionsConditions"}},
+	// #1455 PR 2b-2: the switch-on.
+	{"pair_compaction_off", []string{"TestPairCompactionIsOnInThisBuild"}},
+	{"witness_compaction_off", []string{"TestPairCompactionIsOnInThisBuild"}},
+	{"leader_catchup_pages_unchecked", []string{"TestLeaderCatchUpStopsWhenTheChosenCopyLosesItsLog"}},
+	{"leader_catchup_term_unchecked", []string{"TestLeaderCatchUpStopsAtANewerTerm"}},
+	{"rewrite_failure_kept", []string{"TestFailedRewriteKeepsTheOldSuffix"}},
 	{"entry_unbounded", []string{"TestTooLargeEntryIsRefusedAtProposal"}},
+	// #1455 PR 2b-1.5: the compaction's pacing.
+	{"compaction_unpaced", []string{"TestThePacerKeepsItsShareOfTheTime", "TestTheLookAndTheRewriteArePaced"}},
+	{"rewrite_unpaced", []string{"TestTheLookAndTheRewriteArePaced"}},
+	{"keep_unpaced", []string{"TestTheKeepDecisionIsPaced"}},
+	// #1458 slice 6: an instance's retained memory members.
+	{"retain_initial_members", []string{"TestMemberRetainSavesOnlyRetainedMemory"}},
+	{"retain_load_any_member", []string{"TestMemberRetainLoadsOnlyRetainedMemory"}},
+	{"retain_member_type_converted", []string{"TestMemberRetainLoadsOnlyRetainedMemory"}},
+	{"retain_members_not_loaded", []string{"TestMemberRetainLoadsOnlyRetainedMemory", "TestPairInstanceMemoryMembersSurviveATakeover"}},
+	{"param_note_every_member", []string{"TestMemberParameters"}},
+	{"param_every_member", []string{"TestMemberParameters"}},
+	{"members_not_carried", []string{"TestCarry", "TestPairInstanceMemoryMembersSurviveATakeover"}},
+	{"writeset_members_from_store", []string{"TestWriteSetTwoMembersOfOneInstance"}},
+	{"param_program_member_pending", []string{"TestMemberParametersTheProgramChangedAreNotWrittenBack"}},
+	{"param_member_failure_aborts", []string{"TestParamPlanMemberFailureLeavesTheRest"}},
+	{"retain_enum_any_value", []string{"TestMemberRetainEnumAndJSON"}},
 	// #710 PR 3b-4b: the witness as the log's third copy, wired into the
 	// pair. In the elector (quorum/node): the unsynced controller's
 	// preference and yield.
@@ -391,7 +498,7 @@ var table = []mutation{
 	{"placeholder_keeps_synced", []string{"TestRebindAPendingReplica"}},
 	{"unsynced_log_writes", []string{"TestFollowerOfAnUnsyncedLeaderIsNotWritable", "TestPairUnsyncedTakeoverCarriesNoAcks"}},
 	// In the pair's wiring (cmd/naut), end to end.
-	{"witness_log_unbound", []string{"TestPairWitnessLogAdmitsOnlyItsGrantedLeader"}},
+	{"witness_log_unbound", []string{"TestPairWitnessLogAdmitsOnlyItsGrantedLeader", "TestWitnessAdmitsAtOrBelowItsPromise"}},
 	{"witness_log_term_unbound", []string{"TestPairWitnessLogAdmitsOnlyItsGrantedLeader", "TestWitnessAdmitsAtOrBelowItsPromise"}},
 	{"witness_log_any_incarnation", []string{"TestWitnessCountsOnlyAtTheCountedIncarnation"}},
 	{"witness_not_a_replica", []string{"TestPairLogWritesWithItsPeerDown", "TestPairLogSurvivesALeaderCrash", "TestPairAckCarriesAcrossATakeoverAfterTheLeaderDied"}},
@@ -469,6 +576,20 @@ var table = []mutation{
 	// #710 1 s default lease: a voter's lease refusal is loud, named and cleared.
 	{"lease_mismatch_never_clears", []string{"TestLoopbackWitnessRefusingTheLeaseIsRaisedAndCleared", "TestLoopbackLeaseUpgradeOrderReportsOnceAndEndsClear", "TestPairLeaseRefusalsAreRaisedAndCleared"}},
 	{"lease_refusal_one_way", []string{"TestLoopbackLeaseUpgradeOrderReportsOnceAndEndsClear"}},
+	// #1436: what slow or failing voter state writes look like to the operator.
+	{"write_timed_from_take", []string{"TestWriteTimedFromItsOldestAsk"}},
+	{"slow_write_at_budget", []string{"TestSlowWriteWarned"}},
+	{"slow_write_unlimited", []string{"TestSlowWriteWarned"}},
+	{"late_grant_any_miss", []string{"TestLateGrantCounted"}},
+	{"leaderless_from_boot", []string{"TestLeaderlessReportTiming"}},
+	{"leaderless_never_quiet", []string{"TestLeaderlessCause"}},
+	{"cause_cut_as_slow", []string{"TestLeaderlessCause"}},
+	{"own_disk_blamed_always", []string{"TestLeaderlessCause"}},
+	{"driver_drops_unseen", []string{"TestLeaderlessCause"}},
+	{"probe_error_as_info", []string{"TestProbeVerdict"}},
+	{"witness_write_by_own_lease", []string{"TestWitnessJudgesWritesByThePairLease"}},
+	{"words_stale_at_backoff", []string{"TestLeaderlessCause"}},
+	{"answered_unbound", []string{"TestLeaderlessCause"}},
 	{"lease_clear_on_wait", []string{"TestLoopbackWitnessRefusingTheLeaseIsRaisedAndCleared"}},
 	{"lease_condition_dropped", []string{"TestPairLeaseRefusalsAreRaisedAndCleared"}},
 	{"witness_lease_no_alarm", []string{"TestPairLeaseRefusalsAreRaisedAndCleared"}},
@@ -587,6 +708,19 @@ var table = []mutation{
 	{"drain_no_reset", []string{"TestDrainResetsAHungSend", "TestDuringADrainLateSendsAreCutShort", "TestOptoMMPWriteIsCountedAndCutShortByTheDrain", "TestADrainCutsAHungCommandShort"}},
 	{"drain_no_settle", []string{"TestDrainSettlesAfterTheLastSend"}},
 	{"host_enter_after_gate", []string{"TestHostCommandReadingTheGateOpenHoldsTheDrain"}},
+	// #798: a Sparkplug edge node under redundancy.
+	{"spark_ungated", []string{"TestSparkplugSessionFollowsTheLeadership", "TestPairSparkplugOneSessionThroughSwitchoverFailoverAndBack"}},
+	{"spark_no_death_on_stepdown", []string{"TestPairSparkplugOneSessionThroughSwitchoverFailoverAndBack"}},
+	{"spark_bdseq_clash", []string{"TestANewSessionsBdSeqSkipsThePeersLast", "TestPairSparkplugOneSessionThroughSwitchoverFailoverAndBack"}},
+	{"spark_publish_after_gate", []string{"TestAGatedNodeNeitherBirthsNorPublishesNorBuffers", "TestAGatedNodeRefusesCommandWrites"}},
+	{"spark_death_watch_off", []string{"TestALateDeathOfAnotherSessionBirthsAgain", "TestPairSparkplugOneSessionThroughSwitchoverFailoverAndBack"}},
+	{"spark_send_uncounted", []string{"TestFencedPublishesAreCountedForTheDrain"}},
+	{"spark_gate_unlatched", []string{"TestSparkplugSessionGateLatchesAndTheSessionRestarts"}},
+	{"spark_step_unfenced", []string{"TestSparkplugStepDownFencesASessionStillStarting"}},
+	{"cause_resign_unnoted", []string{"TestPairSparkplugOneSessionThroughSwitchoverFailoverAndBack", "TestPairFailbackIsHotAndAManualSwitchoverSuspends"}},
+	{"switch_by_dropped", []string{"TestPairFailbackIsHotAndAManualSwitchoverSuspends"}},
+	{"takeover_cause_from_hook", []string{"TestPairFailbackIsHotAndAManualSwitchoverSuspends"}},
+	{"switch_ask_kept_late", []string{"TestPairFailbackIsHotAndAManualSwitchoverSuspends"}},
 	// #710 d1c: the planned switchover.
 	{"switch_writes_allowed", []string{"TestSwitchingStopsTheScansAndRefusesWrites"}},
 	{"switch_scans_on", []string{"TestSwitchingStopsTheScansAndRefusesWrites"}},
@@ -621,6 +755,19 @@ var table = []mutation{
 	{"switch_ignores_standby_io", []string{"TestPairSwitchoverRefusedForAStandbyWithBadIO"}},
 	{"abort_keeps_final", []string{"TestPairSwitchoverAbortsWithoutTheFinalAck"}},
 	{"final_waits_interval", []string{"TestAFinalImageWaitingIsSentAtOnce"}},
+	// #710, the lost switchover campaign: a pending campaign is asked
+	// again, same term and id. With every write past lease/8 the pair
+	// never elects under no_reask or reask_new_term: the rig's slow-disk
+	// test shows it through naut run, and TestLoopbackEveryWriteSlowStill
+	// ElectsAndSwitches too, but the loopback tests skip under a core
+	// mutation (QUORUM_LOOPBACK=1 runs them).
+	{"no_reask", []string{"TestCandidateBackOffWhenUnheard", "TestTargetedDeafCandidateReasksAndStillLoses", "TestPairSlowDisksStillSwitchAndFailOver"}},
+	{"reask_new_term", []string{"TestCandidateBackOffWhenUnheard", "TestTargetedDeafCandidateReasksAndStillLoses", "TestPairSlowDisksStillSwitchAndFailOver"}},
+	{"reask_lease_from_last_ask", []string{"TestCandidateLeaseFromTheAskItsGrantsAnswer"}},
+	{"reask_lease_from_first_send", []string{"TestCandidateLeaseFromTheAskItsGrantsAnswer", "TestASingleRestartRaisesNoDuplicate"}},
+	{"backoff_from_first_send", []string{"TestCandidateBackOffWhenUnheard", "TestTargetedDeafCandidateReasksAndStillLoses"}},
+	{"reask_declined_stays", []string{"TestCandidateNextLookNeverPastWhenAReaskIsDeclined"}},
+	{"grant_sent_last_reply", []string{"TestCandidateLeaseFromTheAskItsGrantsAnswer"}},
 	{"flush_next_tick", []string{"TestATakeoverTakesAQuickFlushInItsFirstTick"}},
 	{"catchup_next_tick", []string{"TestATakeoverTakesAQuickCatchUpInItsFirstTick"}},
 	{"edge_wait_blocks_others", []string{"TestOtherTasksDoNotWaitOnATakeoverEdge"}},
@@ -634,7 +781,10 @@ var table = []mutation{
 	{"resign_unchecked", []string{"TestPairSwitchoverAbortsWithoutTheFinalAck"}},
 	{"final_sent_once_per_connection", []string{"TestPairSwitchoverAbortsWithoutTheFinalAck"}},
 	{"ack_other_build", []string{"TestPairColdTakeoverOnAnotherBuild"}},
-	{"ack_kept_across_reconnect", []string{"TestPairColdTakeoverOnAnotherBuild"}},
+	// TestPairColdTakeoverOnAnotherBuild reads PEER_READY once the
+	// standby is in sync, past the one image after a reconnect that a kept
+	// acknowledgement makes look current: the unit test carries it (#1096).
+	{"ack_kept_across_reconnect", []string{"TestAReconnectDropsTheEarlierAcknowledgement"}},
 	{"spend_failure_keeps_alone", []string{"TestASpendThatCantBeWrittenIsSpentInMemoryAndRetried"}},
 	{"accept_survives_reboot", []string{"TestAVouchDoesNotSurviveARestart"}},
 	{"superseded_lead_keeps_substitutes", []string{"TestPairALeaderThatLearnsANewerHistoryRunsNoneOfTheOld"}},
@@ -709,6 +859,20 @@ var table = []mutation{
 	{"link_replay_applied", []string{"TestAckLinkIsSpentThroughTheLog"}},
 	{"link_spent_unchecked", []string{"TestAckLinkIsSpentOnce", "TestAckLinkSurvivesATakeover"}},
 	{"link_ignores_standing", []string{"TestAckLinkStopsWithItsPerson"}},
+	{"revoke_keeps_sessions", []string{"TestLiveRevokeDropsAccessAtOnce", "TestLiveDowngradeEndsSessionsAndAGrantEndsNone"}},
+	{"grant_beyond_giver", []string{"TestLiveGrantOnlyWhatTheGiverHolds"}},
+	{"revoke_last_users", []string{"TestLiveRevokeKeepsSomeoneWhoManagesUsers"}},
+	{"grants_prev_unchecked", []string{"TestLiveChangesPlannedOnTheSameStateApplyOnce", "TestLiveGrantsComeBackFromTheLogAtStart"}},
+	{"grants_peer_unchecked", []string{"TestLiveChangeOnAPairWaitsForBothAndAMajority"}},
+	{"grants_logged_alarm", []string{"TestLiveRevokeOnAPairAppliesOnBothControllers"}},
+	{"live_fold_keeps_manifest", []string{"TestLiveGrantsDropWhenBackToTheManifest"}},
+	{"grants_alone_overwritten", []string{"TestAReplacedLogHistoryNeverUndoesARevoke"}},
+	{"grants_replay_over_newer", []string{"TestAStartNeverFoldsAnOlderChangeOverTheFile"}},
+	{"grants_alone_spread", []string{"TestAChangeOnANameHeldAloneWaitsForAReset"}},
+	{"grants_tell_refused", []string{"TestOnlyAnAppliedChangeResolvesAnUnknownOutcome"}},
+	{"grants_emptied_not_cleared", []string{"TestALogEmptiedInProcessHoldsTheLiveChangesAlone"}},
+	{"grants_emptied_kept_shared", []string{"TestAReplacedLogHistoryNeverUndoesARevoke"}},
+	{"grants_vouch_not_restamped", []string{"TestAVouchThatKeepsTheLogKeepsTheLiveChangesShared"}},
 	{"link_sign_in_ignored", []string{"TestAckLinkSignInMode"}},
 	{"link_needs_write_rule", []string{"TestAckLinkNeedsNoOtherCredential", "TestInboundNeedsNoOtherCredential"}},
 	{"link_not_forwarded", []string{"TestAckLinkIsForwardedByAStandby"}},
@@ -769,9 +933,15 @@ var table = []mutation{
 	{"witness_call_any_inc", []string{"TestAWitnessCallTakesOnlyTheCountedIncarnation"}},
 	{"drop_ban_in_memory", []string{"TestADroppedKeyStaysRefusedAcrossARestart"}},
 	{"adopt_keeps_witness_pins", []string{"TestEachIncarnationIsPinnedAndAdoptionDropsTheOthers", "TestPairRebuiltWitnessIsRecopiedAndCarriesATakeover"}},
-	{"reply_inc_unbound", []string{"TestLoopbackAWitnessReplyCountsOnlyUnderItsIncarnation", "TestARefusedWitnessReplyClosesTheConnections"}},
+	// TestLoopbackAWitnessReplyCountsOnlyUnderItsIncarnation's certificate
+	// names an incarnation the pair has not adopted, which the adoption
+	// check refuses as well: the unit tests carry this row (#1096).
+	{"reply_inc_unbound", []string{"TestAReplyCarryingAnotherIncarnationThanItsCertificateDoesNotCount", "TestARefusedWitnessReplyClosesTheConnections"}},
 	{"witness_ops_any_inc", []string{"TestLoopbackAWitnessReplyCountsOnlyUnderItsIncarnation"}},
 	{"bound_reply_keeps_conn", []string{"TestARefusedWitnessReplyClosesTheConnections"}},
+	{"unbound_refusal_keeps_conn", []string{"TestAnUnboundWitnessRefusalClosesTheConnections"}},
+	{"unbound_close_uncapped", []string{"TestAnUnboundWitnessRefusalClosesTheConnections"}},
+	{"unbound_close_on_no_answer", []string{"TestAnUnboundWitnessRefusalClosesTheConnections"}},
 	{"unadopted_reply_heard", []string{"TestLoopbackAnUnadoptedWitnessReplyReachesOnlyTheAdoption"}},
 	{"witness_refusals_unbound", []string{"TestLoopbackAnUnboundWitnessRefusalRaisesNothing"}},
 	{"witness_any_new_key", []string{"TestANewWitnessKeyWaitsForTheOperator"}},
@@ -786,7 +956,11 @@ var table = []mutation{
 	{"key_box_virtual_nics", []string{"TestThePeerKeyIgnoresVirtualInterfaces"}},
 	{"pin_journal_unbuffered", []string{"TestPinEventsWaitForTheJournal", "TestPairPeerKeysShowInStatus"}},
 	{"unpin_self", []string{"TestUnpinThroughTheCLI"}},
-	{"unpin_lifts_on_retry", []string{"TestPairAnUnpinRetryNeverLifts", "TestPairALostWitnessAnswerNeverLifts"}},
+	// TestPairAnUnpinRetryNeverLifts's retry finds the witness still
+	// holding the pin, so an unpin taken afresh drops it there and lifts
+	// nothing either: only a lost answer (the witness dropped it, the
+	// first run never heard) makes the fresh path lift (#1096).
+	{"unpin_lifts_on_retry", []string{"TestPairALostWitnessAnswerNeverLifts"}},
 	{"unpin_other_cluster", []string{"TestTheWitnessTakesAnUnpinOnlyByItsRules"}},
 	{"witness_unpin_self", []string{"TestTheWitnessTakesAnUnpinOnlyByItsRules"}},
 	{"unpin_newer_caller", []string{"TestTheWitnessTakesAnUnpinOnlyByItsRules"}},
@@ -802,6 +976,9 @@ var table = []mutation{
 	{"stream_sender_unbound", []string{"TestStreamRequestsComeFromThePeer"}},
 	{"witness_log_cluster_unbound", []string{"TestPairWitnessLogAdmitsOnlyItsGrantedLeader"}},
 	{"log_sender_unbound", []string{"TestReplicationIsBoundToItsSender"}},
+	{"propose_sender_unbound", []string{"TestProposalIsBoundToItsSender", "TestPairProposalIsBoundToItsSender"}},
+	{"grants_not_applied", []string{"TestPairKeepsALiveRevokeAcrossATakeover"}},
+	{"grants_old_peer_taken", []string{"TestPairLiveGrantsWaitForThePeersBuild"}},
 	{"handback_no_standdown_wait", []string{"TestPairHandBackEndsTheResignersHold"}},
 	// The #1230 review.
 	{"peer_bind_gives_up", []string{"TestPairPeerPortWaitsForItsAddress"}},
@@ -810,6 +987,78 @@ var table = []mutation{
 	{"peer_api_guessed", []string{"TestLoopbackNewPairCommissionsAndElects", "TestPairStandbyProxiesToTheLeadersOwnAPIPort"}},
 	{"peer_api_unbound", []string{"TestTheAnnouncedAPIIsBoundByTheMAC"}},
 	{"peer_api_self", []string{"TestThePeersAPIIsOnlyWhatItAnnounced"}},
+	// #1436: the no-leader alarm.
+	{"leaderless_alarm_one_episode", []string{"TestLeaderlessAlarmFirstRaises"}},
+	{"leaderless_alarm_second_never_defers", []string{"TestLeaderlessAlarmSecondPagesWithoutTheFirstsWord", "TestPairLeaderlessAlarmPagesOnce"}},
+	{"leaderless_alarm_stale_word", []string{"TestLeaderlessAlarmSecondPagesWithoutTheFirstsWord"}},
+	{"leaderless_alarm_no_grace", []string{"TestLeaderlessAlarmSecondPagesWithoutTheFirstsWord"}},
+	{"leaderless_alarm_unlatched", []string{"TestLeaderlessAlarmSecondPagesWithoutTheFirstsWord"}},
+	{"leaderless_alarm_uncommissioned", []string{"TestLeaderlessAlarmNotWhileUncommissioned"}},
+	{"leaderless_alarm_reach_any_relay", []string{"TestLeaderlessAlarmNotWhenThePeerLeadsOutOfReach"}},
+	{"leaderless_alarm_relay_gap_unseen", []string{"TestLeaderlessAlarmNotWhenThePeerLeadsOutOfReach"}},
+	{"leaderless_word_unbound", []string{"TestLeaderlessWordRidesTheHello"}},
+	{"pair_alarm_none", []string{"TestPairLeaderlessAlarmPagesOnce"}},
+
+	{"reask_window_3q", []string{"TestCandidateBackOffWhenUnheard", "TestCandidateReasksUntilSevenEighths", "TestTargetedDeafCandidateReasksAndStillLoses", "TestSlowWriteWarned"}},
+	{"write_dedup_off", []string{"TestWriterWritesASeqOnce"}},
+	{"handback_undo_unwritten", []string{"TestUndoneHandBackIsWrittenAgain"}},
+	{"write_dedup_failed_counts", []string{"TestWriterRetriesASeqItFailedToWrite", "TestWitnessReaskBehindAFailedWriteEndsOnDisk"}},
+
+	{"takeover_led_at_start", []string{"TestHotTakeoverGoesOnFromTheImage"}},
+	{"takeover_alarm_never", []string{"TestPairTakeoverIsMeasuredAndAlarmed"}},
+	{"inout_block_reported", []string{"TestInOutBlockPinIsNeverReported"}},
+	{"inout_block_retained", []string{"TestInOutBlockPinIsNeverReported"}},
+	{"takeover_waits_unreported", []string{"TestTakeoverReportsElectionAndWaits"}},
+	{"takeover_elected_unsplit", []string{"TestPairTakeoverIsMeasuredAndAlarmed"}},
+	// #1661: global block instances on a pair and in retain.
+	{"image_tags_fb_not_carried", []string{"TestHotTakeoverCarriesGlobalInstances"}},
+	{"image_instance_call_not_carried", []string{"TestHotTakeoverCarriesGlobalInstances"}},
+	{"hot_global_instance_not_rebased", []string{"TestHotTakeoverCarriesGlobalInstances"}},
+	{"hot_global_instance_ticket_carried", []string{"TestHotTakeoverCarriesGlobalInstances"}},
+	{"cold_global_instance_kept", []string{"TestColdTakeoverResetsGlobalInstances"}},
+	{"retain_global_instance_not_saved", []string{"TestGlobalInstanceRetainedAcrossARestart", "TestColdTakeoverResetsGlobalInstances"}},
+	{"stream_tags_differ_as_tasks", []string{"TestPairStatusSaysTheCarriedTagsDiffer"}},
+	{"image_retained_instance_dropped", []string{"TestHotTakeoverCarriesARetainedInstanceThatLostItsCaller"}},
+	{"hot_missing_instance_kept", []string{"TestHotTakeoverResetsAnInstanceTheImageLacks"}},
+	{"hot_instance_reset_unreported", []string{"TestHotTakeoverResetsAnInstanceTheImageLacks"}},
+	{"image_instance_any_writer", []string{"TestImageCarriesAnInstanceWithItsCallersFrame"}},
+	{"commit_over_replaced_instance", []string{"TestCallerCommitKeepsAReplacedInstance"}},
+	{"preload_instance_seed_shown", []string{"TestGlobalInstanceRetainedAcrossARestart"}},
+	{"instance_reader_gets_live", []string{"TestEveryStoreReaderGetsACopyOfAnInstance", "TestAnInstanceReadStaysAsRead"}},
+	{"instance_change_by_pointer", []string{"TestCallerTakesANonCallersInputByGeneration"}},
+	{"group_instance_not_migrated", []string{"TestGroupChangesTheLayoutOfAGlobalInstance"}},
+	{"group_instance_type_kept", []string{"TestGroupChangesTheLayoutOfAGlobalInstance"}},
+	{"group_instance_seed_kept", []string{"TestGroupChangesTheLayoutOfAGlobalInstance", "TestRestartReplaysAGroupOfEdits"}},
+	{"group_second_caller_allowed", []string{"TestGroupMovesAGlobalInstanceCall", "TestGroupRefusalInstallsNothing"}},
+	{"group_pair_layout_allowed", []string{"TestPairRefusesALayoutChangeOfAGlobalInstance"}},
+	{"group_install_unlocked", []string{"TestNoScanSeesAMixedGroup"}},
+	{"replay_one_by_one", []string{"TestRestartReplaysAGroupOfEdits", "TestPairCallMoveReplaysHot"}},
+	{"hot_replay_unchecked", []string{"TestHotPrecheckChecksTheEditsTogether"}},
+	{"preview_journalled", []string{"TestDryRunsAreNotJournalled"}},
+	{"retain_records_half_group", []string{"TestRetainRecordsAWholeGroup"}},
+	{"group_expr_binding_unchecked", []string{"TestGroupCountsTheExprMembersThatReadAnInstance"}},
+	// #1788: client writes wait for the new leader's takeover.
+	{"write_before_takeover", []string{"TestAWriteBeforeTheTakeoverIsRefusedNotUndone", "TestAWriteBeforeTheTakeoverAnswers503AndTheRetrySticks"}},
+	{"write_gate_ignores_term", []string{"TestAWriteBeforeTheTakeoverIsRefusedNotUndone"}},
+	{"write_gate_ignores_lease", []string{"TestTheWriteGateClosesWhenTheLeaseIsLostBeforeAScan"}},
+	{"write_gate_per_op", []string{"TestTheWriteGateAnswersAWholeRequestOnce"}},
+	{"takeover_term_resampled", []string{"TestATermThatMovesDuringTheTakeoversLoadTakesOverAgain", "TestATermThatMovesDuringASelfLoadTakesOverFromMemoryAgain"}},
+	// #1801: a quorum box's own re-takeover goes on from memory; the saver
+	// waits for the takeover of its term.
+	{"self_load_never", []string{"TestAQuorumBoxsOwnReTakeoverKeepsItsAcknowledgedWrites", "TestASelfLoadRoundTripsEverySection"}},
+	{"self_load_bare_skip", []string{"TestASelfLoadIsATakeoverWithMemorysRetainedState", "TestASelfLoadRoundTripsEverySection"}},
+	{"self_load_any_store", []string{"TestOnlyAPairMembersOwnFileSelfLoads"}},
+	{"self_load_rereads_store", []string{"TestASelfLoadUsesTheEdgesReadOfTheStore"}},
+	{"self_snapshot_keeps_pending", []string{"TestASelfLoadLeavesOutAStartStillBeingSaved"}},
+	{"self_load_unreported", []string{"TestASelfLoadIsReportedAndSavedAtTheNextTick"}},
+	{"carry_keeps_own_saved", []string{"TestACarryMakesTheNextTakeoverLoadTheStore"}},
+	{"carry_clears_own_saved_late", []string{"TestACarryMakesTheNextTakeoverLoadTheStore"}},
+	{"own_saved_after_lapse", []string{"TestASaveInFlightAcrossALoadingTakeoverDoesNotMarkTheFileOwn"}},
+	{"self_load_ignores_load_failed", []string{"TestAFailedReadWhileStandingByMakesTheNextTakeoverLoadTheStore"}},
+	{"self_load_ignores_mark", []string{"TestAFileWithoutTheOwnSavesMarkIsLoaded"}},
+	{"self_load_no_kick", []string{"TestASelfLoadIsSavedPromptly"}},
+	{"own_saved_kept_on_failure", []string{"TestAFailedSaveMakesTheNextTakeoverLoadTheStore", "TestAFailedLoadMakesTheNextTakeoverLoadTheStore"}},
+	{"saver_ignores_term", []string{"TestTheSaverWaitsForTheTakeoverOfItsTerm", "TestTheSaversConflictRetryWaitsForTheTakeoverOfItsTerm"}},
 }
 
 // rowPkgs are the packages a row runs instead of ./quorum/..., filtered
@@ -826,7 +1075,96 @@ var rowPkgs = map[string][]string{
 	"behind_counted":                    {"./oplog"},
 	"synced_before_commit":              {"./oplog"},
 	"unsynced_self_counted":             {"./oplog"},
+	"batch_not_synced":                  {"./oplog"},
+	"batch_kept_on_sync_failure":        {"./oplog"},
+	"catchup_commit_per_page":           {"./oplog"},
+	"leader_catchup_pages_unchecked":    {"./oplog"},
+	"leader_catchup_term_unchecked":     {"./oplog"},
+	"rewrite_failure_kept":              {"./oplog"},
+	"follower_commit_mid_range":         {"./oplog"},
+	"have_past_proved":                  {"./oplog"},
+	"compact_digest_unchecked":          {"./oplog"},
+	"diverged_counts":                   {"./oplog"},
+	"diverged_not_reset":                {"./oplog"},
+	"reset_answers_request":             {"./oplog"},
+	"compact_floor_ignored":             {"./oplog"},
+	"compact_carrier_lapses":            {"./oplog"},
+	"compact_splits_lapse":              {"./oplog"},
+	"compact_page_served":               {"./oplog"},
+	"compact_resend_below_base":         {"./oplog"},
+	"compact_prev_unmatched":            {"./oplog"},
+	"compact_accept_below_base":         {"./oplog"},
+	"compact_lost_rule_off":             {"./oplog"},
+	"compact_header_unchecked":          {"./oplog"},
+	"compact_gen_unchecked":             {"./oplog"},
+	"compact_precompact_renamed":        {"./oplog"},
+	"compact_disk_unchecked":            {"./oplog"},
+	"diverged_at_open_dropped":          {"./oplog"},
+	"compact_over_uncommitted":          {"./oplog"},
+	"compact_drops_named_lapse":         {"./oplog"},
+	"witness_diverged_waits":            {"./oplog"},
+	"rules_advertised_unwired":          {"./oplog"},
+	"rules_not_in_409":                  {"./oplog"},
+	"install_to_old_build":              {"./oplog"},
+	"install_not_pushed":                {"./oplog"},
+	"base_page_from_entries":            {"./oplog"},
+	"install_onto_applied":              {"./oplog"},
+	"install_pages_unordered":           {"./oplog"},
+	"install_k_unchecked":               {"./oplog"},
+	"install_digest_unchecked":          {"./oplog"},
+	"install_k_tail_unchecked":          {"./oplog"},
+	"reask_from_through_off":            {"./oplog"},
+	"compacted_read_fails":              {"./oplog"},
+	"install_have_unproved":             {"./oplog"},
+	"staging_stale_kept":                {"./oplog"},
+	"installed_k_not_kept":              {"./oplog"},
+	"install_refusal_silent":            {"./oplog"},
+	"decide_off":                        {"./oplog"},
+	"decide_no_shrink":                  {"./oplog"},
+	"decide_never_wanted":               {"./oplog"},
+	"blocked_since_now":                 {"./oplog"},
+	"blocked_since_unfloored":           {"./oplog"},
+	"carrier_unmarked":                  {"./oplog"},
+	"rules_mark_first_found":            {"./oplog"},
+	"first_compaction_unfloored":        {"./oplog"},
+	"all_marker_ignored":                {"./oplog"},
+	"all_marker_ungated":                {"./oplog"},
+	"decide_transient_blocks":           {"./oplog"},
+	"decide_clock_spread_ignored":       {"./oplog"},
+	"decide_uncounted_peer":             {"./oplog"},
+	"decide_ignores_peer_commit":        {"./oplog"},
+	"decide_base_unchecked":             {"./oplog"},
+	"decide_gate_unchecked":             {"./oplog"},
+	"base_hook_skipped":                 {"./oplog"},
+	"keep_drops_unclaimed":              {"./server"},
+	"keep_reads_ignored":                {"./server"},
+	"keep_no_forward_closure":           {"./server"},
+	"keep_lapse_split":                  {"./server"},
+	"keep_check_refuses":                {"./server"},
+	"keep_undone_shelf_dropped":         {"./server"},
+	"view_maybe_dropped":                {"./runtime"},
+	"marker_skips_lapses":               {"./oplog"},
+	"diverged_condition_dropped":        {"./cmd/naut"},
+	"diverged_restart_loops":            {"./cmd/naut"},
+	"diverged_says_vouch":               {"./cmd/naut"},
+	"blocked_at_once":                   {"./cmd/naut"},
+	"pair_compaction_off":               {"./cmd/naut"},
+	"witness_compaction_off":            {"./cmd/naut"},
 	"entry_unbounded":                   {"./oplog"},
+	"compaction_unpaced":                {"./oplog"},
+	"rewrite_unpaced":                   {"./oplog"},
+	"keep_unpaced":                      {"./server"},
+	"retain_initial_members":            {"./runtime"},
+	"retain_load_any_member":            {"./runtime"},
+	"retain_member_type_converted":      {"./runtime"},
+	"retain_members_not_loaded":         {"./runtime", "./cmd/naut"},
+	"param_note_every_member":           {"./runtime"},
+	"param_every_member":                {"./runtime"},
+	"members_not_carried":               {"./retain", "./cmd/naut"},
+	"writeset_members_from_store":       {"./runtime"},
+	"param_program_member_pending":      {"./runtime"},
+	"param_member_failure_aborts":       {"./cmd/naut"},
+	"retain_enum_any_value":             {"./runtime"},
 	"term_not_persisted":                {"./oplog"},
 	"unnamed_leader_admitted":           {"./oplog"},
 	"vouch_unchecked":                   {"./oplog"},
@@ -990,6 +1328,8 @@ var rowPkgs = map[string][]string{
 	"empty_pair_unchecked":              {"./oplog"},
 	"set_aside_forgotten":               {"./oplog"},
 	"witness_not_a_replica":             {"./cmd/naut"},
+	"grants_not_applied":                {"./cmd/naut"},
+	"grants_old_peer_taken":             {"./cmd/naut"},
 	"log_sync_not_retried":              {"./cmd/naut"},
 	"spare_log_runs":                    {"./cmd/naut"},
 	"ack_clear_off":                     {"./cmd/naut"},
@@ -1015,7 +1355,23 @@ var rowPkgs = map[string][]string{
 	"reply_inc_unbound":                 {"./quorum/node"},
 	"witness_ops_any_inc":               {"./quorum/node"},
 	"bound_reply_keeps_conn":            {"./quorum/node"},
+	"unbound_refusal_keeps_conn":        {"./quorum/node"},
+	"unbound_close_uncapped":            {"./quorum/node"},
+	"unbound_close_on_no_answer":        {"./quorum/node"},
 	"unadopted_reply_heard":             {"./quorum/node"},
+	"write_timed_from_take":             {"./quorum/node"},
+	"slow_write_at_budget":              {"./quorum/node"},
+	"slow_write_unlimited":              {"./quorum/node"},
+	"late_grant_any_miss":               {"./quorum/node"},
+	"leaderless_from_boot":              {"./quorum/node"},
+	"leaderless_never_quiet":            {"./quorum/node"},
+	"cause_cut_as_slow":                 {"./quorum/node"},
+	"own_disk_blamed_always":            {"./quorum/node"},
+	"driver_drops_unseen":               {"./quorum/node"},
+	"probe_error_as_info":               {"./quorum/node"},
+	"witness_write_by_own_lease":        {"./quorum/node"},
+	"words_stale_at_backoff":            {"./quorum/node"},
+	"answered_unbound":                  {"./quorum/node"},
 	"witness_refusals_unbound":          {"./quorum/node"},
 	"witness_any_new_key":               {"./internal/peertls"},
 	"unpin_pending_volatile":            {"./cmd/naut"},
@@ -1039,6 +1395,7 @@ var rowPkgs = map[string][]string{
 	"stream_sender_unbound":             {"./cmd/naut"},
 	"witness_log_cluster_unbound":       {"./cmd/naut"},
 	"log_sender_unbound":                {"./oplog"},
+	"propose_sender_unbound":            {"./oplog", "./cmd/naut"},
 	"handback_no_standdown_wait":        {"./cmd/naut"},
 	"peer_tls_client_any_server":        {"./internal/peertls", "./quorum/..."},
 	"peer_tls_default_off":              {"./cmd/naut"},
@@ -1117,6 +1474,20 @@ var rowPkgs = map[string][]string{
 	"link_replay_applied":               {"./server"},
 	"link_spent_unchecked":              {"./server"},
 	"link_ignores_standing":             {"./server"},
+	"revoke_keeps_sessions":             {"./server"},
+	"grant_beyond_giver":                {"./server"},
+	"revoke_last_users":                 {"./server"},
+	"grants_prev_unchecked":             {"./server"},
+	"grants_peer_unchecked":             {"./server"},
+	"grants_logged_alarm":               {"./server"},
+	"live_fold_keeps_manifest":          {"./server"},
+	"grants_alone_overwritten":          {"./server"},
+	"grants_replay_over_newer":          {"./server"},
+	"grants_alone_spread":               {"./server"},
+	"grants_tell_refused":               {"./server"},
+	"grants_emptied_not_cleared":        {"./server"},
+	"grants_emptied_kept_shared":        {"./server"},
+	"grants_vouch_not_restamped":        {"./server"},
 	"link_sign_in_ignored":              {"./server"},
 	"link_needs_write_rule":             {"./server"},
 	"link_not_forwarded":                {"./server"},
@@ -1156,6 +1527,18 @@ var rowPkgs = map[string][]string{
 	"drain_no_reset":                    {"./internal/fence", "./optommp", "./hw"},
 	"drain_no_settle":                   {"./internal/fence"},
 	"host_enter_after_gate":             {"./sparkplug/host"},
+	"spark_ungated":                     {"./cmd/naut"},
+	"spark_no_death_on_stepdown":        {"./cmd/naut"},
+	"spark_bdseq_clash":                 {"./sparkplug", "./cmd/naut"},
+	"spark_publish_after_gate":          {"./sparkplug", "./cmd/naut"},
+	"spark_death_watch_off":             {"./sparkplug", "./cmd/naut"},
+	"spark_send_uncounted":              {"./sparkplug"},
+	"spark_gate_unlatched":              {"./cmd/naut"},
+	"spark_step_unfenced":               {"./cmd/naut"},
+	"cause_resign_unnoted":              {"./quorum/...", "./cmd/naut"},
+	"switch_by_dropped":                 {"./cmd/naut"},
+	"takeover_cause_from_hook":          {"./cmd/naut"},
+	"switch_ask_kept_late":              {"./cmd/naut"},
 	"switch_writes_allowed":             {"./runtime"},
 	"switch_scans_on":                   {"./runtime"},
 	"switch_no_wait":                    {"./runtime"},
@@ -1190,6 +1573,13 @@ var rowPkgs = map[string][]string{
 	"abort_keeps_final":                 {"./cmd/naut"},
 	"handback_any_epoch":                {"./quorum", "./cmd/naut"},
 	"final_waits_interval":              {"./cmd/naut"},
+	"no_reask":                          {"./quorum/...", "./cmd/naut"},
+	"reask_new_term":                    {"./quorum/...", "./cmd/naut"},
+	"reask_lease_from_last_ask":         {"./quorum/..."},
+	"reask_lease_from_first_send":       {"./quorum/..."},
+	"backoff_from_first_send":           {"./quorum/..."},
+	"reask_declined_stays":              {"./quorum/..."},
+	"grant_sent_last_reply":             {"./quorum/..."},
 	"flush_next_tick":                   {"./runtime"},
 	"catchup_next_tick":                 {"./runtime"},
 	"edge_wait_blocks_others":           {"./runtime"},
@@ -1202,15 +1592,203 @@ var rowPkgs = map[string][]string{
 	"abort_twice_fails":                 {"./internal/fence"},
 	"resign_unchecked":                  {"./cmd/naut"},
 	"final_sent_once_per_connection":    {"./cmd/naut"},
+
+	"leaderless_alarm_one_episode":         {"./quorum/node"},
+	"leaderless_alarm_stale_word":          {"./quorum/node"},
+	"leaderless_alarm_no_grace":            {"./quorum/node"},
+	"leaderless_alarm_unlatched":           {"./quorum/node"},
+	"leaderless_alarm_uncommissioned":      {"./quorum/node"},
+	"leaderless_alarm_reach_any_relay":     {"./quorum/node"},
+	"leaderless_alarm_relay_gap_unseen":    {"./quorum/node"},
+	"leaderless_word_unbound":              {"./quorum/node"},
+	"leaderless_alarm_second_never_defers": {"./quorum/node", "./cmd/naut"},
+	"pair_alarm_none":                      {"./cmd/naut"},
+
+	"reask_window_3q":           {"./quorum/..."},
+	"write_dedup_off":           {"./quorum/node"},
+	"write_dedup_failed_counts": {"./quorum/node"},
+
+	"takeover_led_at_start":     {"./runtime"},
+	"takeover_alarm_never":      {"./cmd/naut"},
+	"inout_block_reported":      {"./runtime"},
+	"inout_block_retained":      {"./runtime"},
+	"takeover_waits_unreported": {"./runtime"},
+	"takeover_elected_unsplit":  {"./cmd/naut"},
+	// #1661: global block instances on a pair and in retain.
+	"image_tags_fb_not_carried":          {"./runtime"},
+	"image_instance_call_not_carried":    {"./runtime"},
+	"hot_global_instance_not_rebased":    {"./runtime"},
+	"hot_global_instance_ticket_carried": {"./runtime"},
+	"cold_global_instance_kept":          {"./runtime"},
+	"retain_global_instance_not_saved":   {"./runtime"},
+	"stream_tags_differ_as_tasks":        {"./cmd/naut"},
+	"image_retained_instance_dropped":    {"./runtime"},
+	"hot_missing_instance_kept":          {"./runtime"},
+	"hot_instance_reset_unreported":      {"./runtime"},
+	"image_instance_any_writer":          {"./runtime"},
+	"commit_over_replaced_instance":      {"./runtime"},
+	"preload_instance_seed_shown":        {"./runtime"},
+	"instance_reader_gets_live":          {"./runtime"},
+	"instance_change_by_pointer":         {"./runtime"},
+	"group_instance_not_migrated":        {"./runtime"},
+	"group_instance_type_kept":           {"./runtime"},
+	"group_instance_seed_kept":           {"./runtime"},
+	"group_second_caller_allowed":        {"./runtime"},
+	"group_pair_layout_allowed":          {"./runtime"},
+	"group_install_unlocked":             {"./runtime"},
+	"replay_one_by_one":                  {"./runtime"},
+	"hot_replay_unchecked":               {"./runtime"},
+	"preview_journalled":                 {"./server"},
+	"retain_records_half_group":          {"./runtime"},
+	"group_expr_binding_unchecked":       {"./runtime"},
+	"write_before_takeover":              {"./runtime", "./server"},
+	"write_gate_ignores_term":            {"./runtime"},
+	"write_gate_ignores_lease":           {"./runtime"},
+	"write_gate_per_op":                  {"./runtime"},
+	"takeover_term_resampled":            {"./runtime"},
+	"self_load_never":                    {"./runtime"},
+	"self_load_bare_skip":                {"./runtime"},
+	"self_load_any_store":                {"./runtime"},
+	"self_load_rereads_store":            {"./runtime"},
+	"self_snapshot_keeps_pending":        {"./runtime"},
+	"self_load_unreported":               {"./runtime"},
+	"carry_keeps_own_saved":              {"./runtime"},
+	"carry_clears_own_saved_late":        {"./runtime"},
+	"own_saved_after_lapse":              {"./runtime"},
+	"self_load_ignores_load_failed":      {"./runtime"},
+	"self_load_ignores_mark":             {"./runtime"},
+	"self_load_no_kick":                  {"./runtime"},
+	"own_saved_kept_on_failure":          {"./runtime"},
+	"saver_ignores_term":                 {"./runtime"},
 }
 
-// args are the go test arguments for m.
-func (m mutation) args() []string {
-	pkgs, ok := rowPkgs[m.name]
-	if !ok {
-		return []string{"./quorum/..."}
+// pkgs are the packages m's tests are in.
+func (m mutation) pkgs() []string {
+	if p, ok := rowPkgs[m.name]; ok {
+		return p
 	}
-	return append([]string{"-run", "^(" + strings.Join(m.expect, "|") + ")$"}, pkgs...)
+	return []string{"./quorum/..."}
+}
+
+// args are the go test arguments for m: only its tests (#1096). The
+// verdict reads only those, and running the whole tree for each of the
+// rows without rowPkgs (100 s or more each) ran the nightly past its
+// timeout.
+func (m mutation) args() []string {
+	return testArgs(m.expect, m.pkgs())
+}
+
+func testArgs(tests, pkgs []string) []string {
+	return append([]string{"-run", "^(" + strings.Join(tests, "|") + ")$"}, pkgs...)
+}
+
+// baselines are the runs that must be green, the tag on and no mutation,
+// before rows are judged: one per package set, filtered to the rows'
+// tests, so a red test is never counted as a catch.
+func baselines(rows []mutation) [][]string {
+	var keys []string
+	tests := map[string][]string{}
+	pkgs := map[string][]string{}
+	for _, m := range rows {
+		k := strings.Join(m.pkgs(), " ")
+		if _, ok := pkgs[k]; !ok {
+			keys = append(keys, k)
+			pkgs[k] = m.pkgs()
+		}
+		for _, t := range m.expect {
+			if !slices.Contains(tests[k], t) {
+				tests[k] = append(tests[k], t)
+			}
+		}
+	}
+	var out [][]string
+	for _, k := range keys {
+		out = append(out, testArgs(tests[k], pkgs[k]))
+	}
+	return out
+}
+
+// checkBaselines runs rows' baselines, writing a row to w for each that is
+// red, and reports whether they are all green. A test red in a baseline
+// is run once more alone (#1096): a rig test can miss a timing bound on a
+// loaded runner, and one such miss would stop the whole leg. Green alone,
+// it is written as flaky (its report lines under it) and the leg goes on;
+// red alone, or a build or setup failure, stops it. flaky are the tests
+// green alone: a row they catch is run twice (judge).
+func checkBaselines(w io.Writer, rows []mutation, where string, run func(name string, args []string) []byte) (ok bool, flaky []string) {
+	for _, args := range baselines(rows) {
+		r := parse(run("", args))
+		b, why := baseline(r)
+		if b {
+			continue
+		}
+		if r.broken == "" && len(r.failed) > 0 {
+			pkgs := args[2:]
+			alone := true
+			for _, t := range r.failed {
+				if ok, _ := baseline(parse(run("", testArgs([]string{t}, pkgs)))); !ok {
+					alone = false
+				}
+			}
+			if alone {
+				fmt.Fprintf(w, "| (baseline: the tag on, no mutation; %s) | flaky: %s red with the leg's tests, green alone (log it on #1120) |\n", where, strings.Join(r.failed, ", "))
+				fmt.Fprint(w, r.why())
+				for _, t := range r.failed {
+					fmt.Fprint(w, r.full(t))
+				}
+				flaky = append(flaky, r.failed...)
+				continue
+			}
+		}
+		fmt.Fprintf(w, "| (baseline: the tag on, no mutation; %s) | %s |\n", where, why)
+		fmt.Fprint(w, r.why())
+		for _, t := range r.failed {
+			fmt.Fprint(w, r.full(t))
+		}
+		return false, flaky
+	}
+	return true, flaky
+}
+
+// judge runs row m and judges it. A row naming a test that was flaky in
+// the leg's baseline is caught only if a second run catches it too
+// (#1096): one red run of a flaky test is no catch.
+func judge(m mutation, flaky []string, run func(name string, args []string) []byte) (bool, string) {
+	caught, why := verdict(m, parse(run(m.name, m.args())))
+	var named []string
+	for _, t := range m.expect {
+		if slices.Contains(flaky, t) {
+			named = append(named, t)
+		}
+	}
+	if !caught || len(named) == 0 {
+		return caught, why
+	}
+	again, why2 := verdict(m, parse(run(m.name, m.args())))
+	if !again {
+		return false, "NOT COUNTED: caught once, not on a second run (" + strings.Join(named, ", ") + " flaky in this leg's baseline): " + why2
+	}
+	return true, why + " (twice: " + strings.Join(named, ", ") + " flaky in this leg's baseline)"
+}
+
+// shard picks the rows of shard k of n, round robin, so the nightly can
+// split the table across jobs (#1096). n of 1 is every row.
+func shard(rows []mutation, k, n int) []mutation {
+	var out []mutation
+	for i, m := range rows {
+		if i%n == k {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// parseShard reads "k/n" (k from 0).
+func parseShard(s string) (k, n int, err error) {
+	if _, err = fmt.Sscanf(s, "%d/%d", &k, &n); err != nil || n < 1 || k < 0 || k >= n {
+		return 0, 0, fmt.Errorf("-shard %q: want k/n with 0 <= k < n", s)
+	}
+	return k, n, nil
 }
 
 // event is one line of `go test -json`.
@@ -1231,6 +1809,23 @@ type result struct {
 	// lines, "--- FAIL", a panic), the last tailLines of them, so a red
 	// baseline says why, not only which test (#1120).
 	said map[string][]string
+	// all holds each top-level test's output, the last allLines lines,
+	// for a red baseline's full log (#1096: a rig test's timing miss is
+	// read from what it logged, not from its report line alone).
+	all map[string][]string
+}
+
+// allLines is how much of a red baseline test's output is kept.
+const allLines = 300
+
+// full gives test's output, the last allLines lines, indented.
+func (r result) full(test string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "    --- %s's output (the last %d lines):\n", test, allLines)
+	for _, l := range r.all[test] {
+		b.WriteString("    " + strings.TrimRight(l, "\n") + "\n")
+	}
+	return b.String()
 }
 
 // tailLines is how many of a failing test's report lines are kept.
@@ -1272,6 +1867,16 @@ func parse(out []byte) result {
 		}
 		if strings.HasPrefix(e.Output, "panic: ") {
 			r.panicked = true
+		}
+		if e.Action == "output" && e.Test != "" {
+			top, _, _ := strings.Cut(e.Test, "/")
+			if r.all == nil {
+				r.all = map[string][]string{}
+			}
+			r.all[top] = append(r.all[top], e.Output)
+			if n := len(r.all[top]); n > 2*allLines {
+				r.all[top] = append([]string(nil), r.all[top][n-allLines:]...)
+			}
 		}
 		if e.Action == "output" && e.Test != "" && reportLine(e.Output) {
 			top, _, _ := strings.Cut(e.Test, "/")
@@ -1340,8 +1945,13 @@ func baseline(r result) (bool, string) {
 	return true, "green"
 }
 
+// runTimeout bounds one run: a mutant that hangs a test fails that test
+// (a timeout panic, said in the row) instead of eating its nightly leg.
+// The slowest test is about 30 s; a baseline runs a leg's tests in turn.
+const runTimeout = "10m"
+
 func run(name string, args []string) []byte {
-	cmd := exec.Command("go", append([]string{"test", "-tags", "quorum_mut", "-count=1", "-json"}, args...)...)
+	cmd := exec.Command("go", append([]string{"test", "-tags", "quorum_mut", "-count=1", "-timeout", runTimeout, "-json"}, args...)...)
 	cmd.Env = append(os.Environ(), "QUORUM_MUT="+name)
 	out, _ := cmd.CombinedOutput() // a red run exits non-zero; the stream says why
 	return out
@@ -1349,37 +1959,43 @@ func run(name string, args []string) []byte {
 
 func main() {
 	only := flag.String("mut", "", "run only this mutation")
+	shardFlag := flag.String("shard", "0/1", "run only shard k of n (k/n, k from 0), round robin over the table")
 	flag.Parse()
-	ok := true
-	fmt.Println("| mutation | result |\n|---|---|")
-	r := parse(run("", mutation{}.args()))
-	b, why := baseline(r)
-	for _, m := range table {
-		if _, out := rowPkgs[m.name]; out && b {
-			r = parse(run("", m.args())) // the rows outside the tree, green first
-			b, why = baseline(r)
-		}
+	k, n, err := parseShard(*shardFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
-	fmt.Printf("| (baseline: the tag on, no mutation) | %s |\n", why)
-	if !b {
-		fmt.Print(r.why())
+	rows := shard(table, k, n)
+	if *only != "" {
+		i := slices.IndexFunc(table, func(m mutation) bool { return m.name == *only })
+		if i < 0 {
+			fmt.Fprintf(os.Stderr, "no mutation %q\n", *only)
+			os.Exit(2)
+		}
+		rows = []mutation{table[i]}
+	}
+	fmt.Println("| mutation | result |\n|---|---|")
+	bok, flaky := checkBaselines(os.Stdout, rows, fmt.Sprintf("shard %d/%d", k, n), run)
+	if !bok {
 		os.Exit(1)
 	}
-	found := false
-	for _, m := range table {
-		if *only != "" && m.name != *only {
-			continue
-		}
-		found = true
-		caught, why := verdict(m, parse(run(m.name, m.args())))
+	fmt.Printf("| (baseline: the tag on, no mutation; shard %d/%d, %d rows) | green |\n", k, n, len(rows))
+	ok := true
+	for _, m := range rows {
+		caught, why := judge(m, flaky, run)
 		ok = ok && caught
 		fmt.Printf("| %s | %s |\n", m.name, why)
 	}
-	if !found {
-		fmt.Fprintf(os.Stderr, "no mutation %q\n", *only)
-		os.Exit(2)
-	}
+	// The leg's last row: the nightly's report names a leg without it as
+	// one that never finished.
+	fmt.Println(doneRow(k, n, len(rows)))
 	if !ok {
 		os.Exit(1)
 	}
+}
+
+// doneRow is the table's last row, once every row of shard k/n is judged.
+func doneRow(k, n, rows int) string {
+	return fmt.Sprintf("| (shard %d/%d: %d rows judged) | done |", k, n, rows)
 }

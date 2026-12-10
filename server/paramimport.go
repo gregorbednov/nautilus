@@ -190,6 +190,12 @@ func (s *Server) handleParametersImport(w http.ResponseWriter, r *http.Request) 
 			refuse(n, "not a parameter on this controller (a scalar setpoint with a literal init: in the manifest)")
 			continue
 		}
+		if p.Manual != "" {
+			// A member of a type the tools do not write yet (a TIME, a
+			// STRING, an enumeration): said, never written as a number.
+			refuse(p.Name, p.Manual)
+			continue
+		}
 		switch want.(type) {
 		case float64, bool, string:
 		default:
@@ -209,6 +215,15 @@ func (s *Server) handleParametersImport(w http.ResponseWriter, r *http.Request) 
 	// not a dry run, written, so a set is never half in. From, To and
 	// "unchanged" are read inside that lock, not from the earlier snapshot.
 	outcomes := s.rt.Tags().WriteSetGuarded(ops, expect, s.principalOf(r), refused || req.DryRun)
+	for _, o := range outcomes {
+		if errors.Is(o.Err, runtime.ErrTakeoverPending) {
+			// A pair's new leader that has not taken over yet (#1788):
+			// nothing was written, and the same set lands in a moment.
+			w.Header().Set(outcomeHeader, "refused")
+			refuseSwitching(w, o.Err)
+			return
+		}
+	}
 	for i, o := range outcomes {
 		res := &answer.Results[opAt[i]]
 		res.From, res.To = o.From, o.To

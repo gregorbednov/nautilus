@@ -11,9 +11,13 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"path"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +26,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/joyautomation/nautilus/eip"
+	"github.com/joyautomation/nautilus/hw"
+	"github.com/joyautomation/nautilus/internal/iolist"
 	nio "github.com/joyautomation/nautilus/io"
 	"github.com/joyautomation/nautilus/modbus"
 	"github.com/joyautomation/nautilus/opcua"
@@ -33,9 +39,13 @@ import (
 	"github.com/joyautomation/nautilus/redfish"
 	"github.com/joyautomation/nautilus/replay"
 	"github.com/joyautomation/nautilus/runtime"
+	"github.com/joyautomation/nautilus/siemens/live"
+	"github.com/joyautomation/nautilus/siemens/webapi"
 	"github.com/joyautomation/nautilus/snmp"
 	"github.com/joyautomation/nautilus/sparkplug"
 	sphost "github.com/joyautomation/nautilus/sparkplug/host"
+	"github.com/joyautomation/nautilus/wirebind"
+	"github.com/joyautomation/nautilus/wiring"
 )
 
 // checkNetworkSections validates the server sections that open sockets,
@@ -58,6 +68,11 @@ func checkNetworkSections(m Manifest) error {
 				return fmt.Errorf("driver %s with redundancy: is not supported yet: a takeover needs the station's floating IP address on the new leader, and redundancy: cannot name and check one yet (#787 step 6)", d.Type)
 			case t == "plcnext":
 				return fmt.Errorf("driver plcnext with redundancy: is not supported yet: a standby's driver and the Axioline bus hand-over are not designed or tested yet; PLCnext under redundancy is #710")
+			case t == "siemens":
+				// Both replicas would hold a Web API session on the CPU,
+				// and the driver has no send gate yet to keep the
+				// standby's requests within the pair's budget (#1500).
+				return fmt.Errorf("driver siemens with redundancy: is not supported yet: the driver has no send gate yet, so a standby would read the CPU as hard as the leader (#1500)")
 			}
 		}
 	}
@@ -74,7 +89,13 @@ func checkNetworkSections(m Manifest) error {
 	return nil
 }
 
-func (p *Project) Sparkplug(rt *runtime.Runtime) (*sparkplug.Node, error) {
+// Sparkplug builds the manifest's Sparkplug edge node, nil without a
+// sparkplug: section. extra are options naut run adds (a redundant
+// pair's, #798). Under redundancy each replica's MQTT client id is its
+// own: the client id (or "<group>-<edge>") then "-<member>", the pair
+// member's name, or the pod's (POD_NAME) under a Lease election, so the
+// broker never drops one replica's session for the other's.
+func (p *Project) Sparkplug(rt *runtime.Runtime, extra ...sparkplug.Option) (*sparkplug.Node, error) {
 	c := p.sparkplug
 	if c == nil {
 		return nil, nil
@@ -99,6 +120,7 @@ func (p *Project) Sparkplug(rt *runtime.Runtime) (*sparkplug.Node, error) {
 
 		DeviceDeathDelay: time.Duration(c.DeviceDeathDelay),
 	}
+	cfg.ClientID = sparkplugClientID(c.ClientID, c.GroupID, edge, p.sparkplugMember())
 	if c.PrimaryHostOffline == "disconnect" { // Load refused anything but buffer/disconnect
 		cfg.PrimaryHostOffline = sparkplug.HostOfflineDisconnect
 	}
@@ -137,6 +159,9 @@ func (p *Project) Sparkplug(rt *runtime.Runtime) (*sparkplug.Node, error) {
 		opts = append(opts, sparkplug.WithDevice(d))
 	}
 	opts = append(opts, sparkplug.WithWritable(c.Writable...))
+	if p.wired != nil {
+		opts = append(opts, sparkplug.WithTemplateMeta(templateMeta(p.wired)))
+	}
 	if p.Auth != nil {
 		// Under an auth: block a command writes only what auth.sparkplug
 		// allows, and naut run hands the node that policy (SetIdentity):
@@ -144,7 +169,32 @@ func (p *Project) Sparkplug(rt *runtime.Runtime) (*sparkplug.Node, error) {
 		// through on the write gate alone (#708 PR 8b).
 		opts = append(opts, sparkplug.WithIdentityRequired())
 	}
-	return sparkplug.New(rt, cfg, opts...)
+	return sparkplug.New(rt, cfg, append(opts, extra...)...)
+}
+
+// sparkplugClientID is the edge node's MQTT client id: the manifest's (or
+// "<group>-<edge>"), then "-<member>" under redundancy. "" leaves the
+// node's default.
+func sparkplugClientID(id, group, edge, member string) string {
+	if member == "" {
+		return id
+	}
+	if id == "" {
+		id = group + "-" + edge
+	}
+	return id + "-" + member
+}
+
+// sparkplugMember names this replica in its MQTT client id: the pair
+// member, the pod under a Lease election, "" without redundancy.
+func (p *Project) sparkplugMember() string {
+	if p.Member != "" {
+		return p.Member
+	}
+	if p.Redundancy != nil {
+		return os.Getenv("POD_NAME")
+	}
+	return ""
 }
 
 // sparkplugDevices makes each field connection a Sparkplug device
@@ -286,6 +336,8 @@ func driverHealth(d nio.Driver) func() bool {
 		return func() bool { return drv.Health().Online }
 	case *plcnext.Driver:
 		return func() bool { return drv.Health().Online }
+	case *live.Driver:
+		return drv.Online // what <name>__Online delivers
 	}
 	return nil
 }
@@ -297,6 +349,167 @@ func buildChannel(c ChannelConfig) (runtime.ChannelIO, error) {
 		slot = *c.Slot
 	}
 	return eip.NewChannel(c.Host, slot, c.Port, nil), nil
+}
+
+// oneSimulated: native drivers are real, so a set of them is an io.Multi
+// (the browser's simulated stand-ins collapse to one; project_js.go).
+func oneSimulated([]nio.NamedDriver) (nio.Driver, bool) { return nil, false }
+
+// oneDriverPerModbusDevice refuses a Modbus device (host:port and unit id)
+// that two drivers: entries poll (#1721). Each driver's own contributors
+// are compared as they merge (wirebind.MergeModbusAs), but two drivers were
+// never compared: both would poll the device and both could write it, and
+// the device keeps whichever write came last. A bit command's
+// read-modify-write and a write held for a timed-out request are kept in
+// order on one driver's connection to a host (#1531), not across two, so
+// two drivers race even on different bits of one register: the refusal is
+// outright, whatever either writes. It runs on the built drivers, so a
+// manifest file, a devices: row, a wiring instance and an I/O list module
+// are each seen as the source it becomes, at naut check, at start and on a
+// live I/O apply (each builds through buildDrivers; a kept configuration's
+// restore, which mixes kept and deployed units, checks its own set:
+// restoreUnits). configs are the entries named was built from, in order.
+//
+// Two sources of ONE driver on one device stay allowed, deliberately: word
+// and byte order are per source, so splitting a device into two sources is
+// how a meter with mixed word order is read, and those sources share one
+// connection, which keeps their writes in order. Do not widen this compare
+// to pairs within a driver.
+func oneDriverPerModbusDevice(fsys fs.FS, named []nio.NamedDriver, configs []DriverConfig) error {
+	type poller struct {
+		at     int // index in named
+		source string
+	}
+	seen := map[string]poller{}
+	for i, nd := range named {
+		if i >= len(configs) || !strings.EqualFold(configs[i].Type, "modbus") {
+			continue
+		}
+		md, ok := nd.Driver.(interface{ Manifest() modbus.Manifest })
+		if !ok {
+			// Fail closed: a Modbus driver this cannot see into could poll
+			// any device.
+			return fmt.Errorf("driver %s: a modbus driver that does not report its sources (%T): the one-device check cannot see it", nd.Name, nd.Driver)
+		}
+		for _, src := range md.Manifest().Sources {
+			dev := modbusDevice(src)
+			prev, dup := seen[dev]
+			if !dup {
+				seen[dev] = poller{i, src.ID}
+				continue
+			}
+			if prev.at == i {
+				continue // one driver, one connection: see above
+			}
+			first := sourceOrigin(fsys, configs[prev.at], named[prev.at].Name, prev.source)
+			second := sourceOrigin(fsys, configs[i], nd.Name, src.ID)
+			return fmt.Errorf("modbus device %s is polled by driver %s (%s) and driver %s (%s): one device, two connections, and both may write it (the device keeps whichever write came last). %s, or give one its own unit-id if a gateway fronts two devices",
+				dev, named[prev.at].Name, first.what, nd.Name, second.what, oneDeviceFix(first, second))
+		}
+	}
+	return nil
+}
+
+// origin is where a Modbus source of a driver comes from, for the fix
+// text: a source of a manifest file, a devices: row, a wiring instance or
+// an I/O list module.
+type origin struct {
+	kind string // "manifest", "row", "instance", "module"
+	name string // the source, row, instance or module
+	file string // the manifest or I/O list file
+	what string // how the error names it
+}
+
+// sourceOrigin finds which of c's contributors made source id (c built as
+// driver name). Each contributor is derived again: this runs only to word
+// an error.
+func sourceOrigin(fsys fs.FS, c DriverConfig, name, id string) origin {
+	c.Name = name
+	has := func(m modbus.Manifest) bool {
+		for _, s := range m.Sources {
+			if strings.EqualFold(s.ID, id) {
+				return true
+			}
+		}
+		return false
+	}
+	if c.ioList != nil {
+		if m, _ := c.ioList.ModbusManifest(wiredOwns(c, c.Name)); has(m) {
+			return origin{"module", id, c.ioList.File.Name, fmt.Sprintf("I/O list module %s in %s", id, c.ioList.File.Name)}
+		}
+	}
+	if c.wired != nil {
+		for _, in := range c.wired.Instances {
+			for _, cn := range in.Conns {
+				if cn.DriverType == "modbus" && strings.EqualFold(cn.ID, id) && wiredOwns(c, c.Name)(cn.Driver) {
+					return origin{"instance", in.Name, "", "wiring instance " + in.Name}
+				}
+			}
+		}
+	}
+	if c.devices != nil {
+		if m, err := c.devices.MergeModbus(modbus.Manifest{}); err == nil && has(m) {
+			return origin{"row", id, "", "devices: row " + id}
+		}
+	}
+	if c.Manifest == "" {
+		return origin{"manifest", id, "", "source " + id}
+	}
+	return origin{"manifest", id, c.Manifest, fmt.Sprintf("source %s in %s", id, c.Manifest)}
+}
+
+// oneDeviceFix is the fix for one device two drivers poll, worded so that
+// doing it loads: moving a wiring instance or an I/O list module onto the
+// other driver would only meet that driver's own one-device rule, so the
+// fix is one poller, carrying the other's points.
+func oneDeviceFix(first, second origin) string {
+	if first.kind == "manifest" && second.kind == "manifest" {
+		into := "source " + first.name
+		if first.file != "" {
+			into += " in " + first.file
+		}
+		from := second.name
+		if second.file != "" {
+			from += " from " + second.file
+		}
+		return fmt.Sprintf("Poll it from one source: move the tags of source %s into %s and remove %s (a second source on one device belongs in the same manifest only for a different word or byte order, and never with two writable tags on one address)", second.name, into, from)
+	}
+	return fmt.Sprintf("Poll it from one of them: remove %s and carry its points %s, or remove %s and carry its points %s", second.what, carry(first), first.what, carry(second))
+}
+
+// carry is where a removed poller's points go on o.
+func carry(o origin) string {
+	switch o.kind {
+	case "instance":
+		return "as members of instance " + o.name
+	case "module":
+		return fmt.Sprintf("as signals of module %s in %s", o.name, o.file)
+	case "row":
+		return "through devices: row " + o.name
+	}
+	if o.file == "" {
+		return "as tags of source " + o.name
+	}
+	return fmt.Sprintf("as tags of source %s in %s", o.name, o.file)
+}
+
+// modbusDevice is the device a Modbus source polls, one spelling per
+// device: an IP address in its canonical form (an IPv4-mapped IPv6 address
+// as IPv4, "0:0:0:0:0:0:0:1" as "::1"), a host name lower cased with no
+// trailing dot, the port (502 when none), and the unit id. Two names for
+// one address (a host name and its IP) are not seen as one device.
+func modbusDevice(src modbus.Source) string {
+	host, _, _ := modbus.SplitHost(src.Host) // a hand-written "[::1]" is the bare address
+	if a, err := netip.ParseAddr(host); err == nil {
+		host = a.Unmap().WithZone("").String()
+	} else {
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+	}
+	port := src.Port
+	if port == 0 {
+		port = 502
+	}
+	return fmt.Sprintf("%s unit %d", net.JoinHostPort(host, strconv.Itoa(int(port))), src.UnitID)
 }
 
 // opcuaManifest is what an opcua-client driver binds: an OPC UA devices:
@@ -312,16 +525,51 @@ func opcuaManifest(fsys fs.FS, d DriverConfig) (opcua.Manifest, error) {
 		}
 		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: no OPC UA device %s", d.opcuaDevice)
 	}
-	if d.Manifest == "" {
+	var conns []wirebind.OPCUAConn
+	if d.wired != nil {
+		var problems []wiring.Problem
+		conns, problems = d.wired.OPCUAConns()
+		if err := wiring.Err(problems); err != nil {
+			return opcua.Manifest{}, err
+		}
+	}
+	if d.wiredConn != "" {
+		// An instance's own session: its bindings are the manifest.
+		for _, oc := range conns {
+			if !oc.Conn.Shared && oc.Conn.ID == d.wiredConn {
+				// An IO-Link master's session also binds its ports' process
+				// data out, hidden: only the ports' gate writes them.
+				tags := append(append([]opcua.TagBinding(nil), oc.Tags...), d.devices.PortOutBindings(d.wiredConn)...)
+				return opcua.Manifest{Namespaces: []string{"http://opcfoundation.org/UA/"}, Tags: tags}, nil
+			}
+		}
+		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: no instance connection %s", d.wiredConn)
+	}
+	om := opcua.Manifest{Namespaces: []string{"http://opcfoundation.org/UA/"}}
+	if d.Manifest == "" && d.wired == nil {
 		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: manifest (the opcua_manifest.yaml `naut opcua import` writes) is required")
 	}
-	raw, err := fs.ReadFile(fsys, path.Clean(d.Manifest))
-	if err != nil {
-		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: %w", err)
+	if d.Manifest != "" {
+		raw, err := fs.ReadFile(fsys, path.Clean(d.Manifest))
+		if err != nil {
+			return opcua.Manifest{}, fmt.Errorf("driver opcua-client: %w", err)
+		}
+		if om, err = opcua.ParseManifest(raw); err != nil {
+			return opcua.Manifest{}, fmt.Errorf("driver opcua-client: %s: %w", d.Manifest, err)
+		}
 	}
-	om, err := opcua.ParseManifest(raw)
-	if err != nil {
-		return opcua.Manifest{}, fmt.Errorf("driver opcua-client: %s: %w", d.Manifest, err)
+	// The instances that share this driver's session: their bindings join
+	// its manifest, so check, run and a live I/O apply see one manifest.
+	owns := wiredOwns(d, d.Name)
+	for _, oc := range conns {
+		if !oc.Conn.Shared || !owns(oc.Conn.Driver) {
+			continue
+		}
+		merged, err := wirebind.MergeOPCUA(om, oc.Tags)
+		if err != nil {
+			return opcua.Manifest{}, fmt.Errorf("driver %s: instance %s: %w", d.Name, oc.Instance, err)
+		}
+		om = merged
 	}
 	return om, nil
 }
@@ -330,7 +578,7 @@ func opcuaManifest(fsys fs.FS, d DriverConfig) (opcua.Manifest, error) {
 // with the project's devices: merged in. A live I/O apply (ioconfig.go)
 // diffs it source by source.
 func modbusManifest(fsys fs.FS, d DriverConfig) (modbus.Manifest, error) {
-	if d.Manifest == "" && d.devices == nil {
+	if d.Manifest == "" && d.devices == nil && d.wired == nil && d.ioList == nil {
 		return modbus.Manifest{}, fmt.Errorf("driver modbus: manifest (the imported modbus_manifest.yaml) is required")
 	}
 	var mm modbus.Manifest
@@ -351,6 +599,31 @@ func modbusManifest(fsys fs.FS, d DriverConfig) (modbus.Manifest, error) {
 		var err error
 		if mm, err = d.devices.MergeModbus(mm); err != nil {
 			return mm, fmt.Errorf("driver modbus: %w", err)
+		}
+	}
+	if d.wired != nil {
+		// The struct wiring instances on this driver (#1458): a source per
+		// instance and a binding per from: and to: member, named by the
+		// member's full path, the key the runtime delivers and pushes.
+		add, problems := d.wired.ModbusManifest(wiredOwns(d, d.Name))
+		if err := wiring.Err(problems); err != nil {
+			return mm, err
+		}
+		var err error
+		if mm, err = wirebind.MergeModbus(mm, add); err != nil {
+			return mm, fmt.Errorf("driver modbus: %w", err)
+		}
+	}
+	if d.ioList != nil {
+		// The I/O list's modules on this driver (#1706): a source per
+		// module and a binding per row, named by the row's tag.
+		add, problems := d.ioList.ModbusManifest(wiredOwns(d, d.Name))
+		if err := iolist.Err(problems); err != nil {
+			return mm, err
+		}
+		var err error
+		if mm, err = wirebind.MergeModbusAs(mm, add, "I/O list module"); err != nil {
+			return mm, fmt.Errorf("driver modbus: %s: %w", d.ioList.File.Name, err)
 		}
 	}
 	return mm, nil
@@ -387,6 +660,16 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 		if err := dec.Decode(&em); err != nil {
 			return nil, fmt.Errorf("driver eip: %s: %w", d.Manifest, err)
 		}
+		if d.wired != nil {
+			// The instances on this controller (struct wiring, #1458 slice
+			// 12): their bindings join the imported manifest, which holds
+			// the UDTs a fill reads.
+			add, problems := d.wired.EIPManifest(wiredOwns(d, d.Name), em)
+			if err := wiring.Err(problems); err != nil {
+				return nil, fmt.Errorf("driver eip: %w", err)
+			}
+			em.Tags = append(em.Tags, add...)
+		}
 		// The controller's connection status, as a BOOL input the logic
 		// checks before trusting its values: "<driver name>__Online" —
 		// eip__Online for an unnamed driver: section.
@@ -408,7 +691,8 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 		for name, rate := range d.ScanClasses {
 			opts = append(opts, eip.WithScanClass(name, time.Duration(rate)))
 		}
-		for class, patterns := range d.TagClasses {
+		for _, class := range sortedClassNames(d.TagClasses) {
+			patterns := d.TagClasses[class]
 			opts = append(opts, eip.WithTagClass(class, patterns...))
 		}
 		return eip.New(host, em, opts...)
@@ -444,28 +728,24 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 		if err != nil {
 			return nil, fmt.Errorf("driver sparkplug-host: %s: %w", d.Manifest, err)
 		}
-		groups := d.GroupIDs
-		if len(groups) == 0 {
-			groups = []string{d.GroupID}
+		if d.wired != nil {
+			// The instances reading this group (struct wiring, #1458 slice
+			// 14b): their fills' bindings join the imported manifest, which
+			// holds the Template types and the nodes a fill names.
+			add, problems := d.wired.SparkplugManifest(wiredOwns(d, d.Name), hm)
+			if err := wiring.Err(problems); err != nil {
+				return nil, fmt.Errorf("driver sparkplug-host: %w", err)
+			}
+			if d.Primary != nil && !*d.Primary {
+				for _, b := range add {
+					if b.Command {
+						return nil, fmt.Errorf("driver sparkplug-host: %s is a both: member, and this host is primary: false, a passive consumer that sends no command: set primary: true, or make the member from:", b.Name)
+					}
+				}
+			}
+			hm.Tags = append(hm.Tags, add...)
 		}
-		cfg := sphost.Config{
-			BrokerURL: d.Broker,
-			HostID:    d.HostID,
-			GroupIDs:  groups,
-			ClientID:  d.ClientID,
-			Username:  d.Username,
-			Password:  os.Getenv("NAUTILUS_MQTT_PASSWORD"),
-			Keepalive: time.Duration(d.Keepalive),
-			// primary:, rebirth-on-start: and rebirth-requests: all DEFAULT
-			// TRUE, so they are pointers here — an absent key is "yes", and
-			// only an explicit `false` opts out.
-			Primary:           d.Primary == nil || *d.Primary,
-			StateForm:         d.StateForm,
-			ReorderTimeout:    time.Duration(d.ReorderTimeout),
-			StaleAfter:        time.Duration(d.StaleAfter),
-			NoRebirthOnStart:  d.RebirthOnStart != nil && !*d.RebirthOnStart,
-			NoRebirthRequests: d.RebirthRequests != nil && !*d.RebirthRequests,
-		}
+		cfg := hostConfig(d)
 		opts := []sphost.Option{sphost.WithLogger(slog.Default().With("driver", "sparkplug-host"))}
 		if d.OnUnknown != "" {
 			opts = append(opts, sphost.WithDiscovery(d.OnUnknown))
@@ -489,7 +769,8 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 		for name, rate := range d.ScanClasses {
 			opts = append(opts, modbus.WithScanClass(name, time.Duration(rate)))
 		}
-		for class, patterns := range d.TagClasses {
+		for _, class := range sortedClassNames(d.TagClasses) {
+			patterns := d.TagClasses[class]
 			opts = append(opts, modbus.WithTagClass(class, patterns...))
 		}
 		md, err := modbus.New(mm, opts...)
@@ -520,6 +801,26 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 			if err != nil {
 				return nil, fmt.Errorf("driver snmp: %s: %w", d.Manifest, err)
 			}
+			for _, c := range d.wired.ITClaims("snmp", wiredOwns(d, d.Name)) {
+				for i := range m.Tags {
+					if strings.EqualFold(m.Tags[i].Name, c.Tag) {
+						m.Tags[i].Name = c.Key
+					}
+				}
+				for i := range m.Writes {
+					if strings.EqualFold(m.Writes[i].Tag, c.Tag) {
+						m.Writes[i].Tag = c.Key
+					}
+				}
+			}
+			if m.Writes, err = cloneITWrites(m.Writes, d.wired.ITWriteClaims("snmp", wiredOwns(d, d.Name)),
+				func(w snmp.Write) string { return w.Name },
+				func(w snmp.Write, c wirebind.ITWriteClaim, cl *hw.Clone) snmp.Write {
+					w.Name, w.Tag, w.Clone = c.Key, c.Tag, cl
+					return w
+				}, func(snmp.Write) int64 { return 0 }); err != nil {
+				return nil, fmt.Errorf("driver snmp: %w", err)
+			}
 			opts := []snmp.Option{snmp.WithLogger(log)}
 			if d.ScanRate != 0 {
 				opts = append(opts, snmp.WithScanRate(time.Duration(d.ScanRate)))
@@ -527,7 +828,8 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 			for name, rate := range d.ScanClasses {
 				opts = append(opts, snmp.WithScanClass(name, time.Duration(rate)))
 			}
-			for class, patterns := range d.TagClasses {
+			for _, class := range sortedClassNames(d.TagClasses) {
+				patterns := d.TagClasses[class]
 				opts = append(opts, snmp.WithTagClass(class, patterns...))
 			}
 			return snmp.New(m, opts...)
@@ -536,6 +838,26 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 			if err != nil {
 				return nil, fmt.Errorf("driver redfish: %s: %w", d.Manifest, err)
 			}
+			for _, c := range d.wired.ITClaims("redfish", wiredOwns(d, d.Name)) {
+				for i := range m.Tags {
+					if strings.EqualFold(m.Tags[i].Name, c.Tag) {
+						m.Tags[i].Name = c.Key
+					}
+				}
+				for i := range m.Writes {
+					if strings.EqualFold(m.Writes[i].Tag, c.Tag) {
+						m.Writes[i].Tag = c.Key
+					}
+				}
+			}
+			if m.Writes, err = cloneITWrites(m.Writes, d.wired.ITWriteClaims("redfish", wiredOwns(d, d.Name)),
+				func(w redfish.Write) string { return w.Name },
+				func(w redfish.Write, c wirebind.ITWriteClaim, cl *hw.Clone) redfish.Write {
+					w.Name, w.Tag, w.Clone = c.Key, c.Tag, cl
+					return w
+				}, func(w redfish.Write) int64 { return w.Value }); err != nil {
+				return nil, fmt.Errorf("driver redfish: %w", err)
+			}
 			opts := []redfish.Option{redfish.WithLogger(log)}
 			if d.ScanRate != 0 {
 				opts = append(opts, redfish.WithScanRate(time.Duration(d.ScanRate)))
@@ -543,7 +865,8 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 			for name, rate := range d.ScanClasses {
 				opts = append(opts, redfish.WithScanClass(name, time.Duration(rate)))
 			}
-			for class, patterns := range d.TagClasses {
+			for _, class := range sortedClassNames(d.TagClasses) {
+				patterns := d.TagClasses[class]
 				opts = append(opts, redfish.WithTagClass(class, patterns...))
 			}
 			return redfish.New(m, opts...)
@@ -552,6 +875,13 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 			if err != nil {
 				return nil, fmt.Errorf("driver prometheus: %s: %w", d.Manifest, err)
 			}
+			for _, c := range d.wired.ITClaims("prometheus", wiredOwns(d, d.Name)) {
+				for i := range m.Tags {
+					if strings.EqualFold(m.Tags[i].Name, c.Tag) {
+						m.Tags[i].Name = c.Key
+					}
+				}
+			}
 			opts := []prom.Option{prom.WithLogger(log)}
 			if d.ScanRate != 0 {
 				opts = append(opts, prom.WithScanRate(time.Duration(d.ScanRate)))
@@ -559,7 +889,8 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 			for name, rate := range d.ScanClasses {
 				opts = append(opts, prom.WithScanClass(name, time.Duration(rate)))
 			}
-			for class, patterns := range d.TagClasses {
+			for _, class := range sortedClassNames(d.TagClasses) {
+				patterns := d.TagClasses[class]
 				opts = append(opts, prom.WithTagClass(class, patterns...))
 			}
 			return prom.New(m, opts...)
@@ -645,14 +976,70 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 		for name, rate := range d.ScanClasses {
 			opts = append(opts, opcua.WithScanClass(name, time.Duration(rate)))
 		}
-		for class, patterns := range d.TagClasses {
+		for _, class := range sortedClassNames(d.TagClasses) {
+			patterns := d.TagClasses[class]
 			opts = append(opts, opcua.WithTagClass(class, patterns...))
 		}
 		od, err := opcua.New(d.Endpoint, om, opts...)
-		if err != nil || d.opcuaDevice == "" {
+		if err != nil {
+			return od, err
+		}
+		if d.wiredConn != "" && d.devices != nil {
+			// A members-mode IO-Link master: its ports ride its session.
+			return d.devices.WrapWiredOPCUA(d.wiredConn, od), nil
+		}
+		if d.opcuaDevice == "" {
 			return od, err
 		}
 		return d.devices.WrapOPCUA(d.opcuaDevice, od, d.Security, d.SecurityMode)
+	case "siemens":
+		// An S7 CPU over its PLC Web API (#1500): reads, and writes of its
+		// writable tags through the write gate, held while the CPU is not
+		// in RUN (siemens/live/write.go). live.New NEVER dials: it validates the
+		// manifest and the scan classes against the measured floor offline,
+		// so check and build pass with no CPU in sight. An unset password
+		// is a check warning and a status row, not a load error (check runs
+		// on laptops without the secrets).
+		if d.Manifest == "" {
+			return nil, fmt.Errorf("driver siemens: manifest (the siemens_manifest.yaml) is required")
+		}
+		raw, err := fs.ReadFile(fsys, path.Clean(d.Manifest))
+		if err != nil {
+			return nil, fmt.Errorf("driver siemens: %w", err)
+		}
+		m, err := live.ParseManifest(raw)
+		if err != nil {
+			return nil, fmt.Errorf("driver siemens: %s: %w", d.Manifest, err)
+		}
+		name := d.Name
+		if name == "" {
+			name = "siemens"
+		}
+		pw, missing, err := siemensPassword(name, d, os.Getenv)
+		if err != nil {
+			return nil, err
+		}
+		opts := []live.Option{
+			live.WithLogger(slog.Default().With("driver", name)),
+			live.WithName(name),
+			live.WithOnlineTag(onlineTagFor(d.Name, "siemens")),
+			live.WithAuth(d.Username, pw),
+			live.WithMissingPassword(missing),
+			live.WithCertSHA256(d.CertSHA256),
+		}
+		if d.ScanRate != 0 {
+			opts = append(opts, live.WithScanRate(time.Duration(d.ScanRate)))
+		}
+		for name, rate := range d.ScanClasses {
+			opts = append(opts, live.WithScanClass(name, time.Duration(rate)))
+		}
+		for _, class := range slices.Sorted(maps.Keys(d.TagClasses)) { // a fixed order: the driver refuses a tag two classes match
+			opts = append(opts, live.WithTagClass(class, d.TagClasses[class]...))
+		}
+		if d.ReassertOnReconnect != nil {
+			opts = append(opts, live.WithReassertOnReconnect(*d.ReassertOnReconnect))
+		}
+		return live.New(d.Host, m, opts...)
 	case "profinet-device":
 		// nautilus as a PROFINET IO device to a PLC (brief
 		// docs/design/profinet.md). New never opens a socket, so check and
@@ -694,7 +1081,7 @@ func buildDriver(fsys fs.FS, d DriverConfig) (nio.Driver, error) {
 		}
 		return replay.New(m, fsys, replay.WithLogger(slog.Default().With("driver", "replay")))
 	default:
-		return nil, fmt.Errorf("driver type %q: manifest projects support memory, eip, sparkplug-host, modbus, opcua-client, snmp, redfish, prometheus, plcnext, optommp, profinet-device, replay and runtime — custom buses are the Go tier (io.Driver)", d.Type)
+		return nil, fmt.Errorf("driver type %q: manifest projects support memory, eip, sparkplug-host, modbus, opcua-client, siemens, snmp, redfish, prometheus, plcnext, optommp, profinet-device, replay and runtime — custom buses are the Go tier (io.Driver)", d.Type)
 	}
 }
 
@@ -823,4 +1210,82 @@ func checkDriverOutputs(defs []runtime.TagDef, d nio.Driver) error {
 		return nil
 	}
 	return check(d)
+}
+
+// hostConfig is a sparkplug-host entry's driver configuration. The
+// in-flight hold of a both: member on it (hostAcceptWithin) reads its
+// CommandInterval from here too, so the hold and the host's give-up come
+// from one interval.
+func hostConfig(d DriverConfig) sphost.Config {
+	groups := d.GroupIDs
+	if len(groups) == 0 {
+		groups = []string{d.GroupID}
+	}
+	return sphost.Config{
+		BrokerURL: d.Broker,
+		HostID:    d.HostID,
+		GroupIDs:  groups,
+		ClientID:  d.ClientID,
+		Username:  d.Username,
+		Password:  os.Getenv("NAUTILUS_MQTT_PASSWORD"),
+		Keepalive: time.Duration(d.Keepalive),
+		// primary:, rebirth-on-start: and rebirth-requests: all DEFAULT
+		// TRUE, so they are pointers here — an absent key is "yes", and
+		// only an explicit `false` opts out.
+		Primary:           d.Primary == nil || *d.Primary,
+		StateForm:         d.StateForm,
+		ReorderTimeout:    time.Duration(d.ReorderTimeout),
+		StaleAfter:        time.Duration(d.StaleAfter),
+		NoRebirthOnStart:  d.RebirthOnStart != nil && !*d.RebirthOnStart,
+		NoRebirthRequests: d.RebirthRequests != nil && !*d.RebirthRequests,
+		CommandInterval:   d.commandInterval,
+	}
+}
+
+// SiemensPassword is siemensPassword for `naut siemens import`, which
+// reads the CPU with the driver's own credentials.
+func SiemensPassword(name string, d DriverConfig, getenv func(string) string) (pw, missing string, err error) {
+	return siemensPassword(name, d, getenv)
+}
+
+// siemensPassword is a siemens driver's web user password: from the
+// variable password-env names, the file password-file names, or else
+// NAUTILUS_SIEMENS_WEB_PASSWORD_<USERNAME> (or _FILE). Naming both keys is
+// an error. Nothing found is not: missing says, for naut check and the
+// status row, where the driver looked and every route to a password.
+func siemensPassword(name string, d DriverConfig, getenv func(string) string) (pw, missing string, err error) {
+	def := webapi.PasswordEnv(d.Username)
+	routes := fmt.Sprintf("set %s (or %s_FILE), or name a variable with password-env: or a file with password-file:", def, def)
+	switch {
+	case d.PasswordEnv != "" && d.PasswordFile != "":
+		return "", "", fmt.Errorf("driver %s: password-env and password-file are both set: keep one", name)
+	case d.PasswordEnv != "":
+		if pw = getenv(d.PasswordEnv); pw == "" {
+			missing = fmt.Sprintf("siemens driver %s: no password for web user %q: password-env: %s is unset here (or %s)", name, d.Username, d.PasswordEnv, routes)
+		}
+	case d.PasswordFile != "" && !filepath.IsAbs(d.PasswordFile):
+		// Relative to what? The project's files are read through its own
+		// file system, a service runs from another directory, and a secret
+		// does not belong in the project anyway.
+		return "", "", fmt.Errorf("driver %s: password-file %s must be an absolute path (keep the secret outside the project)", name, d.PasswordFile)
+	case d.PasswordFile != "":
+		b, rerr := os.ReadFile(d.PasswordFile)
+		if pw = strings.TrimRight(string(b), "\r\n"); rerr != nil || pw == "" {
+			why := "is empty"
+			if rerr != nil {
+				why = "cannot be read: " + rerr.Error()
+			}
+			missing = fmt.Sprintf("siemens driver %s: no password for web user %q: password-file: %s %s (or %s)", name, d.Username, d.PasswordFile, why, routes)
+		}
+	default:
+		var serr error
+		if pw, serr = webapi.Secret(getenv, def); serr != nil || pw == "" {
+			why := "is unset here"
+			if serr != nil {
+				why = "cannot be read: " + serr.Error()
+			}
+			missing = fmt.Sprintf("siemens driver %s: no password for web user %q: %s %s: %s", name, d.Username, def, why, routes)
+		}
+	}
+	return pw, missing, nil
 }

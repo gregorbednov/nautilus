@@ -394,7 +394,12 @@ var (
 
 // StructDef describes a UDT. Populated by phase 2.
 type StructDef struct {
-	Name   string
+	Name string
+	// Base names the struct this one was declared to extend (`STRUCT
+	// EXTENDS Motor`), "" when none. Tools (the LSP, stgen) read it; the
+	// members are already flattened into Fields, base members first, so the
+	// runtime, retain, the wire formats and the writers never look at it.
+	Base   string
 	Fields []StructField
 	// FieldIndex maps field name to its slot index in Value.Fld.
 	FieldIndex map[string]int
@@ -418,7 +423,7 @@ type StructField struct {
 // own member initial values).
 func (f StructField) initial() Value {
 	if f.Init.Kind != TypeVoid {
-		return CopyValue(f.Init)
+		return CloneValue(f.Init)
 	}
 	return Zero(f.Type)
 }
@@ -507,7 +512,7 @@ func SlotInitial(s FBSlot) Value { return s.initial() }
 // type's zero.
 func (s FBSlot) initial() Value {
 	if s.Init.Kind != TypeVoid {
-		return CopyValue(s.Init)
+		return CloneValue(s.Init)
 	}
 	return Zero(s.Type)
 }
@@ -575,6 +580,18 @@ func (d *FBDef) OutputType(i int) *Type {
 func (d *FBDef) IsInOut(i int) bool {
 	lo := len(d.Inputs) + len(d.Outputs)
 	return i >= lo && i < lo+len(d.InOuts)
+}
+
+// IsInOutBlock reports whether slot i is a VAR_IN_OUT of a block type: a
+// pin the caller's instance is passed to by reference, call by call
+// (FBRef). Between calls it holds a placeholder, which is no state of this
+// instance's: a report, a retain save and a watch leave it out.
+func (d *FBDef) IsInOutBlock(i int) bool {
+	if !d.IsInOut(i) {
+		return false
+	}
+	t := d.InOuts[i-len(d.Inputs)-len(d.Outputs)].Type
+	return t != nil && t.Kind == TypeFB
 }
 
 // FuncDef describes a stateless IEC FUNCTION: a callable POU with typed

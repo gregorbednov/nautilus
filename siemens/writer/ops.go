@@ -91,7 +91,8 @@ func (pw *progWriter) bitwise(e *st.BinaryExpr, op string, parent int) string {
 		wide := pw.wide
 		pw.wide = false
 		bits := bitsFor(t)
-		s := pw.asBits(e.Left, t, bits) + " " + op + " " + pw.asBits(e.Right, t, bits)
+		p := precedence[op]
+		s := pw.asBits(e.Left, t, bits, p) + " " + op + " " + pw.asBits(e.Right, t, bits, p+1)
 		pw.wide = wide
 		if t != bits {
 			return pw.widen(t, bits+"_TO_"+t+"("+s+")")
@@ -118,10 +119,23 @@ func (pw *progWriter) bitwise(e *st.BinaryExpr, op string, parent int) string {
 }
 
 // asBits prints an operand of type t (or an integer literal t holds) as
-// the bit string bits of t's width.
-func (pw *progWriter) asBits(e st.Expression, t, bits string) string {
+// the bit string bits of t's width. An operand that is itself AND, OR or
+// XOR at t's width stays in bits (#1374): a chain is converted once each
+// way, two calls deep at any length, not two calls per operator (TIA
+// takes 7). The bits are the same: each operator acts on t's width.
+func (pw *progWriter) asBits(e st.Expression, t, bits string, parent int) string {
 	if n, ok := litInt(e); ok {
 		return bitsLit(n, bits)
+	}
+	if b, ok := e.(*st.BinaryExpr); ok && t != bits {
+		op := strings.ToUpper(b.Op)
+		if op == "&" {
+			op = "AND"
+		}
+		if bt, ok := pw.sameWidth(b); ok && bt == t && (op == "AND" || op == "OR" || op == "XOR") {
+			p := precedence[op]
+			return paren(pw.asBits(b.Left, t, bits, p)+" "+op+" "+pw.asBits(b.Right, t, bits, p+1), p, parent)
+		}
 	}
 	s := pw.expr(e, precedence["AND"]+1)
 	if t == bits {
@@ -226,6 +240,10 @@ func (pw *progWriter) divOperand(e st.Expression, ft string) string {
 	// A REAL division's operands are not integer arithmetic: printed at
 	// their own type even inside a wide comparison, then converted.
 	t := pw.typ(e)
+	if isTime(t) {
+		// A duration is its milliseconds, as nautilus reads it (times.go).
+		return "LINT_TO_" + ft + "(" + pw.wideExpr(e) + ")"
+	}
 	wide := pw.wide
 	pw.wide = false
 	s := pw.expr(e, 0)
@@ -303,6 +321,9 @@ func (pw *progWriter) latch(b *strings.Builder, c *st.CallExpr, l local, def lat
 			pw.diag("siemens/call", line, fmt.Sprintf("%s has no output %s", l.typ, o.Name))
 			return
 		}
+		if pw.refusedTimerWrite(o.Target, line) {
+			return
+		}
 		pw.emit(b, at, "%s%s := %s;\n", in, pw.expr(o.Target, 0), q)
 		pw.assigned(b, in, at, o.Target)
 	}
@@ -319,20 +340,4 @@ func bitIndex(member string) (int, bool) {
 	}
 	n, err := strconv.Atoi(m)
 	return n, err == nil && n >= 0 && m[0] != '+'
-}
-
-// bitAccess writes a bit of an integer or bit string, read or written,
-// as TIA's slice access .%Xn: bit 0 is the least significant, as in
-// nautilus (whose lowering already checked n against the width).
-func (pw *progWriter) bitAccess(e *st.MemberExpr, n int) string {
-	t := pw.typ(e.Object)
-	if !intOrBits(t) {
-		pw.gap("siemens/partial", e.Pos.Line, gapOther, "bit access on "+orUnknown(t), "")
-		return ""
-	}
-	wide := pw.wide
-	pw.wide = false
-	s := pw.expr(e.Object, unaryPrec+1)
-	pw.wide = wide
-	return s + ".%X" + strconv.Itoa(n)
 }

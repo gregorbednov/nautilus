@@ -1,3 +1,5 @@
+//go:build !js
+
 package server
 
 // oplog_unknown.go is the journal's second look at a proposal whose
@@ -33,7 +35,6 @@ import (
 	"net/http"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/joyautomation/nautilus/audit"
 	"github.com/joyautomation/nautilus/oplog"
@@ -295,26 +296,6 @@ func principalOfEntryIn(e oplog.Entry, detail map[string]any) string {
 	return principalOfEntry(e)
 }
 
-// seamRef is the audit seam's entry for a request, before it is recorded:
-// a route that answers "outcome unknown" links its resolution to it.
-type seamRef struct {
-	id, action, target string
-	at                 time.Time
-}
-
-type seamRefKey struct{}
-
-// withSeamRef gives r the seam entry's id, action and target.
-func withSeamRef(r *http.Request, ref seamRef) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), seamRefKey{}, ref))
-}
-
-// seamRefOf is r's seam entry, if it goes through the seam.
-func seamRefOf(r *http.Request) (seamRef, bool) {
-	ref, ok := r.Context().Value(seamRefKey{}).(seamRef)
-	return ref, ok
-}
-
 // proposeFor proposes e for request r through propose: it carries r's
 // principal (the journal's form), a request id when it has none (an alarm
 // action, a substitute's stop or ack: a substitute start keeps the
@@ -329,7 +310,7 @@ func (s *Server) proposeFor(ctx context.Context, r *http.Request, e oplog.Entry,
 	}
 	t := s.unknowns.begin(e)
 	out, err := propose(ctx, e)
-	if errors.Is(err, oplog.ErrTooLarge) {
+	if errors.Is(err, oplog.ErrTooLarge) || errors.Is(err, oplog.ErrNoLeader) {
 		s.unknowns.refusedBeforeProposing(t) // its outcome is known
 		return out, err
 	}

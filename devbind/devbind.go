@@ -21,10 +21,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joyautomation/nautilus/devprofile"
 	"github.com/joyautomation/nautilus/lang/ir"
 	"github.com/joyautomation/nautilus/lang/st"
+	"gopkg.in/yaml.v3"
 )
 
 // Device is one row of a project's devices: list.
@@ -62,6 +64,78 @@ type Device struct {
 	// (#705). Nothing consumes them yet, so a row may name only ports its
 	// profile declares (devprofile.Profile.IOLinkPorts).
 	Ports map[int]Port `yaml:"ports"`
+	// OfflineAlarm tunes or turns off the comms-loss alarm the device
+	// raises while it does not answer (<Device>__Offline): nil keeps the
+	// default (high priority, 5 s on-delay); a mapping sets priority and
+	// on-delay; false turns it off, which `naut check` warns about, since the
+	// device's other alarms are suppressed meanwhile.
+	OfflineAlarm *OfflineAlarm `yaml:"offline-alarm"`
+}
+
+// OfflineAlarm is a row's offline-alarm: false, true, or {priority,
+// on-delay}.
+type OfflineAlarm struct {
+	// Off is set by `offline-alarm: false`.
+	Off bool
+	// Priority is one of devprofile.AlarmPriorities; "" keeps the default.
+	Priority string
+	// OnDelay is a duration like "30s"; "" keeps the default.
+	OnDelay string
+}
+
+// UnmarshalYAML reads false, true or a mapping of priority and on-delay; any
+// other key or value is an error, so a typo cannot turn the alarm off.
+func (o *OfflineAlarm) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		var b bool
+		if err := node.Decode(&b); err != nil {
+			return fmt.Errorf("line %d: offline-alarm: want false, true or {priority, on-delay}, not %q", node.Line, node.Value)
+		}
+		*o = OfflineAlarm{Off: !b}
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("line %d: offline-alarm: want false, true or {priority, on-delay}", node.Line)
+	}
+	// Keys are checked by hand: yaml.Marshal (what a strict re-decode would
+	// need) pulls the encoder into the playground's wasm.
+	var w struct {
+		Priority string `yaml:"priority"`
+		OnDelay  string `yaml:"on-delay"`
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if k := node.Content[i].Value; k != "priority" && k != "on-delay" {
+			return fmt.Errorf("line %d: offline-alarm: unknown key %q (want priority or on-delay)", node.Content[i].Line, k)
+		}
+	}
+	if err := node.Decode(&w); err != nil {
+		return fmt.Errorf("offline-alarm: %w", err)
+	}
+	*o = OfflineAlarm{Priority: w.Priority, OnDelay: w.OnDelay}
+	return nil
+}
+
+// checkOfflineAlarm validates the row's offline-alarm.
+func (d *device) checkOfflineAlarm(where string) error {
+	o := d.OfflineAlarm
+	if o == nil {
+		return nil
+	}
+	if o.Priority != "" {
+		ok := false
+		for _, n := range devprofile.AlarmPriorities {
+			ok = ok || strings.EqualFold(n, o.Priority)
+		}
+		if !ok {
+			return fmt.Errorf("%s: offline-alarm priority %q (want one of %s)", where, o.Priority, strings.Join(devprofile.AlarmPriorities, ", "))
+		}
+	}
+	if o.OnDelay != "" {
+		if dur, err := time.ParseDuration(o.OnDelay); err != nil || dur < 0 {
+			return fmt.Errorf("%s: offline-alarm on-delay %q is not a duration like 30s", where, o.OnDelay)
+		}
+	}
+	return nil
 }
 
 // Port is one IO-Link port of a master's row.
@@ -81,6 +155,10 @@ type Set struct {
 	devices []*device
 	// types are the device types in use, one per name, by name.
 	types []devprofile.Struct
+	// members is members mode (UseMembers): the wiring carries the
+	// devices, so the command tags, type alarms and adapters here stand
+	// down.
+	members bool
 }
 
 type device struct {
@@ -89,6 +167,8 @@ type device struct {
 	// points are the selected points, in profile order: the struct's
 	// members.
 	points []devprofile.Point
+	// derived are the BOOL members computed from points (PR 5a), after them.
+	derived []devprofile.Derived
 	// ports are an IO-Link master's port devices (loadPorts).
 	ports []*portDev
 }
@@ -146,11 +226,14 @@ func Resolve(fsys fs.FS, rows []Device) (*Set, error) {
 		if err := d.checkValidate(where); err != nil {
 			return nil, err
 		}
+		if err := d.checkOfflineAlarm(where); err != nil {
+			return nil, err
+		}
 		structs := []struct {
 			st  devprofile.Struct
 			dev string
 			why string
-		}{{devprofile.Struct{Name: p.TypeName(), Points: d.points}, r.Name, "select the same points, or give one profile a udt of its own"}}
+		}{{devprofile.Struct{Name: p.TypeName(), Points: d.points, Derived: d.derived}, r.Name, "select the same points, or give one profile a udt of its own"}}
 		for _, pd := range d.ports {
 			structs = append(structs, struct {
 				st  devprofile.Struct
@@ -227,11 +310,11 @@ func (d *device) check(where string) error {
 			return fmt.Errorf("%s: profile %s has no param %q", where, p.ID, k)
 		}
 	}
-	pts, err := p.Select(d.Points)
+	sel, err := p.SelectAll(d.Points)
 	if err != nil {
 		return fmt.Errorf("%s: %w", where, err)
 	}
-	d.points = pts
+	d.points, d.derived = sel.Points, sel.Derived
 	return nil
 }
 
@@ -348,8 +431,16 @@ func (s *Set) Validate(name string) (row, def, why string, ok bool) {
 // sameMembers reports how two structs sharing a type name differ, nil
 // when their members are the same names and types in the same order.
 func sameMembers(a, b devprofile.Struct) error {
-	if len(a.Points) != len(b.Points) {
-		return fmt.Errorf("with %d and %d members", len(a.Points), len(b.Points))
+	if len(a.Points)+len(a.Derived) != len(b.Points)+len(b.Derived) {
+		return fmt.Errorf("with %d and %d members", len(a.Points)+len(a.Derived), len(b.Points)+len(b.Derived))
+	}
+	if len(a.Derived) != len(b.Derived) {
+		return fmt.Errorf("with %d and %d derived members", len(a.Derived), len(b.Derived))
+	}
+	for i := range a.Derived {
+		if !a.Derived[i].Same(b.Derived[i]) {
+			return fmt.Errorf("derived member %d differs (%s, %s: another source or test)", i+1, a.Derived[i].Name, b.Derived[i].Name)
+		}
 	}
 	for i := range a.Points {
 		pa, pb := a.Points[i], b.Points[i]
@@ -479,7 +570,7 @@ func (d *device) unitID() uint8 {
 
 // IsCommand reports whether name is one of the devices' command tags.
 func (s *Set) IsCommand(name string) bool {
-	if s == nil {
+	if s == nil || s.members {
 		return false
 	}
 	for _, d := range s.devices {
@@ -487,6 +578,19 @@ func (s *Set) IsCommand(name string) bool {
 			if pt.Writable && strings.EqualFold(CommandTag(d.Name, pt.Name), name) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// IsDevice reports whether name is a devices: row's tag.
+func (s *Set) IsDevice(name string) bool {
+	if s == nil {
+		return false
+	}
+	for _, d := range s.devices {
+		if strings.EqualFold(d.Name, name) {
+			return true
 		}
 	}
 	return false
@@ -508,6 +612,29 @@ type DevicePoints struct {
 	// Desc is the row's own line, "" when it gave none.
 	Desc   string
 	Points []devprofile.Point
+	// Derived are the struct's computed BOOL members, after the points.
+	Derived []devprofile.Derived
+	// Alarms are the members (points or derived), lower-cased, that the
+	// profile raises an alarm on: a screen shows them as abnormal, not as a
+	// state.
+	Alarms map[string]bool
+	// Members is device-commands: members: a writable point's command is the
+	// device's member Cmd.<point>, not a command tag.
+	Members bool
+	// Protocol is the profile's protocol (modbus, opcua): the driver that
+	// polls the device, which an I/O list row on one of its points names
+	// for what a fail: is against.
+	Protocol string
+}
+
+// Command is the tag a writable point is commanded through: the command tag
+// <device>_<point>, or in members mode the device's member
+// <device>.Cmd.<point>.
+func (d DevicePoints) Command(point string) string {
+	if d.Members {
+		return d.Device + "." + CmdGroup + "." + point
+	}
+	return CommandTag(d.Device, point)
 }
 
 // DevicePoints is each device with the points it exposes, in declaration
@@ -527,7 +654,92 @@ func (s *Set) DevicePoints() []DevicePoints {
 				pts[i].Writable = false
 			}
 		}
-		out = append(out, DevicePoints{Device: d.Name, Title: d.prof.Title, Desc: d.Desc, Points: pts})
+		alarms := map[string]bool{}
+		for _, a := range d.prof.Alarms {
+			if _, ok := d.member(a.Point); ok {
+				alarms[strings.ToLower(a.Point)] = true
+			}
+		}
+		out = append(out, DevicePoints{Device: d.Name, Title: d.prof.Title, Desc: d.Desc, Points: pts, Derived: d.derived, Alarms: alarms, Members: s.members, Protocol: d.prof.Protocol})
 	}
 	return out
+}
+
+// DerivedRow is one derived member of a device: what it reads and how.
+type DerivedRow struct {
+	Device, Name, From string
+	// Test is "bit 3" or "== 39".
+	Test string
+}
+
+// Derived lists each device's derived members, in declaration order.
+func (s *Set) Derived() []DerivedRow {
+	if s == nil {
+		return nil
+	}
+	var out []DerivedRow
+	for _, d := range s.devices {
+		for _, dp := range d.derived {
+			var test string
+			if dp.Bit != nil {
+				test = fmt.Sprintf("bit %d", *dp.Bit)
+			} else if dp.Eq != nil {
+				test = fmt.Sprintf("== %d", *dp.Eq)
+			}
+			out = append(out, DerivedRow{Device: d.Name, Name: dp.Name, From: dp.From, Test: test})
+		}
+	}
+	return out
+}
+
+// AlarmRow is a default alarm of a device type (a profile's alarms: entry),
+// once per type that a row selects the point of. Priority and OnDelay are
+// "" when the profile left them out.
+type AlarmRow struct {
+	Type, Member, Name, Priority, OnDelay, Class, Notes string
+}
+
+// AlarmRows are the default alarms the rows' profiles declare: one per
+// (device type, point) for which some row has the point as a struct
+// member, so a row that does not select the point has no alarm on it.
+func (s *Set) AlarmRows() []AlarmRow {
+	if s == nil || s.members {
+		return nil
+	}
+	var out []AlarmRow
+	seen := map[string]bool{}
+	for _, d := range s.devices {
+		for _, a := range d.prof.Alarms {
+			member, ok := d.member(a.Point)
+			if !ok {
+				continue
+			}
+			k := strings.ToLower(d.prof.TypeName() + "." + member)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, AlarmRow{
+				Type: d.prof.TypeName(), Member: member, Name: a.Name, Priority: a.Priority,
+				OnDelay: a.OnDelay, Class: a.Class, Notes: a.Notes,
+			})
+		}
+	}
+	return out
+}
+
+// member is the struct member called name (a selected BOOL point or derived
+// point), as the struct spells it.
+func (d *device) member(name string) (string, bool) {
+	for _, pt := range d.points {
+		if strings.EqualFold(pt.Name, name) {
+			return pt.Name, strings.EqualFold(pt.Type, "BOOL")
+		}
+	}
+	for _, dp := range d.derived {
+		if strings.EqualFold(dp.Name, name) {
+			return dp.Name, true
+		}
+	}
+	return "", false
 }

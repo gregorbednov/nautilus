@@ -110,8 +110,10 @@ touches your routine; `naut test --target logix` waits on it.
 ## What the target accepts
 
 The Logix target takes **one task running one ladder (`.ld`) or
-structured text (`.st`) program**, plus the libraries it uses. FBD and SFC
-programs are not in the subset.
+structured text (`.st`) program**, plus the libraries it uses. An FBD
+program (`.fbd`) is written routine by routine: as an online edit of the
+routine, or as a download built on the controller's own project (see
+below). SFC is not in the subset yet.
 
 | nautilus | on the controller |
 |---|---|
@@ -131,7 +133,9 @@ programs are not in the subset.
 | `t:TON(PT := TO_TIME(ms))`, `ms` a DINT | `MOVE(ms,t.PRE)` ahead of the timer's rung: a preset the logic computes, in milliseconds as `.PRE` is |
 | STRUCT types in a library | UDTs |
 | enumerations (`TYPE Mode : (Idle := 1, Run := 10);`) | `DINT` tags; a member (`Run`, `Mode#Run`) is its value, `10` — Logix has no enumerated type |
-| user FUNCTION_BLOCKs (ladder or ST) | Add-On Instructions |
+| user FUNCTION_BLOCKs (ladder or ST) | Add-On Instructions; a parameter's declared initial value is its default |
+| an instance's initializer, `s : Scaler := (RawMax := 27648.0)` | the Add-On Instruction tag's data: every input and output, from the initializer, else the block's declared value, else zero. A download writes it and still keeps a running tag's values ([below](#what-a-download-does-with-tag-values)); an online edit never writes it over a tag the controller has |
+| a global instance, `VAR_EXTERNAL Mix1 : Scaler` (its `init:` in the manifest) | a controller-scoped Add-On Instruction tag with that data; a global `TON`, `TOF` or `CTU` is a controller-scoped timer or counter |
 | ladder `rd:READ(ID := 'line2', VAR_1 := 'Remote', RD_1 := Local)`, `WRITE` likewise with `SD_1` | `MSG(rd)` on a `MESSAGE` tag of type CIP Data Table Read / Write, its path from the `cip` channel `line2` (`2, host[, 1, slot]`); `rd.NDR`/`DONE`→`rd.DN`, `rd.ERROR`→`rd.ER`, `rd.STATUS`→`rd.ERR`. Written back from an import and checked by round trip; not yet run on a controller |
 | ST: assignments, IF, CASE, FOR, WHILE, REPEAT, EXIT, operators, maths | Logix ST, close to as written |
 | ST conversions (`DINT_TO_INT`, `INT_TO_REAL`, `BOOL_TO_DINT`, `TRUNC_DINT`, …) | Logix that computes the same result: a narrowing wraps in integer arithmetic, an integer meets REAL as `(v * 1.0)` where it would otherwise divide as integers, a BOOL becomes a number through an `IF`, `REAL_TO_DINT(r)` as the whole right-hand side into a DINT is a plain store (the controller rounds halves to even, as nautilus does) |
@@ -156,16 +160,20 @@ MainProgram.ld:18:1: logix target: pulse:TP: not in the Logix v1 subset; ...
 ```
 
 A project with a `target: logix` section gets these without asking: in
-the editor as you type, once the file compiles, and from `naut check`;
+the editor as you type, once the file compiles (not in the browser
+playground, whose download leaves the L5X writer out), and from
+`naut check`;
 `naut check --target logix` asks for them on any project. Each carries a
 stable rule ID, which the editor's Problems panel shows beside the
 message:
 
 | Rule | What it enforces |
 |---|---|
-| `logix/type` | the types in the table above; an AOI takes structures and arrays only as `VAR_IN_OUT` |
+| `logix/type` | the types in the table above; an AOI takes structures, arrays and another AOI's instance only as `VAR_IN_OUT` |
 | `logix/fb` | no `TP`, `CTD`, `CTUD`, `R_TRIG`/`F_TRIG` instances (IEC and Logix semantics differ) |
 | `logix/fb-pin` | timers bind `PT` (TONR also `Reset`), counters `PV` and `R`; the rung's power drives `IN`; in an ST call to a user block each input is a tag, a member or element of one, or a literal (`p(x := a / b)` does not build on Logix; compute it into a tag first) |
+| `logix/fb-no-output` | a rung must not end on a call of a user block with no `VAR_OUTPUT` (the Logix build wants an output instruction at the right rail); give the block a `VAR_OUTPUT`, which can stay unwired, or put a coil after the call |
+| `logix/fbd` | an FBD construct a Logix FBD routine has a form for (no output binding or `ENO`, an instance called once, a block Logix FBD has), and a drawing the writer can give back (`@logix-merged`, `@own-boxes`) |
 | `logix/function-block` | user FUNCTIONs have no Logix form (inline them); an AOI cannot reach a controller tag |
 | `logix/var-section` | a program takes no parameters: only `VAR` and `VAR_EXTERNAL` |
 | `logix/time` | `TIME` only where it feeds a preset |
@@ -174,7 +182,8 @@ message:
 | `logix/block-position` | a `TOF` or `CTU` sits on the rung itself, not inside a branch |
 | `logix/array-shape` | arrays start at 0, are one-dimensional; BOOL arrays are a multiple of 32 |
 | `logix/array-init` | no array initializers |
-| `logix/init` | an initial value is a literal the tag can carry |
+| `logix/init` | an initial value is a literal the tag can carry; an instance's initializer names the block's inputs and outputs, each with a literal of its type |
+| `logix/global-instance` | a global `READ`/`WRITE` instance: a message is a tag of the program that sends it |
 | `logix/name` | at most 40 characters, no consecutive or trailing underscores |
 | `logix/fn` | function contacts are the compares |
 | `logix/operand` | a compare operand is a reference, a literal, or an expression `CMP` can spell |
@@ -183,8 +192,45 @@ message:
 | `logix/st` | no `RETURN`, `CONTINUE`, `STRING`, `MIN`/`MAX`/`LIMIT`/`SEL`/`MUX`, `ATAN2`, user calls |
 | `logix/data-op` | an assignment Logix has a data instruction or a `CPT` for |
 | `logix/conversion` | a conversion the controller would compute differently: REAL to an integer inside an expression or into a tag of another type (as the whole right-hand side into a tag of its own type it is written as a store), an integer `/` whose quotient meets a REAL, in ST or on a rung (`r := a / 2`, `a / 2 > x` with `x` REAL, `{ r := a / 2 }`, `GT(a / 2, x)`: the controller divides in REAL, 3.5 where nautilus gives 3; compute it into a DINT tag first), unsigned, bit-string, `LINT`, `LTIME` and `STRING` conversions, a BOOL or `LREAL` conversion inside an expression, an integer *expression* converted to REAL |
-| `logix/io-module` | an alias of a rack point whose module the hardware configuration has (`naut logix write` and deploy only; see [I/O](#io-tag-aliases)) |
+| `logix/io-module` | an alias of a rack point whose module the hardware configuration has (`naut check --target logix`, `naut logix write` and deploy; see [I/O](#io-tag-aliases)) |
+| `logix/alias-shared` | one tag on a rack output point: two aliases of it would both drive the output |
 | `logix/hardware` | a hardware configuration whose `Local` module is the target's processor at its revision (`naut logix write` and deploy only) |
+
+Every rule above is an error: the writer cannot write what it reports,
+so nothing switches one off. The target also warns, where it writes the
+program but not as nautilus runs it:
+
+| Warning | What it says |
+|---|---|
+| `logix/pair-state` | `TAKEOVER_SCAN`, `HOT_TAKEOVER`, `PEER_READY`, `TAKEOVERS` and `TAKEOVER_HOLD` read a nautilus pair, and are constants (`FALSE`, `0`) on Logix, so logic gated on them never runs there |
+| `logix/local-module` | the writer does not know the processor's own Local module, and writes the 1756-L85E's with only the catalog number changed (`naut logix write`, deploy, serve) |
+| `logix/restart` | a memory member nautilus starts over on a restart keeps its value across a power cycle on Logix, as every Logix tag does (`naut check`) |
+| `logix/downloads-no-agent` | `downloads: allowed` with no `target.logix.agent`: a download confirmed by flags goes to whichever logixd `--agent` or `NAUTILUS_LOGIXD_URL` names (`naut check`) |
+| `logix/downloads-no-serial` | `downloads: allowed` with no `target.logix.serial`: any controller with the right name at that path takes the download (`naut check`) |
+| `logix/alias-shared-input` | two tags alias one rack input point: Logix allows it, and the program reads one signal under two names (`naut check --target logix`, `naut logix write`, deploy) |
+
+Each is printed with its rule, and switched off like a structure warning.
+In one POU, with an `@allow` pragma in its header, the reason after the
+colon:
+
+```iecst
+PROGRAM Line_Logic
+(* @allow logix/pair-state: the pair runs on the nautilus side only *)
+```
+
+For the whole project, in `nautilus.yaml` (the two that are about the
+project, not one program, are switched off only here):
+
+```yaml
+check:
+  disable: [logix/local-module, logix/restart, logix/downloads-no-serial]
+```
+
+That holds wherever the warning is printed: `naut check`, the editor,
+`naut logix write`, deploy and serve. A pragma or a `check.disable` entry
+that names an error rule, or no rule, switches nothing off, and `naut
+check` says so. A deploy's own confirmation (that a download stops the
+controller) is no warning, and nothing switches it off.
 
 ## Vendor idioms: `dialect: logix`
 
@@ -248,8 +294,8 @@ changing it in Logix Designer and exporting over the file.
 
 An alias of a rack point needs its module in the configuration, and
 `naut logix write` and `naut logix deploy` check that before anything
-reaches Logix Designer (`logix/io-module`; `naut check` does not read the
-hardware configuration): `Local:1:I.Data.3` needs a module in slot 1 of the
+reaches Logix Designer, and so does `naut check --target logix`, with the
+same rule (`logix/io-module`): `Local:1:I.Data.3` needs a module in slot 1 of the
 controller's chassis, `Remote1:1:I.Data.0` one in slot 1 under the
 adapter `Remote1`, `Drive1:I.Speed` a module named `Drive1`. The error
 names the alias, the module it needs and the modules the configuration
@@ -285,6 +331,11 @@ in like any other: the tag takes its target's type, whether the target is
 a tag, a member of a UDT or Add-On Instruction instance, an array element,
 a bit (`Status.5`) or a rack point's bit (`Local:1:I.Data.3`). An alias the
 import cannot type, such as one of a whole rack word, is refused by name.
+Every other input starts at the export's value, or at its type's zero
+when the export has none, so `naut run` runs the imported project with
+no driver. An alias gets no start value: it is the I/O point, and a start
+would hide a missing I/O driver. A rung that reads one faults until a
+driver delivers it, and the import's notes list those tags.
 An export with I/O modules also gives the project its hardware
 configuration: `hardware.L5X`, holding the export's `<Modules>` section
 unchanged, and `hardware: hardware.L5X` in the manifest, so the write-back
@@ -300,6 +351,98 @@ index (`Ts[3].PRE`) gets `Ts_3_PRE`; one at a computed index is refused by
 name. A rung with no nautilus form is kept
 as a comment and reported, never guessed at. `--comm-path` and `--host`
 fill in how to reach the controller.
+
+An FBD routine comes in as an FBD program (`.fbd`). Each sheet is a
+`NETWORK` titled with the sheet's description. Each block is spelled the
+IEC way: BAND, BOR, BXOR and BNOT as AND, OR, XOR and NOT, SETD as SR, RESD
+as RS, OSRI as R_TRIG, and TONR as TON, or as the dialect's TONR when its
+Reset is wired. A block with no state of its own is a wire named for its
+backing tag (`GT_01 = GT(Level, LevelHi)`); one with state, like an Add-On
+Instruction call, is an instance named for its backing tag. An OCon/ICon
+pair is a wire read in a later network. A pin no wire feeds keeps the
+backing tag's stored value. A function takes it as a literal. An instance
+starts at it: a stored setting (an Add-On Instruction's configuration, a
+TONR's PRE, a latch that is set) becomes the declaration's structured
+initializer, `StartDelay : TON := (PT := T#5S);`, and the call leaves the
+pin out, so the instance keeps it as Logix does.
+An Add-On Instruction's output starts at its stored value only where
+that value is state: an output its logic writes on every run before
+reading it (a clock's date, an `OTE`), in a routine that runs every scan
+with no feedback wire reading it, is a snapshot of the day the project
+was saved, and is left out. A latch, a write under a condition, or an
+output the import cannot judge keeps its stored value.
+Elements that data flow leaves free run left to right, as Logix runs them.
+The routine keeps Studio's drawing: a `(* @layout relative` block puts
+every element at its sheet's coordinates, so the FBD editor shows each
+sheet as Studio users know it, and the writer gives the positions back.
+The editor draws one box per tag in a network, so where Studio reads a
+tag through two IRefs in one network, the first one's position is the
+chip's and the other read is drawn from it. A read of a tag that the same
+network also writes is drawn on the coil's own wire, with no box at all.
+The file keeps each of those boxes in a `(* @own-boxes … *)` comment, by
+where it is read and at Studio's position, and the writer draws it again,
+so the routine still writes back as Studio had it (see the
+[FBD language page](/languages/function-block/)).
+What the import cannot keep that way it reports (`layout-merged`), and
+the file carries a `(* @logix-merged … *)` line saying so: two ORefs of
+one tag in a network, an IRef Studio left unwired, or a read whose place
+the import cannot find. `naut check --target logix` and the writer refuse
+such a routine by name and say which box would be lost. The logic is not
+in question. To write it with nautilus's drawing anyway, delete the
+`@logix-merged` line, an explicit edit you can see in review. A tag
+written through two ORefs is the exception: the program writes it in two
+statements, which a Logix FBD routine cannot hold, so that routine is
+refused either way. A write is also refused when an `@own-boxes` line
+names a place nothing reads any more, or is not one `r:<place> x,y`
+entry, or names a place twice.
+When one Studio IRef is both a chip and a kept box (it also feeds a read
+drawn on a coil's wire), dragging the chip moves the chip only: the
+written routine then has two IRefs, the chip's where you dragged it and
+the kept box at Studio's place. That is your edit, not one the writer
+makes.
+A main routine that only calls each of the program's other routines once
+(JSRs and nothing else) is not a file: its calls, left to right, become
+the order of the program's tasks. A sheet with something that
+has no nautilus form is kept as a comment and reported. Logix reads an FBD
+routine's input references once, when the routine starts. So where a
+routine reads a tag it wrote on an earlier sheet, a nautilus run sees this
+scan's value and Logix sees last scan's; the import counts those reads per
+routine. Two more differences only a nautilus run of an imported routine
+sees: OSRI does not fire on the first scan in Logix (R_TRIG does when its
+input is already set), and a REAL result stored in a DINT wraps in Logix
+where nautilus faults.
+
+The writer turns an FBD program back into a Logix FBD routine, block for
+block: each network a sheet, each function a block on its wire's backing
+tag (a new one gets a name like `BAND_01`), each instance a block or an
+Add-On Instruction on its tag, a wire read in a later network an OCon/ICon
+pair, a NOT on a line a BNOT, and positions from the layout block (an
+element with none is placed by its column). A conversion goes away where
+Logix converts at the pin itself: a number into a compare or math input,
+a REAL into an integer tag, a timer preset. An instance's initializer
+and a function's stored value go into the backing tag's data, never onto
+the pin as a literal, which would override a tuned value every scan. The
+literals Studio drew as literal input references are listed in a
+`(* @literal-refs *)` comment after `END_FBD`, writer metadata the
+compiler and the runtime skip, as the editor's `@layout` is: a listed
+literal is written as that IRef, any other is the stored value. Moving a
+chip or laying the diagram out again never changes which is which;
+renaming or deleting the block it feeds carries the list along. A routine
+imported before the list existed keeps the IRefs it was drawn with: its
+first edit writes the list from them. On
+a running controller, a routine edit never writes a block's data: a
+setting the source changed is refused, naming the controller's value and
+the project's, and so is a block the edit adds, whose backing tag would
+be a new tag (see `--online` [below](#the-loop)). `naut check --target logix` runs the same rules,
+and refuses by name what Logix FBD computes another way or has no form
+for: a block it has none of (LIMIT, ABS, TOF), an integer into a compare
+or math block (Logix computes those in REAL: write `DINT_TO_REAL(x)`, and
+`7.0` rather than `7` where every operand is a number), a TIME or BOOL
+into one, two conversions in a row or a conversion read through a
+connector, an output binding (`Q => x`), EN or ENO, an instance called
+twice, a tag two statements write. An Add-On Instruction instance's
+initializer is its tag's data, as in ladder and ST (see the table above);
+a running controller's existing tag keeps its values.
 
 To check what came in, write it back and compare the logic with the
 export:
@@ -332,8 +475,9 @@ reported, because the write cannot create it.
 On the public yardstick, `examples/batch-skid/line/Line.L5X`, the
 comparison finds no differences.
 
-On a corpus of 52 real production exports, 98.3% of rungs import, 83% of
-ladder routines import whole, and most complete routines write back
+On a private corpus of 52 real production exports (a measurement we cannot
+publish the inputs of), 98.3% of rungs import, 83% of ladder routines import
+whole, and most complete routines write back
 identically or equivalently. `COP` and `CPS` import when they copy like
 for like (a whole array or structure, or a slice at constant indexes) and
 write back as the instruction they were. An `MSG` of type CIP Data Table
@@ -350,8 +494,10 @@ naut check                    # the target's rules, plus everything else
 naut test                     # scenarios on the nautilus runtime, virtual time
 naut logix deploy             # write, import and build through logixd
 naut logix deploy --online    # ...and online-edit the running program
-naut logix deploy --download --yes --program-mode
-                              # ...or download: stops the controller
+naut logix deploy --download  # ...the download's plan: nothing sent
+naut logix deploy --download --yes --program-mode --confirm <controller> --plan <token>
+                              # ...and download it: stops the controller
+                              #    (needs target.logix.downloads: allowed)
 naut test --target logix      # the same scenarios on the controller, real time
 naut logix serve --project .  # live values, set-value, online edit and download in VS Code
 ```
@@ -363,11 +509,301 @@ and build it, and then:
   take the change as an online edit or needs a download;
 - with `--online`, replaces the routine's rungs in the running program and
   finalizes them, leaving the controller in its mode. It is refused when
-  the tag set changed, because an online edit cannot create tags;
-- with `--download --yes`, downloads the project. **That stops the
-  controller.** The controller must be in Program mode already, or pass
-  `--program-mode`. Tag values are kept (below); `--reset-values` starts
-  every tag at the project's value instead.
+  the tag set changed, because an online edit cannot create tags; an
+  alias moved to another target (`alias:` in `nautilus.yaml`) counts, as
+  Studio cannot change an alias online either. It never
+  writes a value: what it sends names the tags without their initial
+  values, so every tag keeps the value the controller holds. So it is
+  also refused when a value the program decides differs from the
+  controller's: a ladder timer's or counter's literal preset
+  (`PT := T#5S`, `PV := 3`) or a READ/WRITE's message parameters, which
+  live in the tag, not in the rung, and a literal preset inside a ladder
+  function block (an Add-On Instruction's definition, which no online
+  edit changes). That includes a preset an operator
+  tuned from an HMI: the refusal names both values, and you either put
+  the controller's value in the source or download. (A preset in ST, or
+  one from a variable, is in the logic and goes online as usual.)
+  An FBD program goes as an online import of its routine
+  (`target.logix` names the `program:` and `routine:`). Beyond the above,
+  it is refused, with nothing sent, when the program is an import that
+  did not carry every sheet (its header says NOT deployable: the edit
+  would delete the sheets kept as comments); when a name the import gave
+  a program tag (`MainProgram_PumpOff`) is not exactly one tag on the
+  controller (the controller's own tag list decides, so it goes back as
+  program tag `PumpOff`); when it names a tag the controller does not
+  have in that scope and type, a block the edit adds included, or an
+  alias tag; when it names a controller tag its program also has as a
+  tag of its own (Logix would bind the program's); when a block it adds
+  would use the backing tag of a block in another routine; when it draws
+  nothing; and when a stored setting the source states
+  (`t : TON := (PT := T#2S)`, an Add-On Instruction instance's
+  initializer, or a literal on a call's pin: `t(IN := x, PT := T#2S)`,
+  `ADD(a, 5.0)`) differs from the controller's. A setting on a pin a wire
+  drives is the wire's, not a setting. After the import the routine is
+  read back and compared sheet by sheet. A refusal a download would
+  clear says so: `--download` (below) takes an FBD program too.
+  Before the import, the edit warns of each timer it wires back in whose
+  tag says it was timing when last scanned (`TT` set): on its first scan
+  the timer adds all the time since then to `ACC`, so it may be done at
+  once and fire what it drives.
+- with `--download` alone, prints the download's **plan** and sends
+  nothing (below);
+- with `--download --yes --confirm <controller>`, downloads the project,
+  if the manifest allows a download confirmed by flags (below). **That
+  stops the controller.** The controller must be in Program mode already,
+  or pass `--program-mode`. Tag values are kept (below); `--reset-values`
+  starts every tag at the project's value instead.
+
+### The download's plan and confirmation
+
+A download stops the controller, so it is never one flag away.
+`naut logix deploy --download` without `--yes` builds the project,
+uploads what the controller runs, and prints what the download would do:
+
+```text
+DOWNLOAD to DemoLine at AB_ETH-1\192.0.2.21 (plan 2ba33c647617e1b0)
+  controller: DemoLine, 5069-L310ER rev 38.11, serial 16#0012_3456
+  project:    DemoLine, 5069-L310ER rev 38.11
+  mode: Run now → Program for the download → it STAYS in Program mode afterwards
+  THE CONTROLLER STOPS: the logic stops scanning and every output goes to the state its module's configuration gives Program mode
+  I/O modules: none besides the controller's own
+  tag values: 1 kept from the controller
+  logic: 78 difference(s) from what the controller runs
+  downloads confirmed by flags: refused (target.logix.downloads)
+  checked again when the download starts, not after its build: an online edit made on the controller in that minute or so is replaced by the download
+```
+
+It ends with the command that downloads exactly that plan:
+`naut logix deploy --download --yes --program-mode --confirm DemoLine --plan
+2ba33c647617e1b0`. `--confirm` is the controller's name as you type it;
+`--plan` is the plan's token. The download uploads the controller again
+and refuses, with nothing sent, when the controller no longer matches the
+plan: its logic, I/O modules, tag set (names and types) or identity
+changed, or the project (its source or `nautilus.yaml`), the options
+(`--run-after` included) or whether the controller is running did. Tag
+values are not in the token: they move every scan on a controller in
+Run, and the plan stays good while they do. Nor is where a rung sits in
+the controller's export: blank lines or a longer description leave the
+plan alone, while a changed data type or Add-On Instruction definition
+does not.
+
+The controller is checked against the plan when the download starts,
+and its mode once more after the build, just before anything changes it:
+a controller that stopped or started since its plan is refused with
+nothing sent. Its logic is not read again after the build, so an online
+edit someone makes on it in that minute or so is replaced by the
+download; the plan says so.
+
+Before anything is sent, a download is also refused when:
+
+- the controller holds a project with another name than
+  `target.logix.controller`, or is another processor type than the
+  project's;
+- it would remove an I/O module the controller has, because the project's
+  `target.logix.hardware` does not list it (pass `--remove-modules` when
+  you mean it). Every module is named in the plan: its outputs go to the
+  Program-mode state its configuration gives;
+- `target.logix.serial` pins the controller's serial number and the one
+  at the comm path is another unit, or its serial cannot be read.
+  A path that ends at the controller's address (a CompactLogix 5380, an
+  Echo emulator) is read with ListIdentity. A path through a bridge
+  (`AB_ETH-1\10.0.0.5\Backplane\2`, hops `Backplane\<slot>` and
+  `A\<address>`) is read from the controller at its end, through the
+  bridge; that needs a `logixd` with `POST /v1/route-identity` and, when
+  the agent has a `LOGIXD_COMM_ALLOW`, the whole path in it. (Proven on
+  an Echo controller's own backplane slot so far; a separate bridge module
+  and `A\<address>` hops are not yet proven on hardware);
+- the confirmation is not the controller's name, or there is none: a
+  download confirmed by flags always needs it (in the editor, where you
+  type the name, a controller already stopped needs none).
+
+### Downloads confirmed by flags
+
+`--yes --confirm <controller>` is a download confirmed by flags: a
+script, a pipeline or a recalled shell command can type it, and nobody
+has to read the plan first. So it goes only to a controller whose
+project allows it, in a line someone reviews:
+
+```yaml
+target:
+  logix:
+    controller: DemoLine
+    comm-path: AB_ETH-1\10.0.0.5\Backplane\0
+    downloads: allowed          # default: refused
+audit:
+  path: /var/lib/nautilus/line-audit   # where its audit entries go
+```
+
+Without it (or with `downloads: refused`), the download prints its plan
+and is refused, with nothing sent and exit status 4. Allowed changes
+nothing else: the name is still needed, and every check above still
+applies. A `--comm-path` that is not `target.logix.comm-path` is refused
+too, also with exit status 4, because the opt-in covers the controller
+the manifest names and no other. The same goes for the logixd: when the
+manifest sets `target.logix.agent`, a download confirmed by flags goes
+through that logixd only, and an `--agent` or `$NAUTILUS_LOGIXD_URL`
+naming another is refused with exit status 4. Two identical skids can have
+the same controller name and private address behind two sites' logixds;
+the manifest's agent decides which one is downloaded to. After the build
+and every check, right before the controller is changed, the download
+prints
+
+```text
+DOWNLOAD CONFIRMED BY FLAGS of DemoLine at AB_ETH-1\10.0.0.5\Backplane\0 via http://10.0.0.20:8188 (target.logix.downloads: allowed)
+```
+
+and the plan always says which way the setting is. `naut check` refuses
+any other value.
+
+`naut logix download <project.ACD>` reads the same opt-in from
+`--project <dir>`: the manifest must name the controller and its comm
+path and say `downloads: allowed`. Without `--comm-path` it downloads to
+the manifest's path, through the manifest's logixd by default, and, with
+`target.logix.serial` set, it reads the controller's serial first and
+refuses another unit or a serial it cannot read (exit status 1).
+
+#### Its audit entry
+
+A download confirmed by flags leaves an entry in the project's audit
+journal, the same chained files `naut run` writes and `naut audit verify`
+checks. The command writes it itself, so it needs no runtime: a pipeline
+or a workstation is enough. The journal is the manifest's `audit.path`,
+and a relative path is the working directory's, as it is for `naut run`.
+Set an absolute path that outlives the run, never one inside a pipeline's
+checkout, which is thrown away.
+
+- With no `audit.path`, or a journal it cannot open (not writable, or held
+  by a `naut run` in the same place), the download is refused with nothing
+  sent, exit status 4.
+- Right before anything changes the controller, the command writes a
+  `logix.download` entry whose result is `unknown`. It is on disk before the
+  controller is changed, and a journal that will not take it refuses the
+  download with nothing sent. The loud line ends with
+  `; audit entry <id> -> <journal directory>`.
+- When the download ends, a `logix.download.resolved` entry names that
+  entry (`detail.resolves`) and says how it ended: `verified` (`naut logix
+  deploy`), `downloaded, not verified` (`naut logix download`, which does
+  not read the controller back), `refused` (the SDK refused it before it
+  began) or `outcome unknown` (it may have changed the controller). An
+  intent that no entry resolves is a command killed while the download
+  ran: its outcome is unknown, and the controller should be checked first.
+- A download a check refuses before anything is sent leaves one
+  `logix.download` entry, result `refused`, with the reason.
+
+Each entry names the controller, its comm path, its serial when it was
+read, the plan token (`plan`, the one confirmed with `--plan`, and
+`planNow`, this run's), the options, the logixd's URL and the command.
+Who ran it is `os:<user>`, plus the pipeline's own variables
+(`detail.pipeline`) under GitHub Actions, GitLab CI, Jenkins or Azure
+Pipelines. Both are what the machine says, and `detail.identity` says so:
+`self-asserted`. The logixd token is never in an entry, nor a password in
+a logixd URL.
+
+The command opens the journal for each entry and closes it straight
+after, so a `naut run` on the same `audit.path` can start while a download
+runs. The journal's directory and files are created readable by their
+owner only. Create the directory as the user `naut run` runs as, or give
+both users access, so that a pipeline's first download does not lock out
+the controller's own journal.
+
+A download from the editor (`naut logix serve`), where you type the
+controller's name, does not read the setting. The opt-in guards against a
+download made by accident, not against one made on purpose: anyone who can
+reach a running `naut logix serve` can also script its plan-and-download
+requests (#1795).
+
+A download from the editor still leaves the same pair of entries when the
+manifest sets `audit.path` (new in v0.24): without one it records nothing
+and goes as before. Its `command` is `naut logix serve (editor download)`,
+and besides the OS user serve runs as, each entry names the request's
+caller (`detail.caller`, the principal the auth: block resolves for the
+credential it presented: `anonymous`, `token`, `token:<name>` for a
+service token, `user:<name>` or `oidc:<name>`) and address
+(`detail.from`). Its source is `ide`.
+`detail.confirmedIn` says the name was typed in the editor, as the request
+says: nothing on the wire proves a person typed it. A journal the manifest
+names that serve cannot open refuses the download, nothing sent, and the
+editor's progress shows `audit entry <id> -> <journal directory>` before
+anything is sent.
+
+The editor's second confirmation, which puts the controller back in Run
+after a verified download (`POST /api/logix/run`), leaves the `logix.mode`
+pair `naut logix mode` writes, with the same caller fields and source
+`ide`: `mode changed`, `refused` (still in its mode before) or `outcome
+unknown` (#1837, new in v0.24).
+
+**Breaking (#1758):** a scripted `naut logix deploy --download --yes` or
+`naut logix download` that ran before is now refused until its project
+says `target.logix.downloads: allowed`. A download confirmed by flags
+also needs `--confirm` now, even for a controller already in Program mode,
+and, when the manifest sets `target.logix.agent`, goes through that logixd
+only: an `--agent` or `$NAUTILUS_LOGIXD_URL` naming another is refused.
+It also needs `audit.path` in the manifest, where it records its audit
+entry (#1784).
+
+`--program-mode` puts the controller in Program mode as a step of its
+own, and reads the mode back. A controller that stays in Run (its
+keyswitch in RUN) is refused, nothing downloaded and still running. The
+controller stays in Program mode after the download; `--run-after` puts
+it back in Run once the download is verified, and only if it was in Run
+before. It reads the mode back: a controller still in Program after it
+is reported as stopped, never as back in Run. Without `--plan`, `--yes`
+downloads on the plan the same run makes and prints. A build (`naut logix deploy` with no flag) prints the same plan,
+with any refusal in it.
+
+**Edits since the upload.** With `target.logix.host` set (the address
+`naut logix serve` reads live values at), a download reads the
+controller's change counters before its upload and again just before it
+changes the controller: an online edit or a download made in between
+refuses it, nothing sent, since the download would replace that change.
+The counters count only when the controller answering at the host has the
+vendor and serial of the controller the comm path reaches (read through a
+bridge too, as for `target.logix.serial` above), and every counter
+answers. Otherwise the plan says
+`NOT CHECKED for edits since the upload`, and why, before you type the
+name. A plan that said they are checked never confirms a download that
+cannot read them.
+
+**An FBD program's download** is built on the controller's own project:
+its upload is copied at download time, the routine imported into the copy
+(an overwrite import), and the copy built and downloaded, through the same
+plan, confirmation and verify. Every tag value is kept as of the upload,
+except the stored settings the source states (`t : TON := (PT := T#5S)`,
+a literal on a block's pin), which the plan lists one by one; the I/O
+configuration never changes. The import would reset every tag it names,
+its external access and description too, so each one carries the
+upload's own tag, whole, with only those settings changed. The plan's
+token covers each of those settings with the controller's value of it: a
+setting an HMI writes between the plan and the download makes the plan
+stale. Before anything is sent, the built copy is read back and
+compared with the upload, and the download is refused, every difference
+listed by name, on any change the plan does not list: logic outside the
+routine, a tag's data beyond the planned settings (an integer must match
+exactly), a tag's attributes, description or comments, a new tag's
+value that does not read back, a data type, Add-On Instruction or
+module. After the download, the verify checks the settings too. It is
+also refused, nothing sent, for a controller with no project to build on,
+`--reset-values` (the values come from the upload), a program the
+controller does not have, a tag the routine retypes or names as an alias,
+an Add-On Instruction or data type the controller lacks or defines
+otherwise, a new tag of a type whose data is not measured yet (state no
+value for it, or create it on the controller first), and a setting whose
+place in the tag's packed data is not known (a `BOOL` pin's, an Add-On
+Instruction's parameter: keep the controller's value in the source).
+
+`naut logix download <project.ACD>`, which sends a Logix Designer project
+as it is, needs `--yes --confirm <controller>` too, and
+`--project <dir>`: a project whose `target.logix` names the controller
+(`controller:` is the ACD's name, `comm-path:` is where it goes; a
+`--comm-path` is refused when it is not the target's) and says
+`downloads: allowed`. Without one it is refused, nothing sent, exit
+status 4. The name is checked against the controller (uploaded first) and
+the project before anything is sent, and a project for another controller
+or processor is refused.
+A download call that fails is **OUTCOME UNKNOWN**: the controller may hold
+part of the project and be stopped in Program mode, so check what it runs
+before anything else. Only the SDK's refusal of a plain download to a
+controller in Run (no `--program-mode`) changed nothing.
 
 Every path ends by uploading the controller's program again and comparing
 its logic with what was sent (`naut logix drift --logic`). `--keep DIR`
@@ -386,6 +822,7 @@ changed survive. Tag by tag:
 | on both sides, same name and scope (controller, or the same program), same type and dimensions | **the controller's value** |
 | a structure (UDT) or Add-On Instruction instance whose type is defined the same on both sides | **the controller's value**, every member |
 | a `TIMER` or `COUNTER` | the controller's accumulator and status bits; **the preset is the project's**, because a literal `PT := T#30S` is code and a changed one must take effect |
+| an Add-On Instruction instance whose block body has a timer or counter with a changed literal preset (`t1:TON(PT := T#5S)` → `T#2S`) | **the controller's parameters**; its locals (timers, counters, the rest) **start at the new definition**, reported (`MainProgram.dly: parameters kept, locals start at the new definition (Delay's local t1.PRE 5000 → 2000)`). The controller exports an instance's locals only in a packed form, so the new preset cannot be put in alone. The block's inputs are rewritten by its call every scan anyway, so what this keeps is mostly its outputs |
 | type, dimensions or the type's definition changed | the project's initial value, reported (`SpareSP: DINT → REAL`) |
 | a constant in the project | the project's value |
 | only in the project | the project's initial value, reported as new |
@@ -403,7 +840,18 @@ project's value must win. A ladder timer becoming an ST one changes its
 type (`TIMER` → `FBD_TIMER`), so it starts fresh.
 
 `naut logix mode [--yes run|program] <project-dir>` reads or changes the
-controller's mode. `naut logix write program.ld` writes the L5X without
+controller's mode. With a project directory whose manifest sets
+`audit.path`, a change leaves a `logix.mode` entry (result `unknown`)
+before the controller is asked, then a `logix.mode.resolved` entry:
+`mode changed`, `refused` (the SDK said no and the controller is still in
+its mode before) or `outcome unknown` (#1795, new in v0.24). Each names
+the controller, its comm path, the mode before and the mode asked for. A
+command that fails before the intent (the agent cannot be reached, say)
+leaves one `logix.mode` entry, result `refused`. A journal it cannot write
+refuses the change, nothing sent. A relative `audit.path` is the working
+directory's, not the project directory's, as for `naut run`. Without
+`audit.path`, or with `--comm-path`, nothing is recorded. Reading the mode
+records nothing. `naut logix write program.ld` writes the L5X without
 logixd, for inspection: for a project's task program it is what deploy
 would send, and its flags override the manifest.
 
@@ -434,14 +882,27 @@ palette:
   mode. It sends the open buffer, unsaved edits included. The first edit
   after the server starts opens an online session (upload, open, go
   online: about a minute); every edit after that is a rung import and a
-  verification, about two seconds. **nautilus: Download Program to
+  verification, about two seconds. The presets and message parameters
+  it compares are the controller's as of that upload. It reads the
+  controller again (about a minute) before refusing an edit over one, and
+  before comparing a preset that logic on the controller sets with a
+  MOVE (a preset from a variable, which an earlier edit may have added or
+  removed); a plain edit stays at about two seconds. Each edit reads
+  `nautilus.yaml` again: after a change there (an alias moved, a tag
+  retyped), the session opens again with it. A preset changed
+  from an HMI during the session is seen when the session reads the
+  controller again. **nautilus: Download Program to
   Controller** does the same thing on a Logix server.
 - **nautilus: Download Project to Logix Controller** (in the title bar's
-  `…` menu). The same as `naut logix deploy --download --yes`. A modal
-  says first that the download **stops the controller**, that tag values
-  are kept (the rule above) and that it leaves the controller in Program
-  mode; choose **Download** if it is in Program mode already, or **Switch
-  to Program Mode and Download**. The setting
+  `…` menu). The same as `naut logix deploy --download`, plan first. A
+  modal says the download **stops the controller**, that tag values are
+  kept (the rule above) and that it leaves the controller in Program
+  mode; **Show the Plan…** builds the project and opens the plan (above)
+  beside the editor, with nothing sent. A plan the server refuses stops
+  there. Otherwise you type the controller's name to go ahead (Esc
+  cancels); a controller in Run is switched to Program mode first. After
+  a verified download of a controller that was in Run, a second modal
+  offers **Put Controller in Run**. The setting
   `nautilus.logix.resetValuesOnDownload` makes the download start every
   tag at the project's value, as `--reset-values` does, and the modal says
   so. The summary says how many values were kept and which tags were
@@ -450,9 +911,10 @@ palette:
   download is verified; the server then opens the online session again
   (about a minute, in the output channel), so the next online edit is
   warm. An edit pushed meanwhile waits for that session and says so.
-  A plain **Download** with the controller in Run is refused: the
-  message says so, the SDK's own text is in the output channel, and the
-  notification offers **Switch to Program Mode and Download**.
+  A download that finds the controller is not as its plan said (its
+  mode, logic or tags changed since) is refused with nothing sent, and
+  the notification offers **Show a New Plan…**: the plan is made again
+  and you confirm what it says. The old plan is never resent.
 
 Both show the deploy's progress in a notification and in the **nautilus
 Logix** output channel as it happens, and end with what happened: verified
@@ -461,6 +923,26 @@ waited (an online session opening included). A refusal is shown as the server wo
 A change an online edit cannot carry (new tags, a routine the controller
 does not have) offers **Download Project…**.
 
+Closing the tab, or losing the connection, does not stop a deploy that
+has begun to write to the controller: the download or the online import,
+and the verify after it, run to their end (only the server's 15-minute
+limit stops them), and the journal records how it really ended. Before
+that first write, closing the tab stops the deploy and nothing changes.
+When nautilus itself stops (Ctrl-C on `naut logix deploy`, a killed
+`naut logix serve`), `logixd` still runs a write it has started to its
+end, but nothing verifies or journals it: check the controller as above.
+A deploy that fails after the write began (that limit, an agent that
+stopped answering, a verify that could not read the controller or found
+it different) is answered **OUTCOME UNKNOWN**: the controller may hold
+the new program. Check what it runs before anything else: `naut logix
+deploy` without `--online` or `--download` compares it with the project
+and changes nothing. The next online edit opens its session again and
+reads the controller first. A deploy that verified but could not read the
+controller's mode after the write is still a success, with a warning
+(`modeWarning` on the `done` line, `warning` on the journal entry):
+check whether the controller is in Run, above all after **Switch to
+Program Mode and Download**.
+
 Live values keep streaming through both: they are polled over
 EtherNet/IP, separately from the deploy. If nothing answers at
 `nautilus.runtimeUrl`, the commands offer to start `naut logix serve
@@ -468,11 +950,19 @@ EtherNet/IP, separately from the deploy. If nothing answers at
 `target.logix.agent`) and `NAUTILUS_LOGIXD_TOKEN`, as the CLI does.
 
 The server answers these commands on `POST /api/logix/deploy`:
-`{"mode": "online" | "download", "source", "baseHash", "programMode",
-"resetValues", "yes"}`; a download's `done` event carries `valuesKept`
-and the `resets`. The answer is a stream of JSON lines (`progress` events, then
-`done` or `error`). A download is refused unless the body says
-`"yes": true`, and only one deploy runs at a time. The server needs
+`{"mode": "online" | "plan" | "download", "source", "baseHash",
+"programMode", "resetValues", "removeModules", "confirm", "plan"}`. A
+`plan` answers with a `done` event carrying the `plan` (its `token`,
+the controller, the mode, the modules, `refused`), its `lines` and the
+name to `confirm`, and sends nothing. A `download` must carry `confirm`
+(the controller's name as typed) and `plan` (the token reviewed); an
+older extension's `"yes": true` alone is refused, saying to update the
+extension. A download's `done` event carries `valuesKept` and the
+`resets`. `POST /api/logix/run` puts the controller back in Run, only
+right after a verified download that found it in Run. The answer is a stream of JSON lines (`progress` events, then
+`done` or `error`; an `error` with `"outcome": "unknown"` failed after
+the write to the controller began, and is journalled `unknown`). Only
+one deploy runs at a time. The server needs
 `--project`; without it, it serves live values only.
 
 ## What it does not do yet
@@ -490,8 +980,9 @@ and the `resets`. The answer is a stream of JSON lines (`progress` events, then
   and `naut logix deploy` say so, and Logix Designer will likely refuse
   the project, unless the project has a hardware configuration
   (`target.logix.hardware`), whose own `Local` module is used instead.
-- **One task, one program.** Multi-task projects, FBD and SFC are not in
-  the subset.
+- **One task, one program.** Multi-task projects and SFC are not in the
+  subset; an FBD program goes routine by routine, into the controller's own
+  project.
 - **Not everything IEC 61131-3 has.** No `STRING`, unsigned, bit-string,
   `LINT` or `LTIME` types; no `TP`, `CTD`, `CTUD` or edge-trigger
   instances; no `MIN`, `MAX`, `LIMIT`, `SEL`, `MUX` or `ATAN2` in ST; no

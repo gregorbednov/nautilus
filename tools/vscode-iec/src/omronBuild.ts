@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { cliCommand, cliExecOptions } from "./cli";
+import { errorAwareChannel, showError } from "./errorPopup";
 
 const execCLI = promisify(execFile);
 
@@ -284,11 +285,11 @@ function reportCJ1Error(output: vscode.OutputChannel, error: unknown): void {
   const message = failure?.stderr?.trim() || (error instanceof Error ? error.message : String(error));
   output.show(true);
   output.appendLine(message);
-  void vscode.window.showErrorMessage(message);
+  void showError(message);
 }
 
 export function registerCJ1Build(currentEndpoint: () => string | undefined): vscode.Disposable {
-  const output = vscode.window.createOutputChannel("Nautilus CJ1");
+  const output = errorAwareChannel("Nautilus CJ1");
   const command = vscode.commands.registerCommand("nautilus.omron.buildProject", async () => {
     const root = await pickCJ1Folder();
     if (!root) return;
@@ -317,7 +318,7 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       output.appendLine(message);
-      void vscode.window.showErrorMessage(message);
+      void showError(message);
     }
   });
   let changingController = false;

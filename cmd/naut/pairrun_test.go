@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/joyautomation/nautilus/checkout"
+	"github.com/joyautomation/nautilus/sparkplug"
 	"io"
 	"maps"
 	"net"
@@ -27,8 +28,19 @@ import (
 	"github.com/joyautomation/nautilus/server"
 )
 
+// pairLease is the rig's lease, for the members (redundancy.lease) and the
+// witness (--lease) alike. Every wait in the pair tests that is a count of
+// leases derives from it, so a change here is the one edit. 1 s since #1120:
+// a 500 ms lease lost to the 440-1200 ms voter state writes of a hosted runner.
+const pairLease = time.Second
+
+// pairHelloEvery is how often a member's hello to its peer runs (quorum/node
+// helloEvery: 16 leases, at least 5 s); a wait for something a hello carries
+// (credential digests) is a few of these.
+const pairHelloEvery = 16 * pairLease
+
 // pairProject is a counting program whose redundancy: names a pair at the
-// given peer and witness addresses, with a 500 ms lease.
+// given peer and witness addresses, with the rig's lease (pairLease).
 func pairProject(a, b, w string) fstest.MapFS {
 	return fstest.MapFS{
 		"nautilus.yaml": &fstest.MapFile{Data: []byte(fmt.Sprintf(`name: pair
@@ -51,8 +63,8 @@ redundancy:
     a: %s
     b: %s
   witness: %s
-  lease: 500ms
-`, a, b, w))},
+  lease: %s
+`, a, b, w, pairLease))},
 		"main.st": &fstest.MapFile{Data: []byte("PROGRAM Main\nVAR_EXTERNAL SP : REAL; Level : REAL; END_VAR\nVAR n : DINT; END_VAR\nn := n + 1;\nSP := SP + 0.0 * Level;\nEND_PROGRAM\n")},
 	}
 }
@@ -137,7 +149,7 @@ func TestPairMemberOptions(t *testing.T) {
 	if o.SelfAPI != "127.0.0.2:8080" {
 		t.Errorf("tag API %s, want this box's peers: host and its own API port", o.SelfAPI)
 	}
-	if o.StatePath != filepath.Join(env["STATE_DIRECTORY"], pairStateFile) || o.Lease != 500*time.Millisecond || o.ClientToken != "client" {
+	if o.StatePath != filepath.Join(env["STATE_DIRECTORY"], pairStateFile) || o.Lease != pairLease || o.ClientToken != "client" {
 		t.Errorf("state %s lease %v client token %q", o.StatePath, o.Lease, o.ClientToken)
 	}
 	r.StateDir = "/srv/naut-state"
@@ -198,6 +210,7 @@ type pairNode struct {
 	rt     *runtime.Runtime
 	cancel context.CancelFunc
 	done   chan struct{}
+	sp     *sparkplug.Node // nil without a sparkplug: section
 }
 
 func startPairNode(t *testing.T, files fstest.MapFS, env map[string]string, ln net.Listener) *pairNode {
@@ -250,6 +263,7 @@ func startPairNodeFull(t *testing.T, files fstest.MapFS, env map[string]string, 
 		t.Fatal(err)
 	}
 	wireRedundancy(proj, m.q)
+	proj.Member = string(m.o.Self) // as electorFor does
 	if testWantCheckout {
 		m.wantCheckout = true
 		os.Chmod(filepath.Dir(m.o.StatePath), 0o700) // the checkout's signing key is made there
@@ -272,7 +286,7 @@ func startPairNodeFull(t *testing.T, files fstest.MapFS, env map[string]string, 
 	}
 	m.setupFailback(rt, proj.Redundancy)
 	var eng *alarm.Engine
-	alarms, err := startAlarms(proj, rt)
+	alarms, err := startPairAlarms(proj, rt, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +294,7 @@ func startPairNodeFull(t *testing.T, files fstest.MapFS, env map[string]string, 
 		eng = alarms.Engine
 		t.Cleanup(func() { alarms.Close() })
 	}
-	sl, al, _, err := m.startLog(rt, 0, eng)
+	sl, al, nl, err := m.startLog(rt, 0, eng)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,12 +314,37 @@ func startPairNodeFull(t *testing.T, files fstest.MapFS, env map[string]string, 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &pairNode{m: m, rt: rt, cancel: cancel, done: make(chan struct{}), eng: eng, al: al}
+	// The Sparkplug edge node, when the project has one, as runProject
+	// wires it under redundancy (#798).
+	stopSP := func() {}
+	if sp, err := proj.Sparkplug(rt, sparkplugPairOptions(m.q, m, rt)...); err != nil {
+		t.Fatal(err)
+	} else if sp != nil {
+		n.sp = sp
+		stopSP = startSparkplugLeader(sp, m.q, m, rt)
+	}
 	if api != nil {
 		sopts := proj.Server
 		sopts.AuthToken = env["NAUTILUS_TOKEN"] // as runProject takes it from the environment
 		sopts.Cluster = m.q
 		sopts.LeaderURLs = proj.Redundancy.LeaderURLs() // as runProject does (#716)
 		sopts.SubstituteLog = sl
+		sopts.NotesLog, sopts.SessionLog = nl, m.sess // as runProject does (#720)
+		sopts.GrantsLog = m.grants                    // as runProject does (#1568)
+		if proj.Auth != nil {
+			// the auth: block and the users file in the member's state
+			// directory, as runProject wires them (#708)
+			if err := withAuth(&sopts, proj.Auth, pairEnv(env)); err != nil {
+				t.Fatal(err)
+			}
+			store, err := openUsers(proj, "", pairEnv(env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if store != nil {
+				sopts.Users = store
+			}
+		}
 		if eng != nil {
 			sopts.Alarms, sopts.AlarmLog = eng, al
 		}
@@ -319,6 +358,7 @@ func startPairNodeFull(t *testing.T, files fstest.MapFS, env map[string]string, 
 		go func() { rt.Run(ctx); close(ran) }()
 		gate.Run(ctx)
 		<-ran
+		stopSP()
 		close(n.done)
 	}()
 	t.Cleanup(n.crash)
@@ -470,8 +510,13 @@ func startLoopbackPair(t *testing.T, sameAPIPort bool) (map[string]*pairNode, ma
 	cluster, token := node.NewClusterID(), testPeerToken
 	wctx, wstop := context.WithCancel(context.Background())
 	wready, wdone := make(chan string, 1), make(chan int, 1)
+	// The witness's state directory is made before its stop is
+	// registered: cleanups run last-in first-out, so it is removed only
+	// once the witness has stopped. Made inside the goroutine, its removal
+	// usually ran first, while the witness could still write (#1120).
+	wdir := t.TempDir()
 	go func() {
-		wdone <- witnessMain(wctx, []string{"--listen", "127.0.0.1:0", "--state", t.TempDir(), "--lease", "500ms"},
+		wdone <- witnessMain(wctx, []string{"--listen", "127.0.0.1:0", "--state", wdir, "--lease", pairLease.String()},
 			pairEnv(map[string]string{"NAUTILUS_PEER_TOKEN": token}), io.Discard, io.Discard, wready)
 	}()
 	t.Cleanup(func() { wstop(); <-wdone })
@@ -524,14 +569,17 @@ func TestPairStandbyProxiesToTheLeadersOwnAPIPort(t *testing.T) {
 	pairWait(t, "the standby to name the leader's tag API, on the leader's port", 5*time.Second, func() bool {
 		return s.m.q.Status().LeaderAddr == host[lead]+":"+apiPort[lead]
 	})
-	resp, err := http.Post("http://"+host[stand]+":"+apiPort[stand]+"/api/tags", "application/json", strings.NewReader(`{"name":"SP","value":7.5}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		t.Fatalf("a write to the standby (API port %s, the leader's %s): %d %s", apiPort[stand], apiPort[lead], resp.StatusCode, body)
+	// The leader's lease can come before its takeover: the client retries
+	// the 503 it answers until then (#1788).
+	code, body := clientDo(t, func() (*http.Request, error) {
+		req, err := http.NewRequest("POST", "http://"+host[stand]+":"+apiPort[stand]+"/api/tags", strings.NewReader(`{"name":"SP","value":7.5}`))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return req, err
+	})
+	if code/100 != 2 {
+		t.Fatalf("a write to the standby (API port %s, the leader's %s): %d %s", apiPort[stand], apiPort[lead], code, body)
 	}
 	pairWait(t, "the write to reach the leader's store", 5*time.Second, func() bool {
 		v, _ := l.rt.Tags().ReadPath("SP")
@@ -678,8 +726,13 @@ func newDupRig(t *testing.T) *dupRig {
 	cluster, token := node.NewClusterID(), testPeerToken
 	wctx, wstop := context.WithCancel(context.Background())
 	wready, wdone := make(chan string, 1), make(chan int, 1)
+	// The witness's state directory is made before its stop is
+	// registered: cleanups run last-in first-out, so it is removed only
+	// once the witness has stopped. Made inside the goroutine, its removal
+	// usually ran first, while the witness could still write (#1120).
+	wdir := t.TempDir()
 	go func() {
-		wdone <- witnessMain(wctx, []string{"--listen", "127.0.0.1:0", "--state", t.TempDir(), "--lease", "500ms"},
+		wdone <- witnessMain(wctx, []string{"--listen", "127.0.0.1:0", "--state", wdir, "--lease", pairLease.String()},
 			pairEnv(map[string]string{"NAUTILUS_PEER_TOKEN": token}), io.Discard, io.Discard, wready)
 	}()
 	t.Cleanup(func() { wstop(); <-wdone })

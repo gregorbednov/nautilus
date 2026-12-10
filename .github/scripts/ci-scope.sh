@@ -32,6 +32,7 @@
 #                       e2e writes its own fixtures (#916). A .github/ path
 #                       sets it only when the e2e's
 #                       definition changed: the vscode-iec-e2e job, the
+#                       vscode-iec-e2e-macos job, the
 #                       changes job (it builds the e2e's OS list) or the
 #                       workflow's top-level keys (on, env, concurrency…).
 #                       Those legs wait longest for a runner (and GitHub
@@ -41,6 +42,13 @@
 #                       .github/workflows/ci.yml). Fails closed: no base, yq
 #                       missing or a file that does not parse counts as
 #                       changed.
+#
+#   image=true|false    the official runtime image's inputs changed (#1581):
+#                       packaging/image/, the release workflow, the
+#                       GoReleaser config, or ci.yml (the image job's own
+#                       definition). Independent of full: it only decides
+#                       whether CI's image job (a snapshot build, both
+#                       arches, an arm64 smoke under QEMU) runs.
 #
 # The light list is paths no Go test, embed or naut binary reads, found by
 # grepping the tests and by changing one file per area with a warm test
@@ -60,6 +68,16 @@
 #                        or docs/structure-warnings.md (lang/lint reads it)
 #
 # .github/ is never light: a workflow change runs everything.
+# --verified: no paths; the verdict a main push gets when its tree was already
+# proven by the PR's own full run (main-skip.sh). Only the full-gated jobs
+# (Go, race, rig, drivers, foreign stacks, ...) are skipped. extension and
+# e2e-all stay on and every other key stays unset: exactly what a main push
+# gets today from the fail-closed verdict, because a PR's scope judged the
+# extension, the e2e legs and the image from ITS paths, not from main's.
+if [ "${1:-}" = --verified ]; then
+  printf '%s\n' full=false extension=true e2e-all=true
+  exit 0
+fi
 set -u
 full=false
 any=false
@@ -67,6 +85,7 @@ hmibuild=false
 lessons=false
 extension=false
 e2eall=false
+image=false
 roots=()
 # e2e_unchanged: the e2e's definition is the same at the base and the head,
 # compared parsed (so comments and layout do not count).
@@ -75,7 +94,7 @@ e2e_unchanged() {
   [ -n "$base" ] && [ -f "$base" ] && [ -f "$head" ] && command -v yq >/dev/null || return 1
   # with_entries, not del(.jobs): yq's del empties .jobs for the rest of the
   # expression too, and the comparison would see only the top-level keys.
-  q='{"top": with_entries(select(.key != "jobs")), "changes": .jobs.changes, "e2e": .jobs["vscode-iec-e2e"]}'
+  q='{"top": with_entries(select(.key != "jobs")), "changes": .jobs.changes, "e2e": .jobs["vscode-iec-e2e"], "e2e-macos": .jobs["vscode-iec-e2e-macos"]}'
   a=$(yq -o=json "$q" "$base" 2>/dev/null) && b=$(yq -o=json "$q" "$head" 2>/dev/null) || return 1
   # A head without the e2e job is a change worth all three legs, never a pass.
   [ "$(yq -o=json '.jobs["vscode-iec-e2e"] | type' "$head" 2>/dev/null)" = '"!!map"' ] || return 1
@@ -89,6 +108,9 @@ add_root() {
 while IFS= read -r path; do
   [ -n "$path" ] || continue
   any=true
+  case "$path" in
+    packaging/image/*|.github/workflows/release.yml|.github/workflows/ci.yml|.goreleaser.yaml|.goreleaser.yml) image=true ;;
+  esac
   case "$path" in
     tools/vscode-iec/*|hmi/*|hmi-3d/*) extension=true; e2eall=true ;;
     .github/*)
@@ -119,10 +141,11 @@ while IFS= read -r path; do
       full=true ;;
   esac
 done
-if [ "$any" != true ]; then full=true; extension=true; e2eall=true; fi
+if [ "$any" != true ]; then full=true; extension=true; e2eall=true; image=true; fi
 echo "full=$full"
 echo "examples=${roots[*]+"${roots[*]}"}"
 echo "hmibuild=$hmibuild"
 echo "lessons=$lessons"
 echo "extension=$extension"
 echo "e2e-all=$e2eall"
+echo "image=$image"

@@ -23,6 +23,12 @@ import (
 //     write, and answering "done" for it would be a lie.
 //   - It refuses a tag only the runtime sets (ErrReadOnly): a substitute
 //     companion follows the substitute table, nothing else.
+//   - In a pair, it refuses everything until this runtime's takeover has
+//     run for the coordinator's current term (ErrTakeoverPending, an
+//     ErrNotRunning): the takeover loads the retain store over the tags, so
+//     a write taken between the lease and the takeover would be answered
+//     "done" and then undone (#1788). Checked first, before the lookup, so
+//     a refusal is never an ErrUndefined a caller falls back from.
 //
 // A request's items apply in order under one store lock, so a scan's
 // snapshot sees all of a request's accepted items or none: a Hi/Lo limit
@@ -55,6 +61,71 @@ var (
 	// is the whole state.
 	ErrSwitching = errors.New("switching: the lead is moving to the peer controller (a planned switchover); write on the new leader")
 )
+
+// ErrTakeoverPending: a pair's controller holds the lease but its runtime
+// has not taken over in this term yet (#1788). The takeover, at its next
+// scan, loads the retain store over the tags and drops the forces, so a
+// write or force taken now would be answered "done" and then undone; it is
+// refused instead, and lands when made again a moment later. It is an
+// ErrNotRunning, so the servers answer it as one: 503 with Retry-After over
+// HTTP, BadInvalidState over OPC UA. A standby's runtime (not leading)
+// refuses the same way; its API forwards writes to the leader instead.
+var ErrTakeoverPending = fmt.Errorf("this controller holds the lead but has not taken over yet (its takeover loads the retained state, which would undo a write made now): %w", ErrNotRunning)
+
+// takenOver is a pair's write gate (Tags.takenOver): nil once this
+// runtime's takeover has run for the coordinator's current term and it
+// still holds the lease, else ErrTakeoverPending. It reads the lock-free
+// snapshot (LeadingTerm) and asks the coordinator (IsLeader, Term), never
+// leadMu, which a takeover holds through its retain-store load. The
+// coordinator's answers are short: a quorum elector's are atomics, and
+// leader.Elector's take its e.mu read lock, which nothing holds across I/O
+// or a call out, so asking under Tags.mu is safe.
+func (r *Runtime) takenOver() error {
+	if mutRuntime("write_before_takeover") {
+		return nil
+	}
+	term, leading := r.LeadingTerm()
+	if !leading {
+		return ErrTakeoverPending
+	}
+	// The lease lost, and no scan since to stand the runtime down: the
+	// snapshot still says leading, but the takeover the next leadership
+	// runs would load the store over a write taken now. With the scans
+	// stalled nothing else closes this gate.
+	if !r.coord.IsLeader() && !mutRuntime("write_gate_ignores_lease") {
+		return ErrTakeoverPending
+	}
+	// A lease lost and regained between two scans leaves leading set on the
+	// last term: the takeover for this one is still to run.
+	if termed, ok := r.coord.(Termed); ok && termed.Term() != term && !mutRuntime("write_gate_ignores_term") {
+		return ErrTakeoverPending
+	}
+	return nil
+}
+
+// TakenOver is the pair's write gate for the changes the API makes through
+// a program rather than the store (an online edit, an activation, a
+// rollback, an SFC command): nil without a coordinator, else
+// ErrTakeoverPending until this runtime's takeover has run for the
+// coordinator's current term (the takeover replays the store's programs
+// and resets the frames, #1788). The servers check it at those routes; the
+// runtime's own program methods do not, since a standby's are set up
+// through them.
+func (r *Runtime) TakenOver() error {
+	if r.tags.takenOver == nil {
+		return nil
+	}
+	return r.tags.takenOver()
+}
+
+// notTakenOverLocked is the pair's write gate (takenOver): nil without a
+// coordinator. Caller holds t.mu.
+func (t *Tags) notTakenOverLocked() error {
+	if t.takenOver == nil {
+		return nil
+	}
+	return t.takenOver()
+}
 
 // switchingLocked is ErrSwitching while a switchover is under way, else
 // nil. Caller holds t.mu (BeginSwitch sets the flag under it, so a write
@@ -94,6 +165,9 @@ func (t *Tags) readOnlyLocked(path string) error {
 	if ok && tv.releases {
 		return fmt.Errorf("tag %s releases the takeover hold: only the program sets it: %w", key, ErrReadOnly)
 	}
+	if ok && tv.computed {
+		return fmt.Errorf("tag %s is computed by the runtime, the AND of its instance's connection companions: %w", key, ErrReadOnly)
+	}
 	return nil
 }
 
@@ -121,7 +195,18 @@ func (t *Tags) WriteAs(ops []WriteOp, by string) []error {
 	errs := make([]error, len(ops))
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// The pair's gate is asked once for the whole request, so a request is
+	// never half refused because the gate opened or closed between two of
+	// its items (an OPC UA Write is whole or nothing, opcua/server).
+	gate := t.notTakenOverLocked()
 	for i, op := range ops {
+		if i > 0 && mutRuntime("write_gate_per_op") {
+			gate = t.notTakenOverLocked()
+		}
+		if gate != nil {
+			errs[i] = gate
+			continue
+		}
 		if err := t.switchingLocked(); err != nil {
 			errs[i] = err
 			continue
@@ -134,6 +219,10 @@ func (t *Tags) WriteAs(ops []WriteOp, by string) []error {
 			errs[i] = err
 			continue
 		}
+		if err := t.instanceWritable(op.Path, op.Value); err != nil {
+			errs[i] = err
+			continue
+		}
 		if err := t.rangeCheck(op); err != nil {
 			errs[i] = err
 			continue
@@ -141,10 +230,9 @@ func (t *Tags) WriteAs(ops []WriteOp, by string) []error {
 		errs[i] = t.setPathLocked(op.Path, op.Value, true)
 		if errs[i] == nil && t.paramNote != nil {
 			// The value as the store now holds it, for the attribution to
-			// tell later a program's write from this one.
-			if tv, name, ok := t.lookupLocked(op.Path); ok {
-				t.paramNote(op.Path, by, plainNumeric(t.liveLocked(name, tv)))
-			}
+			// tell later a program's write from this one: a tag's, or each
+			// instance member parameter the write reached.
+			t.noteParamWriteLocked(op.Path, op.Value, by)
 		}
 	}
 	return errs
@@ -169,9 +257,9 @@ type SetOutcome struct {
 // lock, as the store holds them (To after conversion), so they cannot
 // disagree with what the controller holds.
 //
-// Ops must name distinct whole scalar tags (a parameter): two members of one
-// tag would both be planned from the pre-write value, and a composite value
-// is not compared. The import route guarantees this.
+// Ops name distinct parameters: whole scalar tags, or scalar members of an
+// instance by path, each planned on its tag as the ops before it left it. A
+// composite value is not compared. The import route guarantees this.
 func (t *Tags) WriteSet(ops []WriteOp, by string, dry bool) []SetOutcome {
 	return t.WriteSetGuarded(ops, nil, by, dry)
 }
@@ -192,12 +280,49 @@ func (t *Tags) WriteSetGuarded(ops []WriteOp, expect map[string]any, by string, 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	refused := false
+	// A member path ("P102.SpeedSP", an instance's member parameter) is
+	// planned on its tag as the ops before it in this set left it, so two
+	// members of one instance both land; From and To are the member's.
+	planned := map[string]ir.Value{}
+	type member struct {
+		key  string
+		segs []string
+		base ir.Value
+	}
+	memberOf := func(path string) (member, bool) {
+		if _, _, flat := t.lookupLocked(path); flat {
+			return member{}, false
+		}
+		root, segs := ir.SplitAddress(path)
+		cur, key, ok := t.lookupLocked(root)
+		if !ok || len(segs) == 0 {
+			return member{}, false
+		}
+		base, had := planned[key]
+		if !had || mutRuntime("writeset_members_from_store") {
+			base = t.writeBase(key, cur)
+		}
+		return member{key, segs, base}, true
+	}
+	leaf := func(m member, v ir.Value) (any, bool) {
+		lv, _, err := ir.FieldAt(v, t.types[ir.NameKey(m.key)], m.segs, m.key)
+		if err != nil {
+			return nil, false
+		}
+		return plainNumeric(lv), true
+	}
+	gate := t.notTakenOverLocked() // once for the set, as in WriteAs
 	for i, op := range ops {
 		out[i].Path = op.Path
+		mem, isMember := memberOf(op.Path)
 		if cur, key, ok := t.lookupLocked(op.Path); ok {
 			out[i].From = plainNumeric(t.liveLocked(key, cur))
+		} else if isMember {
+			out[i].From, _ = leaf(mem, mem.base)
 		}
-		if err := t.switchingLocked(); err != nil {
+		if gate != nil {
+			out[i].Err = gate
+		} else if err := t.switchingLocked(); err != nil {
 			out[i].Err = err
 		} else if want, guarded := expect[ir.NameKey(op.Path)]; guarded && !paramEq(out[i].From, want) {
 			out[i].Err = &MovedError{Path: op.Path, Expected: want, Actual: out[i].From}
@@ -205,8 +330,19 @@ func (t *Tags) WriteSetGuarded(ops []WriteOp, expect map[string]any, by string, 
 			out[i].Err = &ForcedError{Path: op.Path, Force: f}
 		} else if err := t.readOnlyLocked(op.Path); err != nil {
 			out[i].Err = err
+		} else if err := t.instanceWritable(op.Path, op.Value); err != nil {
+			out[i].Err = err
 		} else if err := t.rangeCheck(op); err != nil {
 			out[i].Err = err
+		} else if isMember {
+			if nv, err := t.planFieldLocked(mem.key, mem.base, mem.segs, op.Value, true); err != nil {
+				out[i].Err = err
+			} else {
+				plans[i] = plan{mem.key, nv}
+				planned[mem.key] = nv
+				out[i].To, _ = leaf(mem, nv)
+				out[i].Unchanged = paramEq(out[i].From, out[i].To)
+			}
 		} else if key, nv, err := t.planPathLocked(op.Path, op.Value, true); err != nil {
 			out[i].Err = err
 		} else {
@@ -226,11 +362,14 @@ func (t *Tags) WriteSetGuarded(ops []WriteOp, expect map[string]any, by string, 
 			continue
 		}
 		t.writeLocked(plans[i].key, plans[i].nv)
+		t.markPathWrittenLocked(op.Path, op.Value, true)
 		if t.paramNote != nil {
 			if tv, name, ok := t.lookupLocked(op.Path); ok {
 				out[i].To = plainNumeric(t.liveLocked(name, tv))
-				t.paramNote(op.Path, by, out[i].To)
+			} else if v, ok := t.readPathLocked(op.Path); ok {
+				out[i].To = v
 			}
+			t.noteParamWriteLocked(op.Path, op.Value, by)
 		}
 	}
 	return out

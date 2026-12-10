@@ -45,7 +45,12 @@ const (
 // one missing here. With an auth: block, an action missing here is
 // refused.
 var actionPerm = map[string]string{
-	"tag.write":             PermWrite,
+	"tag.write": PermWrite,
+	// role grants changed on the running controller (#1568): managing
+	// who may do what, elevated
+	"auth.grant":            auth.Users,
+	"auth.revoke":           auth.Users,
+	"auth.reset":            auth.Users,
 	"push.subscribe":        auth.Read, // any person who may read may be paged; read-gated per alarm at send
 	"push.unsubscribe":      auth.Read,
 	"camera.view":           auth.Camera, // watching a camera live (#724)
@@ -67,6 +72,7 @@ var actionPerm = map[string]string{
 	"program.edit":             PermEdit,
 	"program.rollback":         PermEdit,
 	"program.activate":         PermActivate,
+	"logix.deploy":             PermDeploy,
 	"push.confirm-revocations": PermConfig,
 	"checkout.begin":           PermCheckout,
 	"checkout.result":          PermCheckout,
@@ -83,6 +89,7 @@ var actionPerm = map[string]string{
 	"config.validate":      PermConfig,
 	"config.apply":         PermConfig,
 	"config.commit":        PermConfig,
+	"config.save":          PermConfig,
 	"param.commit":         PermConfig,
 	"param.import":         PermConfig,
 	"config.revert.cancel": PermConfig,
@@ -260,7 +267,18 @@ func (s *Server) sessionStands(se session) bool {
 		if s.oidc == nil || !s.policy.OIDC() {
 			return false
 		}
+		// a sign-in at another issuer (the other controller of a pair on
+		// another auth.oidc.issuer) acts not here, whatever the pins say
+		if (s.oidcIssuer != "" || s.oidcPair) && se.issuer != s.oidcIssuer {
+			return false
+		}
 		pin, ok, err := s.users.Pin(se.user)
+		if err == nil && !ok && s.oidcPair && !se.local {
+			// from the other controller, adopted before this copy of the
+			// log was known complete: pinned at its first use (#710)
+			s.pinFromLog(se)
+			pin, ok, err = s.users.Pin(se.user)
+		}
 		if err != nil || !ok || !pin.Same(se.issuer, se.sub) {
 			return false
 		}
@@ -601,6 +619,12 @@ func decidedBySeam(r *http.Request) bool {
 func (s *Server) principalOf(r *http.Request) string {
 	return s.actorOf(r).pr.String()
 }
+
+// PrincipalOf is the journal's name for who r acts as (principalOf), for
+// a write a caller journals itself: "anonymous", "token", "token:<name>",
+// "user:<name>" or "oidc:<name>". It names and never authorizes: a
+// credential it does not know reads as "anonymous" (use Authorize).
+func (s *Server) PrincipalOf(r *http.Request) string { return s.principalOf(r) }
 
 // sessionOfEntry is the journal's "session" for r: the hash of the
 // sign-in it acts by, or "" for a bearer credential or none.

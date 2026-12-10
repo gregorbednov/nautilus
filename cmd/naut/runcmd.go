@@ -330,9 +330,6 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 		// Registered first, so it runs last: the peer listener answers
 		// votes until the election below has stopped and released.
 		defer pair.Close()
-		// Until hot takeover (#710 S2) the opt-in is required (Load
-		// refuses a pair without it), and said out loud.
-		fmt.Fprintln(os.Stderr, "naut run: redundancy: WARNING: experimental pair: "+project.PairColdTakeover)
 		for _, h := range pair.untrustedAPIs(append(server.EnvAllowedHosts(), proj.Server.AllowedHosts...)) {
 			fmt.Fprintf(os.Stderr, "naut run: redundancy: the pair advertises a tag API at %s, which NAUTILUS_ALLOWED_HOSTS does not list: a browser HMI that follows the leader there is refused (403). Add it to NAUTILUS_ALLOWED_HOSTS on both controllers, or name the controllers by IP in redundancy.peers\n", h)
 		}
@@ -345,6 +342,10 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 	rt, err := runtime.New(proj.Runtime)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "naut run: compile:", err)
+		return 1
+	}
+	if err := globalInstanceGaps(proj, rt); err != nil {
+		fmt.Fprintln(os.Stderr, "naut run:", err)
 		return 1
 	}
 	if pair != nil {
@@ -400,7 +401,7 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 	if camOpts != nil && camOpts.Snaps != nil {
 		proj.AlarmNotifiers = append(proj.AlarmNotifiers, camOpts.AlarmNotifier())
 	}
-	alarms, err := startAlarms(proj, rt, sysAlarms...)
+	alarms, err := startPairAlarms(proj, rt, pair, sysAlarms...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "naut run: alarms:", err)
 		return 1
@@ -530,8 +531,10 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 		// users in and journals their writes.
 	}
 
-	// Sparkplug B retransmission, when the manifest asks for it.
-	spNode, err := proj.Sparkplug(rt)
+	// Sparkplug B retransmission, when the manifest asks for it. Under
+	// redundancy only the leader holds the edge node's session (#798,
+	// sparkplugpair.go).
+	spNode, err := proj.Sparkplug(rt, sparkplugPairOptions(el, pair, rt)...)
 	if err != nil {
 		// Its errors name sparkplug already ("sparkplug: …"); add it only
 		// to one that does not.
@@ -575,6 +578,9 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 			fmt.Fprintln(os.Stderr, "auth: WARNING:", w)
 		}
 	}
+	for _, w := range proj.Devices().TagsModeWarnings() { // #1538, once per start
+		fmt.Fprintln(os.Stderr, "devices: WARNING:", w)
+	}
 	if h := os.Getenv("NAUTILUS_HISTORIAN_URL"); h != "" {
 		sopts.HistorianURL = h
 	}
@@ -609,6 +615,7 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 		sopts.NotesLog = notesLog
 		if pair != nil {
 			sopts.SessionLog = pair.sess
+			sopts.GrantsLog = pair.grants
 		}
 	case proj.Auth != nil && (proj.Auth.HasUsers() || proj.Auth.OIDC()):
 		if ns, err := openNotes(proj, dir, os.Getenv); err != nil {
@@ -776,11 +783,20 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 		if id := sparkplugIdentity(proj, srv); id != nil {
 			spNode.SetIdentity(id)
 		}
-		if err := spNode.Start(ctx); err != nil {
-			fmt.Fprintln(os.Stderr, "sparkplug:", err, "(continuing without it)")
-		} else {
-			defer spNode.Stop()
+		switch {
+		case el != nil:
+			// Started and stopped with the leadership; stopped (its NDEATH
+			// out) before the gate is released, as the defer above runs
+			// after this one.
+			defer startSparkplugLeader(spNode, el, pair, rt)()
 			sparkplugUp = true
+		default:
+			if err := spNode.Start(ctx); err != nil {
+				fmt.Fprintln(os.Stderr, "sparkplug:", err, "(continuing without it)")
+			} else {
+				defer spNode.Stop()
+				sparkplugUp = true
+			}
 		}
 	}
 
@@ -831,7 +847,11 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 		warnStaleHMI("naut run", fsys, proj, os.Stderr)
 	}
 	if sparkplugUp {
-		banner += " — sparkplug up"
+		if el != nil {
+			banner += " — sparkplug on the leader"
+		} else {
+			banner += " — sparkplug up"
+		}
 	}
 	if opc != nil && opc.Status().Listening {
 		banner += " — opc ua on " + opc.URL()
@@ -840,7 +860,15 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 		}
 	}
 	if alarms != nil {
-		banner += fmt.Sprintf(" — %d alarms", len(alarms.Defs))
+		// The project's alarms: naut's own (nautilus.*) are not ones its
+		// author declared (#1568: one declared alarm read "3 alarms").
+		n := 0
+		for _, d := range alarms.Defs {
+			if !d.System() {
+				n++
+			}
+		}
+		banner += " — " + plural(n, "alarm")
 	}
 	if proj.Runtime.Retain != nil {
 		banner += " — retain: " + proj.Runtime.Retain.Kind()
@@ -955,7 +983,7 @@ const runStopTimeout = 5 * time.Second
 func systemAlarms(proj *project.Project, pair *pairMember, srv *atomic.Pointer[server.Server]) []project.SystemAlarm {
 	sys := []project.SystemAlarm{auditAlarm(srv)}
 	if proj.Auth != nil && (proj.Auth.HasUsers() || proj.Auth.OIDC()) {
-		sys = append(sys, usersAlarm(srv))
+		sys = append(sys, usersAlarm(srv), liveGrantsAlarm(srv))
 	}
 	if proj.Alarms != nil && proj.Alarms.Channels != nil && proj.Alarms.Channels.Push != nil {
 		sys = append(sys, pushHeldAlarm(srv))
@@ -1042,6 +1070,27 @@ func usersAlarm(srv *atomic.Pointer[server.Server]) project.SystemAlarm {
 		Active: func() bool {
 			s := srv.Load()
 			return s != nil && s.UsersFileDown()
+		},
+	}
+}
+
+// LiveGrantsAlarmID is the system alarm raised while the role grants
+// changed on the running controller need a person (#1568): their file
+// cannot be read, or a name's live grants and the manifest differ.
+const LiveGrantsAlarmID = "nautilus.live-grants"
+
+// liveGrantsAlarm is the live grants' system alarm.
+func liveGrantsAlarm(srv *atomic.Pointer[server.Server]) project.SystemAlarm {
+	return project.SystemAlarm{
+		Def: alarm.Def{
+			ID: LiveGrantsAlarmID, Tag: "__nautilus.live-grants",
+			Name:     "Role grants changed on this controller need attention: the manifest differs (the lesser applies) or their file cannot be read (naut auth status)",
+			Priority: alarm.Medium, Class: "system",
+			AckRequired: true, AutoClear: true,
+		},
+		Active: func() bool {
+			s := srv.Load()
+			return s != nil && s.LiveGrantsTrouble()
 		},
 	}
 }
@@ -1557,7 +1606,7 @@ func embeddedManifest(fsys fs.FS) string {
 // nobody runs a controller believing a block protects it before it does.
 // It decides every read and write through the HTTP API, every OPC UA
 // write (a user's, or a certificate's it maps, #708 PR 8a) and every
-// Sparkplug command write (#708 PR 8b). Not covered yet: OPC UA reads.
+// Sparkplug command write (#708 PR 8b), and every OPC UA read (#1131).
 // A project whose sparkplug.writable opens tags while the block grants
 // Sparkplug nothing is told that every command write is now refused, and
 // how to allow them.
@@ -1565,7 +1614,7 @@ func authNotice(proj *project.Project) string {
 	if proj.Auth == nil {
 		return ""
 	}
-	msg := authSurfacesNotice
+	msg := opcuaAnonymousReadsNotice(proj)
 	if sparkplugGrantMissing(proj) {
 		msg += authSparkplugNotice
 	}
@@ -1609,7 +1658,20 @@ func opcuaIdentity(proj *project.Project, srv *server.Server) opcuaserver.Identi
 const authFacadeNotice = "auth: this serve has no browser sign-in: every request needs a token (Authorization: Bearer …),\n" +
 	"      reads included, unless the auth: block sets anonymous: viewer.\n"
 
-const authSurfacesNotice = "auth: OPC UA reads are not gated by the auth: block yet (#1131): a client that reaches the OPC UA server reads without a role.\n"
+// opcuaAnonymousReadsNotice is the line for a project with an auth: block
+// and an OPC UA server whose auth.anonymous grants no read (the default,
+// none): an OPC UA client with no user and no mapped certificate, the None
+// endpoint's included, reads and browses nothing (#1131). A SCADA client
+// that read anonymously before the block was added stops reading, so the
+// line names the three ways to bring it back. "" when the project is not
+// that, or anonymous may read.
+func opcuaAnonymousReadsNotice(proj *project.Project) string {
+	if proj.Auth == nil || proj.OPCUA == nil || proj.Auth.Holds(auth.Anonymous, auth.Read) {
+		return ""
+	}
+	return "auth: the OPC UA server needs `read` like the HTTP API: with auth.anonymous: none, a client with no user and no mapped certificate (the None endpoint's too) reads and browses nothing.\n" +
+		"      To let it, set `anonymous: viewer` under auth:, or have it sign in with a UserName token, or map its certificate under auth.opcua-certificates; then restart naut run.\n"
+}
 
 // authSparkplugNotice is the line for a project whose sparkplug.writable
 // opens tags while its auth: block grants Sparkplug commands nothing.
@@ -1819,6 +1881,17 @@ func emitBinary(self, dir, out, manifest string, history []byte, hmi map[string]
 		}
 	} else if _, serr := os.Stat(filepath.Join(dir, virtdev.FileName)); serr == nil {
 		if abs, err := filepath.Abs(filepath.Join(dir, virtdev.FileName)); err == nil {
+			fixtures[abs] = true
+		}
+	}
+	// The requirements file is dev-time too: the runtime never reads it,
+	// and without the suites its trace means nothing (requirements.md §6).
+	mname := manifest
+	if mname == "" {
+		mname = project.ManifestName
+	}
+	if m, err := project.ReadManifest(os.DirFS(dir), mname); err == nil && m.Requirements != "" {
+		if abs, err := filepath.Abs(filepath.Join(dir, filepath.FromSlash(path.Clean(m.Requirements)))); err == nil {
 			fixtures[abs] = true
 		}
 	}
@@ -2141,7 +2214,7 @@ func pairServiceLevel(st leader.Status) byte {
 
 // opcuaRedundancy is a pair member's OPC UA redundancy (nil outside a pair):
 // RedundancySupport Cold (a takeover keeps the retained values the state
-// stream brought, not a running image: project.PairColdTakeover), both
+// stream brought, not a running image), both
 // members' ApplicationUris, and the ServiceLevel from the elector. A client
 // may sample the level every 100 ms; the elector's status copies several
 // slices under its tick lock, so the level is held for 250 ms.
