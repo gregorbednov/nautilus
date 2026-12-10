@@ -1,6 +1,7 @@
 package lint
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -90,6 +91,43 @@ END_FUNCTION_BLOCK
 	}
 }
 
+// A rung header comment can run over several lines; a pragma written
+// after it on its last line is that rung's, as it is after a one-line
+// header comment, not the POU's (#1568).
+func TestFilterPragmaInMultiLineRungHeader(t *testing.T) {
+	src := `PROGRAM A
+LD
+  RUNG one (* the vendor's trip point,
+              kept as imported *) (* @allow LD006 *)
+    GT(L, 90.0) ( x )
+  RUNG two (* r *)
+    GT(L, 80.0) ( y )
+END_LD
+END_PROGRAM
+`
+	got := Filter(src, Defaults(), []Finding{{Rule: "LD006", Line: 5}, {Rule: "LD006", Line: 7}})
+	if len(got) != 1 || got[0].Line != 7 {
+		t.Errorf("want rung one allowed and rung two reported, got %v", got)
+	}
+	// The line after the RUNG line, inside the header comment (comments
+	// nest): still the header.
+	nested := strings.Replace(src, "  RUNG one (* the vendor's trip point,\n              kept as imported *) (* @allow LD006 *)",
+		"  RUNG one (* the vendor's trip point,\n              (* @allow LD006 *) kept as imported *)", 1)
+	if nested == src {
+		t.Fatal("test source not rewritten")
+	}
+	got = Filter(nested, Defaults(), []Finding{{Rule: "LD006", Line: 5}, {Rule: "LD006", Line: 7}})
+	if len(got) != 1 || got[0].Line != 7 {
+		t.Errorf("nested in the header: want rung one allowed and rung two reported, got %v", got)
+	}
+	// On its own line below the header it is not in the header, with a
+	// one-line header comment or a longer one: the POU's.
+	below := strings.Replace(src, " (* @allow LD006 *)\n", "\n  (* @allow LD006 *)\n", 1)
+	if got := Filter(below, Defaults(), []Finding{{Rule: "LD006", Line: 6}, {Rule: "LD006", Line: 8}}); len(got) != 0 {
+		t.Errorf("below the header: want the POU covered, got %v", got)
+	}
+}
+
 func TestIsPragma(t *testing.T) {
 	if !IsPragma(" @allow LD005: x") || IsPragma("why the rung exists") || IsPragma("") {
 		t.Error("IsPragma")
@@ -99,5 +137,73 @@ func TestIsPragma(t *testing.T) {
 func TestKnown(t *testing.T) {
 	if !Known("ld001") || !Known("SFC002") || Known("LD999") || Known("") {
 		t.Error("Known disagrees with the catalog")
+	}
+}
+
+// A target's rule ID (logix/pair-state) is listed like a structure
+// rule's, with the same scope, for the target's writer (TargetAllows).
+// Filter neither switches it off nor calls it a typo, and the list goes on
+// past it.
+func TestTargetIDsInAPragma(t *testing.T) {
+	src := `PROGRAM A
+(* @allow logix/pair-state, LD003 Logix/Fb-Pin: kept as imported *)
+LD
+END_LD
+END_PROGRAM
+FUNCTION_BLOCK B
+(* @allow logix/name *)
+END_FUNCTION_BLOCK
+`
+	got := Filter(src, Defaults(), []Finding{{Rule: "LD003", Line: 3}, {Rule: "LD003", Line: 7}})
+	if len(got) != 1 || got[0].Line != 7 {
+		t.Errorf("Filter: %v, want only the LD003 outside A", got)
+	}
+	as := TargetAllows(src)
+	if len(as) != 2 {
+		t.Fatalf("TargetAllows: %+v", as)
+	}
+	a := as[0]
+	if a.From != 1 || a.To != 5 || len(a.IDs) != 2 || a.IDs[0] != (TargetID{"logix/pair-state", 2, 11}) || a.IDs[1].ID != "logix/fb-pin" {
+		t.Errorf("first pragma: %+v", a)
+	}
+	if !a.Covers("logix/pair-state", 3) || a.Covers("logix/pair-state", 7) || a.Covers("logix/name", 3) {
+		t.Errorf("Covers is wrong for %+v", a)
+	}
+	if b := as[1]; b.From != 6 || b.To != 8 || len(b.IDs) != 1 || b.IDs[0].ID != "logix/name" {
+		t.Errorf("second pragma: %+v", b)
+	}
+	if as := TargetAllows("PROGRAM A\n(* @allow LD003: no target here *)\nEND_PROGRAM\n"); len(as) != 0 {
+		t.Errorf("no target IDs: %+v", as)
+	}
+}
+
+// Every @allow says why: a pragma with nothing after the ID list is
+// reported (the reason may follow a colon or not), and still takes effect.
+func TestReasonFindings(t *testing.T) {
+	for _, c := range []struct {
+		name, src string
+		want      []int // lines warned
+	}{
+		{"none", "PROGRAM P\nEND_PROGRAM\n", nil},
+		{"no reason", "(* @allow LD003 *)\nPROGRAM P\nEND_PROGRAM\n", []int{1}},
+		{"colon, no text", "(* @allow LD003: *)\n", []int{1}},
+		{"reason after a colon", "(* @allow LD003: the vendor's rungs *)\n", nil},
+		{"reason without a colon", "(* @allow LD003 LD005 kept as imported *)\n", nil},
+		{"target rule, no reason", "(* @allow logix/pair-state *)\n", []int{1}},
+		{"target rule, reason", "(* @allow logix/pair-state: runs on a pair *)\n", nil},
+		{"one of two", "(* @allow LD003: why *)\nPROGRAM P\n  (* @allow LD006 *)\nEND_PROGRAM\n", []int{3}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var got []int
+			for _, f := range ReasonFindings(c.src) {
+				if f.Rule != NoReasonRule {
+					t.Errorf("rule %s", f.Rule)
+				}
+				got = append(got, f.Line)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("warned lines %v, want %v", got, c.want)
+			}
+		})
 	}
 }

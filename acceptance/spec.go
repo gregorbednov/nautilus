@@ -11,6 +11,7 @@ package acceptance
 // programming language one key at a time.
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
@@ -42,6 +43,11 @@ type Suite struct {
 	Devices bool    `yaml:"devices"`
 	Tests   []*Test `yaml:"tests"`
 
+	// Skip switches every test in the file off, with the reason; SkipUntil
+	// is the last day the skip holds (see skip.go).
+	Skip      *string `yaml:"skip"`
+	SkipUntil *Date   `yaml:"skip-until"`
+
 	Path string `yaml:"-"` // for diagnostics
 }
 
@@ -51,8 +57,13 @@ type Test struct {
 	// Suspend replaces the file's list for this test. Naming what you
 	// freeze states the intent ("this test drives the temperature, so the
 	// plant must not fight it") and survives a fifth task being added.
-	Suspend   []string       `yaml:"suspend"`
-	Tolerance *float64       `yaml:"tolerance"`
+	Suspend   []string `yaml:"suspend"`
+	Tolerance *float64 `yaml:"tolerance"`
+
+	// Skip switches this test off, with the reason; SkipUntil is the last
+	// day the skip holds (see skip.go). They override the file's.
+	Skip      *string        `yaml:"skip"`
+	SkipUntil *Date          `yaml:"skip-until"`
 	Given     map[string]any `yaml:"given"`
 	Steps     []*Step        `yaml:"steps"`
 
@@ -332,15 +343,30 @@ func countSteps(steps []*Step) int {
 	return total
 }
 
-// validateSteps checks a list of steps, groups included.
+// validateSteps checks a list of steps, groups included. An error carries
+// the line of the innermost step that is wrong (stepLineError), which the
+// suite's loader puts after the file name, once.
 func validateSteps(testName string, steps []*Step) error {
 	for _, st := range steps {
 		if err := st.validate(testName); err != nil {
-			return fmt.Errorf("%d: %w", st.Line, err)
+			var se *stepLineError
+			if errors.As(err, &se) {
+				return err
+			}
+			return &stepLineError{line: st.Line, err: err}
 		}
 	}
 	return nil
 }
+
+// stepLineError is a step's mistake and the line that step is on.
+type stepLineError struct {
+	line int
+	err  error
+}
+
+func (e *stepLineError) Error() string { return e.err.Error() }
+func (e *stepLineError) Unwrap() error { return e.err }
 
 // stepRun is one executed step of a test: the step as written, and where
 // it sits. Index is the 1-based position of its top-level step (what
@@ -461,6 +487,9 @@ func LoadSuite(fsys fs.FS, name string) (*Suite, error) {
 	if len(s.Tests) == 0 {
 		return nil, fmt.Errorf("%s: no tests declared", name)
 	}
+	if err := s.validateSkip(); err != nil {
+		return nil, err
+	}
 	seen := map[string]bool{}
 	for _, t := range s.Tests {
 		if t.Name == "" {
@@ -470,13 +499,21 @@ func LoadSuite(fsys fs.FS, name string) (*Suite, error) {
 			return nil, fmt.Errorf("%s:%d: duplicate test name %q", name, t.Line, t.Name)
 		}
 		seen[t.Name] = true
+		if err := validateSkip(fmt.Sprintf("%s:%d", name, t.Line), t.Skip, t.SkipUntil); err != nil {
+			return nil, err
+		}
 		steps, err := t.steps()
 		if err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", name, t.Line, err)
 		}
 		for _, st := range steps {
 			if err := st.validate(t.Name); err != nil {
-				return nil, fmt.Errorf("%s:%d: %w", name, st.Line, err)
+				line := st.Line
+				var se *stepLineError
+				if errors.As(err, &se) {
+					line = se.line
+				}
+				return nil, fmt.Errorf("%s:%d: %w", name, line, err)
 			}
 		}
 		if n := countSteps(steps); n > MaxExpandedSteps {

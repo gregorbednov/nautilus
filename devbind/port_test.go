@@ -138,6 +138,7 @@ func (f *fakeDriver) Close() error                    { return nil }
 func masterVals(vendor, device int64, image string, valid bool) nio.Values {
 	return nio.Values{
 		"M.Port1_PdiBytes": image, "M.Port1_VendorID": vendor, "M.Port1_DeviceID": device, "M.Port1_PdiValid": valid,
+		"M.Port1_PdoValid": true, // the master's own read of its pd-out-valid flag (a members-mode seed needs it true)
 	}
 }
 
@@ -250,6 +251,12 @@ func TestPortDeviceOutputsFollowTheGate(t *testing.T) {
 			}
 		}
 	}
+	// echo is a read of the master showing image as its pd-out.
+	echo := func(image string) {
+		v := masterVals(levelVendor, levelDevice, levelImage, true)
+		v["M.Port1_PdoBytes"] = image
+		ps.take(v)
+	}
 	identity := func(step string, v nio.Values, want iolink.State, fault bool) {
 		t.Helper()
 		if v["LEVEL1__Identity"] != int64(want) || v["LEVEL1__IdentityFault"] != fault {
@@ -264,9 +271,12 @@ func TestPortDeviceOutputsFollowTheGate(t *testing.T) {
 	check("first push", must(false, 0, false, false), nil, false)
 	check("values set, never armed", must(true, 5, true, false), nil, false)
 
-	// The pulse: the current values, the image first and the flag a push later.
+	// The pulse: the current values, the image first and the flag once the
+	// master shows the image (#1545).
 	check("pulse: image first, flag not yet", must(true, 5, true, true), "8b", false)
-	check("next push: the flag", must(true, 5, true, true), "8b", true)
+	check("no read yet: no flag", must(true, 5, true, true), "8b", false)
+	echo("8b")
+	check("the master shows it: the flag", must(true, 5, true, true), "8b", true)
 	identity("armed", take(levelDevice), iolink.Ok, false)
 
 	// A wrong device: no image, the flag false, and a pulse refused.
@@ -285,6 +295,7 @@ func TestPortDeviceOutputsFollowTheGate(t *testing.T) {
 	identity("right device back", take(levelDevice), iolink.AwaitingRearm, true)
 	check("right device back, no pulse", must(false, 2, false, false), nil, false)
 	check("pulse: the current values", must(false, 2, false, true), "04", false)
+	echo("04")
 	check("and the flag", must(false, 2, false, true), "04", true)
 	identity("re-armed", take(levelDevice), iolink.Ok, false)
 }
@@ -424,6 +435,9 @@ func TestPortDeviceColdStartAndTakeoverNeedNoPulse(t *testing.T) {
 		if got := drv.got[1]; got["M_Port1_PdoBytes"] != "8b" || got["M_Port1_PdoValid"] != false {
 			t.Errorf("%s: second push pdo %v valid %v, want 8b / false (the image first)", start, got["M_Port1_PdoBytes"], got["M_Port1_PdoValid"])
 		}
+		v = masterVals(levelVendor, levelDevice, levelImage, true)
+		v["M.Port1_PdoBytes"] = "8b" // the master shows the image
+		ps.take(v)
 		_ = ps.write(drv, vals)
 		if got := drv.got[2]; got["M_Port1_PdoValid"] != true {
 			t.Errorf("%s: the flag never followed the image", start)

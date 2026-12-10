@@ -86,6 +86,31 @@ type TakeoverReport struct {
 	// read, so its retained values are the image's, held only in memory
 	// until a save succeeds (RetainOnlyInMemory).
 	RetainFromImage bool
+	// RetainFromSelf: this controller took over again after its own
+	// leadership with its retain file holding its own last save, written
+	// by nothing since, so its retained values are its own memory's, not
+	// the file's older copy (#1801): only in memory until the saver's next
+	// write (RetainOnlyInMemory).
+	RetainFromSelf bool
+	// InstancesReset names, on a hot takeover, each global block instance
+	// the image held no copy of (it gained a caller while the image was
+	// taken), and what it went back to: its declaration, or its retained
+	// value. An operator who sees a count go to 0 has the reason (#1661).
+	InstancesReset []string
+	// ElectedAt is when this controller's gate first saw the lease for
+	// this takeover (it was elected), zero when it did not wait at an edge
+	// (a start without a coordinator). Between it and LedAt the edge waited
+	// (Waits): the flush of the newest state and the I/O restore's read
+	// (Prepare), the drivers' live inputs (Inputs), and the operator-intent
+	// log's catch-up beyond that (Log). Time.Now clocks, as LedAt.
+	ElectedAt time.Time
+	Waits     TakeoverWaits
+	// LedAt is when the takeover was done, everything this controller
+	// does before its first scan as leader included (frames installed or
+	// reset, global instances, retained values, the hold): the moment it
+	// leads. On this process's clock (time.Now), so a pair can measure
+	// from when it last heard from the old leader.
+	LedAt time.Time
 	// NoHandBack is, on a cold takeover whose own retain store could not
 	// be read, why the lead was not handed to the peer (#710 S2c-3), ""
 	// when the hand-back was not asked.
@@ -113,9 +138,26 @@ func (r *Runtime) SetTakeoverReport(f func(TakeoverReport)) {
 
 // RetainOnlyInMemory reports whether this controller's retained values
 // are held only in memory: its takeover went hot over a retain store it
-// could not read, and no save has succeeded since. A power cycle now
-// loses them.
+// could not read (RetainFromImage), or went on from its own memory
+// (RetainFromSelf, #1801), and no save has succeeded since. A power cycle
+// now loses them.
 func (r *Runtime) RetainOnlyInMemory() bool { return r.strm.memOnly.Load() }
+
+// reportTakeover notes the report hotTakeover left, stamped LedAt: the
+// last thing takeover() does. Under leadMu.
+func (r *Runtime) reportTakeover() {
+	rep := r.strm.pending
+	r.strm.pending = nil
+	if rep == nil {
+		return
+	}
+	rep.LedAt = time.Now()
+	if mutRuntime("takeover_led_at_start") {
+		rep.LedAt = rep.At
+	}
+	rep.ElectedAt, rep.Waits = r.edge.report(rep.LedAt)
+	r.noteTakeover(*rep)
+}
 
 // noteTakeover records a pair's takeover report and hands it to the hook.
 func (r *Runtime) noteTakeover(rep TakeoverReport) {

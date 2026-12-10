@@ -4,6 +4,7 @@ import (
 	"github.com/joyautomation/nautilus/internal/dialect"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -220,6 +221,9 @@ func TestTimerPresetLandsInTheTag(t *testing.T) {
 func TestParseTime(t *testing.T) {
 	cases := map[string]int64{
 		"T#10S": 10000, "t#500ms": 500, "T#1h30m": 5400000, "TIME#1.5s": 1500, "T#2d": 172800000, "T#1_000ms": 1000,
+		// #1811: exact, LT# and LTIME# alike, to a DINT's last millisecond.
+		"LT#5s": 5000, "LTIME#1.5s": 1500, "T#2000us": 2, "T#1d_2h": 93600000,
+		"T#24d20h31m23s647ms": 2147483647,
 	}
 	for in, want := range cases {
 		got, ok := parseTime(in)
@@ -231,6 +235,123 @@ func TestParseTime(t *testing.T) {
 		if _, ok := parseTime(bad); ok {
 			t.Errorf("parseTime(%q) accepted", bad)
 		}
+	}
+	// #1811: the old reader wrote these as 2, 1001, 2592000000, MinInt64
+	// and 500.
+	for bad, why := range map[string]string{
+		"T#1.5ms":             "the time literal T#1.5ms is finer than the millisecond a TIME holds",
+		"T#1.0005s":           "is finer than the millisecond a TIME holds",
+		"T#30d":               "the time literal T#30d is beyond the DINT of milliseconds Logix keeps a TIME in",
+		"T#24d20h31m23s648ms": "beyond the DINT",
+		"T#106751991168d":     "is longer than a TIME holds",
+		"T#500":               "the time literal T#500 is without a unit: write T#500ms",
+		"T#1500us":            "finer than the millisecond",
+		"T#-5s":               "the time literal T#-5s is negative, which a Logix timer preset cannot be",
+		"T#T#5s":              "the time literal T#T#5s is not a duration",
+	} {
+		if ms, ok := parseTime(bad); ok {
+			t.Errorf("parseTime(%q) = %d, want it refused", bad, ms)
+		}
+		if got := timeWhy(bad); !strings.Contains(got, why) {
+			t.Errorf("timeWhy(%q) = %q, want %q", bad, got, why)
+		}
+	}
+}
+
+// TestTimeLiteralsRefusedByLine (#1811): a time literal Logix cannot hold
+// exactly is refused where it is written, with the reason, on every path:
+// a TIME start value, a timer preset in a rung, an ST assignment and an
+// FBD instance's PT. None is written as another value.
+func TestTimeLiteralsRefusedByLine(t *testing.T) {
+	ld := `PROGRAM P
+VAR
+  Go : BOOL; Done : BOOL; t : TON; u : TON; v : TON;
+  d : TIME := T#1.5ms;
+  e : TIME := T#30d;
+END_VAR
+LD
+  RUNG a  Go t:TON(PT := T#30d) ( Done )
+  RUNG b  Go u:TON(PT := d) v:TON(PT := e) ( Done )
+END_LD
+END_PROGRAM`
+	_, diags, err := Write(ld, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"d: the time literal T#1.5ms is finer than the millisecond a TIME holds",
+		"e: the time literal T#30d is beyond the DINT",
+		"t:TON: preset: the time literal T#30d is beyond the DINT",
+	}
+	for _, w := range want {
+		if !slices.ContainsFunc(diags, func(d Diag) bool { return strings.Contains(d.Message, w) }) {
+			t.Errorf("no diagnostic %q in %v", w, diags)
+		}
+	}
+	_, diags, _ = WriteProgram("p.st", "PROGRAM P\nVAR x : TIME; END_VAR\nx := T#30d;\nEND_PROGRAM\n", Options{Controller: "C"})
+	if !slices.ContainsFunc(diags, func(d Diag) bool { return strings.Contains(d.Message, "T#30d is beyond the DINT") && d.Line == 3 }) {
+		t.Errorf("ST x := T#30d: %v", diags)
+	}
+	_, diags, err = WriteRoutine("P.fbd", `PROGRAM P
+VAR_EXTERNAL Go : BOOL; Done : BOOL; END_VAR
+VAR
+    t : TON := (PT := T#30d);
+END_VAR
+FBD
+  t(IN := Go)
+  Done := t.Q
+END_FBD
+END_PROGRAM`, Options{Controller: "C", Program: "P", Routine: "Main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(diags, func(d Diag) bool {
+		return strings.Contains(d.Message, "t.PT: the time literal T#30d is beyond the DINT") && d.Line == 4
+	}) {
+		t.Errorf("FBD PT := T#30d: %v", diags)
+	}
+	_, diags, err = WriteRoutine("P.fbd", `PROGRAM P
+VAR_EXTERNAL Go : BOOL; Done : BOOL; END_VAR
+VAR
+    t : TON;
+END_VAR
+FBD
+  t(IN := Go, PT := T#1.5ms)
+  Done := t.Q
+END_FBD
+END_PROGRAM`, Options{Controller: "C", Program: "P", Routine: "Main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(diags, func(d Diag) bool {
+		return strings.Contains(d.Message, "the time literal T#1.5ms is finer than the millisecond") && d.Line == 7
+	}) {
+		t.Errorf("FBD call PT := T#1.5ms: %v", diags)
+	}
+	_, diags, err = WriteRoutine("P.fbd", `PROGRAM P
+VAR_EXTERNAL Go : BOOL; Done : BOOL; END_VAR
+VAR
+    d : TIME := T#30d;
+    t : TON;
+END_VAR
+FBD
+  t(IN := Go, PT := d)
+  Done := t.Q
+END_FBD
+END_PROGRAM`, Options{Controller: "C", Program: "P", Routine: "Main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(diags, func(d Diag) bool {
+		return strings.Contains(d.Message, "d: the time literal T#30d is beyond the DINT") && d.Line == 4
+	}) {
+		t.Errorf("FBD d : TIME := T#30d: %v", diags)
+	}
+	_, diags, _ = Write("PROGRAM P\nVAR x : DINT; END_VAR\nLD\n  RUNG a { x := T#30d + x; }\nEND_LD\nEND_PROGRAM\n", Options{})
+	if !slices.ContainsFunc(diags, func(d Diag) bool {
+		return strings.Contains(d.Message, "the literal T#30d (beyond the DINT") && d.Line == 4
+	}) {
+		t.Errorf("LD x := T#30d + x: %v", diags)
 	}
 }
 
@@ -1516,5 +1637,121 @@ func TestLintPragmaStaysOutOfRungComment(t *testing.T) {
 		if got := rungs[i].Comment; got != want {
 			t.Errorf("rung %d comment = %q, want %q", i, got, want)
 		}
+	}
+}
+
+// STRUCT EXTENDS: a Logix UDT has no inheritance, so the writer gives the
+// extension the flat member list, base members first, and the member
+// paths a program uses (P101.Speed, through a chain) resolve against it.
+func TestStructExtendsIsFlatUDT(t *testing.T) {
+	lib := `TYPE
+  Motor : STRUCT
+    Run   : BOOL;
+    Speed : REAL;
+  END_STRUCT;
+  Pump : STRUCT EXTENDS Motor
+    Flow : REAL;
+  END_STRUCT;
+  Skid : STRUCT EXTENDS Pump
+    Level : DINT;
+  END_STRUCT;
+END_TYPE
+`
+	ladder := `PROGRAM P
+VAR_EXTERNAL
+    S1  : Skid;
+    Out : BOOL;
+END_VAR
+LD
+  RUNG r S1.Run GT(S1.Speed, 1.0) ( Out )
+END_LD
+END_PROGRAM
+`
+	f := mustWrite(t, ladder, Options{Libs: []string{lib}})
+	var skid *l5x.DataType
+	for _, d := range f.Controller.DataTypes {
+		if d.Name == "Skid" {
+			skid = d
+		}
+		if d.Name == "Pump" || d.Name == "Motor" {
+			t.Errorf("only the types a tag uses are written, got %s", d.Name)
+		}
+	}
+	if skid == nil {
+		t.Fatalf("no Skid UDT in %+v", f.Controller.DataTypes)
+	}
+	var names []string
+	for _, m := range skid.Members {
+		names = append(names, m.Name)
+	}
+	if got := strings.Join(names, ","); got != "Run,Speed,Flow,Level" {
+		t.Errorf("Skid members = %s, want Run,Speed,Flow,Level", got)
+	}
+	if rungs := f.Controller.Programs[0].Routines[0].Rungs; rungs[0].Text != "XIC(S1.Run)GT(S1.Speed,1.0)OTE(Out);" {
+		t.Errorf("rung = %q", rungs[0].Text)
+	}
+}
+
+// A STRUCT EXTENDS chain the writer cannot flatten is refused, never
+// written as a UDT with members missing: a member repeating the base's, a
+// missing base, a cycle. (The compiler refuses these first; the writer does
+// not rely on that.)
+func TestStructExtendsUnflattenableIsRefused(t *testing.T) {
+	ladder := "PROGRAM P\nVAR_EXTERNAL\n  S1 : Pump;\n  Y : BOOL;\nEND_VAR\nLD\n  RUNG r S1.Run ( Y )\nEND_LD\nEND_PROGRAM\n"
+	for name, lib := range map[string]string{
+		"repeated member": "TYPE\n Motor : STRUCT\n  Run : BOOL;\n  Speed : REAL;\n END_STRUCT;\n Pump : STRUCT EXTENDS Motor\n  speed : DINT;\n END_STRUCT;\nEND_TYPE\n",
+		"missing base":    "TYPE\n Pump : STRUCT EXTENDS Missing\n  Run : BOOL;\n END_STRUCT;\nEND_TYPE\n",
+		"cycle":           "TYPE\n Motor : STRUCT EXTENDS Pump\n  Run : BOOL;\n END_STRUCT;\n Pump : STRUCT EXTENDS Motor\n  Flow : REAL;\n END_STRUCT;\nEND_TYPE\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, diags, err := Write(ladder, Options{Libs: []string{lib}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, d := range diags {
+				if d.Rule == ruleType && strings.Contains(d.Message, "TYPE Pump") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("want a %s refusal naming TYPE Pump, got %s", ruleType, joinDiags(diags))
+			}
+		})
+	}
+}
+
+// #1713: a rung that ends on a call of a block with no VAR_OUTPUT passes
+// the writer but fails the Studio 5000 build (RxCMP_E_AUDIT_OUTPUTS).
+func TestRungEndingOnABlockWithNoOutputRefused(t *testing.T) {
+	blk := func(outs string) string {
+		return "FUNCTION_BLOCK Outer\nVAR_INPUT Go : BOOL; END_VAR\n" + outs + "VAR n : DINT; END_VAR\nLD\n RUNG r0 Go { n := 1 }\nEND_LD\nEND_FUNCTION_BLOCK\n"
+	}
+	prog := func(rung string) string {
+		return "PROGRAM P\nVAR_EXTERNAL A : BOOL; B : BOOL; END_VAR\nVAR o : Outer; END_VAR\nLD\n" + rung + "\nEND_LD\nEND_PROGRAM\n"
+	}
+	cases := []struct {
+		name, src string
+		refused   bool
+	}{
+		{"alone", blk("") + prog("RUNG r0 o:Outer(Go := A)"), true},
+		{"after a contact", blk("") + prog("RUNG r0 B o:Outer(Go := A)"), true},
+		{"with a VAR_OUTPUT", blk("VAR_OUTPUT Q : BOOL; END_VAR\n") + prog("RUNG r0 o:Outer(Go := A)"), false},
+		{"with a coil after", blk("") + prog("RUNG r0 o:Outer(Go := A) ( B )"), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			diags, err := Check(c.src)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			got := hasDiag(diags, ruleFBNoOutput, "VAR_OUTPUT")
+			if got != c.refused {
+				t.Errorf("refused = %v, want %v:\n%s", got, c.refused, joinDiags(diags))
+			}
+			if c.refused && !hasDiag(diags, ruleFBNoOutput, "or put a coil after") {
+				t.Errorf("message lacks the coil fix:\n%s", joinDiags(diags))
+			}
+		})
 	}
 }

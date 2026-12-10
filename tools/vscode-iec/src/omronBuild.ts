@@ -6,8 +6,13 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { cliCommand, cliExecOptions } from "./cli";
+import { errorAwareChannel, showError } from "./errorPopup";
 
-const execCLI = promisify(execFile);
+// This module is also loaded by the web extension. Only native commands
+// use the Node process runner, so wait until one of them is invoked.
+function execCLI(file: string, args: string[], options: ReturnType<typeof cliExecOptions>) {
+  return promisify(execFile)(file, args, options);
+}
 
 async function saveProjectInputs(root: vscode.Uri, names: string[]): Promise<void> {
   for (const doc of vscode.workspace.textDocuments) {
@@ -284,11 +289,11 @@ function reportCJ1Error(output: vscode.OutputChannel, error: unknown): void {
   const message = failure?.stderr?.trim() || (error instanceof Error ? error.message : String(error));
   output.show(true);
   output.appendLine(message);
-  void vscode.window.showErrorMessage(message);
+  void showError(message);
 }
 
 export function registerCJ1Build(currentEndpoint: () => string | undefined): vscode.Disposable {
-  const output = vscode.window.createOutputChannel("Nautilus CJ1");
+  const output = errorAwareChannel("Nautilus CJ1");
   const command = vscode.commands.registerCommand("nautilus.omron.buildProject", async () => {
     const root = await pickCJ1Folder();
     if (!root) return;
@@ -310,14 +315,14 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
       } else if (manifest.sourceFormat === undefined) {
         await saveProjectInputs(root.uri, ["program.cxt", "settings.json"]);
       }
-      const {stdout} = await promisify(execFile)(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
+      const {stdout} = await execCLI(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
       output.appendLine(stdout.trim());
       const report = JSON.parse(stdout);
       void vscode.window.showInformationMessage(`Built ${report.model}: ${report.output}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       output.appendLine(message);
-      void vscode.window.showErrorMessage(message);
+      void showError(message);
     }
   });
   let changingController = false;
@@ -347,7 +352,7 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
     if (!endpoint) return;
     output.show(true);
     try {
-      const {stdout} = await promisify(execFile)(cliCommand(), ["omron", "status", "-diagnostic", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
+      const {stdout} = await execCLI(cliCommand(), ["omron", "status", "-diagnostic", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
       const report = JSON.parse(stdout);
       const mode = modeName(report.status.mode) ?? `Unknown mode ${report.status.mode}`;
       const hex = (value: number) => value.toString(16).toUpperCase().padStart(4, "0");

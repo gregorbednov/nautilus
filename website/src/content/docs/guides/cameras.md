@@ -36,6 +36,7 @@ cameras:
 | `url` | The stream or still. Never a user name or password in it: the manifest is refused. |
 | `snapshot-url` | A JPEG URL the controller fetches for the still, for a kind whose `url` is a stream. |
 | `credentials` | `true` when the camera wants a user name and password. They are kept in the secrets file, never in the manifest. |
+| `auth` | `digest` or `basic`: the scheme the credentials go out in, pinned. Leave it out and the controller answers in the scheme the camera asks for (see below). `basic` sends the password with every request, unasked (HTTP); it is refused on an `onvif` camera. Needs `credentials: true`. |
 | `interval` | Seconds between stills on the asset page (default 5, 1 to 3600). |
 | `max-viewers` | How many people may watch the camera live at once (default 2, up to 16). |
 | `snapshot-on-alarm` | `true` keeps a still when an alarm on the asset's equipment activates (see [Pictures when an alarm activates](#pictures-when-an-alarm-activates)). Needs a still: a `snapshot-url`, or a kind that has one. |
@@ -55,7 +56,13 @@ naut alarms secrets set camera.bin-top
 controller reads the file when a picture is asked for, so a changed password
 needs no restart. It speaks basic and digest authentication to the camera, and
 sends nothing until the camera asks for credentials, then only in the scheme it
-asked for. Over plain `http://` that is the password in the clear (basic) or
+asked for. A camera that has asked for digest is never sent basic after it, but
+that is trust on first use: something in the middle of a camera that has not
+asked yet (after a restart, or on a new RTSP connection) can ask for basic and
+be answered. Set `auth: digest` on a camera that speaks digest to close that:
+the password then never goes out in basic. A digest (and the ONVIF token)
+still gives someone on the plant network a hash to attack offline: `https://`
+is the real fix where the camera has it. Over plain `http://` that is the password in the clear (basic) or
 hashed (digest) on the plant network: `naut check` warns, and a camera that has
 `https://` should use it. A URL with a user name, password or token in its query
 (`?user=`, `?pwd=`, `?token=`) is refused like one with them in its authority.
@@ -244,10 +251,27 @@ the playlist and every segment, as a browser does (one 60-second window each, af
 | two streams watched | 7.6% of one core | 7.6% | 47 MB (peak 49 MB) |
 
 The second stream cost about 1.7 points of one core more than the first: well
-under a tenth of one core per stream at this size. The whole-board figure counts the
+under a tenth of one core per stream at this size.
+
+Measured again on the same board and kernel (6.6.157-rt79), with a controller
+built from the current source, and with **four streams at once**, the most a
+controller relays (one person may hold two, so two of the four were watched from
+the board itself over its loopback, which adds two small fetch loops to the
+whole-board figure):
+
+| | the controller process | whole board (both cores) | the process's memory |
+|---|---|---|---|
+| idle, no viewer | 1.8% of one core | 5.0% | 35 MB |
+| one stream watched | 5.9% of one core | 6.8% | 45 MB |
+| four streams watched | 12.3% of one core | 16.2% | 62 MB (peak 63 MB) |
+
+Four streams cost about 2.5 points of one core each, over idle. Available memory stayed above
+730 MB, the board has no swap, and every viewer received every segment. The source
+here was a stand-in RTSP server (an in-tree fake camera replaying a real 1280x720
+H.264 clip, 15 frames a second, about 1.7 Mbit/s), not a camera. The whole-board figure counts the
 kernel's network threads, which on a PREEMPT_RT kernel run as threads of their own.
-Treat it as one measurement of one board, not a guarantee: other bitrates, more cameras
-and slower links have not been measured, and a controller that is also running a
+Treat it as two measurements of one board, not a guarantee: other bitrates and
+slower links have not been measured, and a controller that is also running a
 real program was not measured either (the program here was an empty one).
 
 Starting `naut run` on such a board builds the screens first, and on these two cores
@@ -264,6 +288,16 @@ four minutes with no stall: the picture started within a few seconds, the buffer
 2 to 4 seconds, and the browser dropped 15 of 1703 frames. The meter read 1.7 to
 2.2 Mbit/s. That was a webcam behind a stand-in RTSP server, not an IP camera with
 its own: such a camera's address, credentials and quirks have not been tried.
+
+The kit's player was also run on a stand-in RTSP server (an in-tree fake camera
+replaying a real 1280x720 H.264 test-pattern clip) in Chrome 157 on Linux: the
+asset page's Watch live played it at 1280x720 for 55 seconds, dropping 3 of the 379
+frames it was given (the stand-in's pacing was not exact, so the frame rate is not a result), with the meter at 2.1 Mbit/s. On the same project an alarm on the asset's
+equipment, with `snapshot-on-alarm: true` and a `snapshot-url` (a JPEG served by a
+local web server, not by the stand-in), kept a 44 KB still at the moment the alarm activated,
+journalled as `camera.snapshot` against the alarm's occurrence, and the page then
+loaded it (journalled as `camera.snapshot-view`). Neither a real camera's own RTSP
+server nor a media server's has been tried.
 
 ### In the playground
 

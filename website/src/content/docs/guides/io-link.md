@@ -4,11 +4,12 @@ description: Sensors on an IO-Link master's ports as typed tags decoded from the
 ---
 
 :::caution[Preview]
-Run against virtual masters (the Pepperl+Fuchs, ifm and SICK address spaces
-built from their manuals), not yet against a real master. The node ids for the
-ifm and SICK masters are marked `unverified` in their profiles until someone
-reads them off a real device. Try it against your master before you depend on
-it.
+Preview because verification on a real master is still open
+([#1044](https://github.com/joyautomation/nautilus/issues/1044)). It has run
+against virtual masters (the Pepperl+Fuchs, ifm and SICK address spaces built
+from their manuals). The node ids for the ifm and SICK masters are marked
+`unverified` in their profiles until someone reads them off a real device. Try
+it against your master before you depend on it.
 :::
 
 An IO-Link master is an ordinary OPC UA device (see
@@ -65,6 +66,22 @@ therefore *armed*:
 A master whose profile has no "valid" flag cannot drop it: a wrong device on
 its port is sent the master's last process data out until you stop it, and
 `naut devices show` and `naut check` say so for that master.
+
+## With `device-commands: members`
+
+A project on `device-commands: members` (the way forward; `naut check` suggests
+it, and `naut devices migrate` (v0.24) moves a project over in one change) spells these
+names as members of the port: `LEVEL1.Identity`, `LEVEL1.IdentityFault`, a
+command `LEVEL1.Cmd.Mode` per item, and `LEVEL1.Cmd.Rearm`. The port's struct
+and its fields (`LEVEL1.Level`) keep their names.
+
+Three things differ, and the migration report names them: `Rearm` is an event
+(a program that holds it TRUE presses it once, and releasing it sends FALSE);
+the identity-fault alarm gets a new id (it is a rule on `LEVEL1.IdentityFault`
+now), so a history series or page that named the old id must be updated; and
+quality is reported per member. A master's raw process data out (a port with no
+`ports:` entry) is not written in this mode: `naut check` tells you to give the
+port an entry.
 
 ## Parameters
 

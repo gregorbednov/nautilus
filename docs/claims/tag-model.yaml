@@ -167,11 +167,12 @@ claims:
       - go ./internal/project TestUnknownTypeIsAnError
   - id: TAG-015
     claim: >-
-      A function-block type is refused as a tag type, since an instance is
-      program state, not a tag; so is a type that holds one: an array of a
-      standard or project block at any nesting, and a TYPE whose STRUCT has a
-      block member. A manifest tag with no type: that a program declares as
-      one of these is refused at load the same way.
+      A function-block type is refused as the type of a tag in any role but
+      state (a state tag holds one block instance, TAG-059); a type that
+      holds blocks is refused on every role: an array of a standard or
+      project block at any nesting, and a TYPE whose STRUCT has a block
+      member. A manifest tag with no type: that a program declares as one of
+      these is refused at load the same way.
     source: "#a-tags-type"
     tests:
       - go ./internal/project TestTagTypeAndInitMustAgree
@@ -688,3 +689,79 @@ claims:
       - go ./runtime TestTypedOutputZeroIsNotPushedUntilWritten
       - go ./runtime TestTypedOutputZeroIsNotPushedOnTakeover
       - go ./runtime TestTypedInputStillFaultsUntilDelivered
+  - id: TAG-058
+    claim: >-
+      The first scan at start waits for the field drivers' first delivery
+      (or first failed attempt) up to 2 s: nothing runs or is sent before
+      it, FIRST_SCAN() is TRUE on that scan with the delivered inputs, the
+      wait is no elapsed time to a timer or dt, and past 2 s the scan
+      starts with a warning naming the drivers.
+    source: "#the-first-scan-waits-for-the-inputs"
+    tests:
+      - go ./runtime TestFirstScanWaitsForInputs
+      - go ./runtime TestFirstScanHoldIsInvisibleToTheProgram
+      - go ./runtime TestFirstScanWaitGivesUpWithAWarning
+      - go ./runtime TestFirstScanDoesNotWaitForADriverThatCannotSay
+      - go ./runtime TestFirstScanTaskWaitsForTheMainRead
+      - go ./runtime TestFirstScanWaitFollowsTheClock
+      - go ./optommp TestInputsReadyAfterAFailedFirstAttempt
+      - go ./server TestStateShowsTheInputsWait
+  - id: TAG-059
+    claim: >-
+      A state tag may hold one function-block instance (a global block
+      instance), declared by type: or a GVL's VAR_GLOBAL. One program calls
+      it; a second calling program is refused at load and by an online edit,
+      and a FUNCTION_BLOCK or FUNCTION body cannot call one. Other programs
+      read its inputs and outputs and write its inputs; an output or
+      internal written, or an internal read, by a non-caller is refused.
+      Another task reads it whole as of the caller's last scan, an input it
+      writes is taken in by the caller's next call, and the two run
+      concurrently without a data race. init: sets inputs and outputs by
+      name. An online edit changing the held block's layout is refused.
+    source: "#a-global-block-instance"
+    tests:
+      - go ./lang/st TestGlobalInstanceCallerOwnsIt
+      - go ./lang/st TestGlobalInstanceNonCallerRules
+      - go ./runtime TestGlobalInstanceCalledByOneProgramReadByAnother
+      - go ./runtime TestGlobalInstanceInputWrittenByANonCaller
+      - go ./runtime TestGlobalInstanceTwoCallersRefused
+      - go ./runtime TestGlobalInstanceAcrossTasksRaceFree
+      - go ./runtime TestGlobalInstanceOnlineEdit
+      - go ./runtime TestGlobalInstanceInit
+      - go ./cmd/naut TestCheckGoldenGlobalInstance
+      - go ./cmd/naut TestCheckGoldenGlobalInstanceRefusals
+    note: >-
+      The race-free claim holds under go test -race, which CI's race job
+      runs. Not yet published, or translated by the vendor writers (#1661).
+  - id: TAG-060
+    claim: >-
+      A global block instance across a restart and a takeover behaves as a
+      local instance of the program that calls it. A start or a cold
+      takeover resets it to its declaration and init:. Under retain: (or
+      VAR_GLOBAL RETAIN) it is then restored variable by variable, edge
+      memory included; a variable the block no longer has is dropped, a new
+      one or one whose saved value no longer fits keeps its declaration or
+      init:, and a block that keeps time against the clock (TON, TOF, TP,
+      PID) starts over. A redundant pair carries it in the state image with
+      the frame of the program that calls it: a hot takeover goes on with
+      it, its clock slots moved to the new leader's clock and a READ or
+      WRITE ticket of the old controller forgotten (it reports lost, and a
+      WRITE is not sent again). An image is the same whichever program
+      calls it, before, between and after the swaps of an online edit that
+      adds, removes or moves the call. A standby whose block is laid out
+      differently says the carried tags differ and goes cold.
+    source: "#a-global-block-instance"
+    tests:
+      - go ./runtime TestGlobalInstanceRetainedAcrossARestart
+      - go ./runtime TestGlobalInstanceRetainedAcrossAChangedBlock
+      - go ./runtime TestHotTakeoverCarriesGlobalInstances
+      - go ./runtime TestColdTakeoverResetsGlobalInstances
+      - go ./runtime TestPairCarriesAGlobalInstanceAcrossCallEdits
+      - go ./runtime TestShadowRefusesAGlobalInstanceOfAnotherLayout
+      - go ./runtime TestCarriedLayoutWithoutInstancesUnchanged
+      - go ./runtime TestHotTakeoverCarriesARetainedInstanceThatLostItsCaller
+      - go ./runtime TestHotTakeoverResetsAnInstanceTheImageLacks
+      - go ./runtime TestImageCarriesAnInstanceWithItsCallersFrame
+      - go ./runtime TestCallerCommitKeepsAReplacedInstance
+      - go ./cmd/naut TestCheckGoldenGlobalInstancePairAndRetain
+      - go ./cmd/naut TestPairStatusSaysTheCarriedTagsDiffer

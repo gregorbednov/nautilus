@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -26,6 +27,7 @@ import (
 // reset: false means takeover resets them (cold).
 func (r *Runtime) hotTakeover(h *HotImage, why string, had bool) bool {
 	rep := TakeoverReport{At: time.Now(), ImageAge: -1, OldestFrameAge: -1, Term: r.strm.doneTerm}
+	rep.RetainFromSelf = r.strm.selfLoaded && !mutRuntime("self_load_unreported")
 	if t, ok := r.coord.(Termed); ok && rep.Term == 0 {
 		rep.Term = t.Term()
 	}
@@ -34,7 +36,7 @@ func (r *Runtime) hotTakeover(h *HotImage, why string, had bool) bool {
 		if !rep.Hot {
 			rep.NoHandBack = nohb
 		}
-		r.noteTakeover(rep)
+		r.strm.pending = &rep // noted once takeover() is done (reportTakeover)
 	}()
 	cold := func(reason string) bool {
 		rep.Reason = reason
@@ -179,11 +181,52 @@ func (r *Runtime) hotTakeover(h *HotImage, why string, had bool) bool {
 	if h.tags != nil && !mutRuntime("hot_globals_not_carried") {
 		cs := r.carried
 		for i, ok := range h.tags.have {
-			if ok {
-				_ = r.tags.WriteGlobal(cs.keys[i], h.tags.vals[i])
+			if !ok {
+				continue
 			}
+			v := h.tags.vals[i]
+			if v.Kind == ir.TypeFB {
+				// A global block instance goes on as a local one does:
+				// its clock slots moved to this clock by the frames' one
+				// leader reference, and no ticket of the old host's.
+				v = ir.CloneValue(v)
+				ref := h.refMs
+				if ref == 0 {
+					ref = h.tags.at[i]
+				}
+				f := &ir.Frame{Slots: []ir.Value{v}}
+				if !mutRuntime("hot_global_instance_not_rebased") {
+					ir.RebaseFrame(f, nowMs-(ref+since))
+				}
+				if !mutRuntime("hot_global_instance_ticket_carried") {
+					ir.ForgetHost(f)
+				}
+				v = f.Slots[0]
+			}
+			r.tags.installCarried(cs.keys[i], v)
 		}
 	}
+	// A global instance the image does not hold (nothing carried it this
+	// image) is never this controller's own: it goes back to its
+	// declaration and, retained, to its retained value, as on a cold
+	// takeover. The image's are as of the image, the retain file's at best
+	// as of the same.
+	if !mutRuntime("hot_missing_instance_kept") {
+		rep.InstancesReset = r.resetMissingInstances(func(name string) bool {
+			if h.tags == nil || r.carried == nil {
+				return false
+			}
+			i, ok := r.carried.index[ir.NameKey(name)]
+			return ok && h.tags.have[i]
+		})
+		if mutRuntime("hot_instance_reset_unreported") {
+			rep.InstancesReset = nil
+		}
+		for _, l := range rep.InstancesReset {
+			slog.Warn("runtime: hot takeover: a global block instance did not go on: " + l)
+		}
+	}
+	r.pendingInsts = nil
 	rep.Hot = true
 	slog.Info("runtime: hot takeover: the old leader's frames and tags go on from its newest image",
 		"term", h.Term, "seq", h.Seq, "age", h.Age.Round(time.Millisecond), "since_arrival", time.Duration(since)*time.Millisecond)
@@ -202,6 +245,7 @@ func (r *Runtime) hotPrecheck(h *HotImage, lead retain.State) string {
 	if len(h.tasks) != len(progs) {
 		return fmt.Sprintf("the image has %d tasks, this controller runs %d", len(h.tasks), len(progs))
 	}
+	replay := map[string]string{}
 	for _, np := range progs {
 		t, ok := h.tasks[np.name]
 		if !ok {
@@ -215,6 +259,7 @@ func (r *Runtime) hotPrecheck(h *HotImage, lead retain.State) string {
 		swaps := edited && lead.ProgramBases[np.name] == build && sourceHash(src) != build && sourceHash(src) != run
 		if swaps {
 			run = sourceHash(src)
+			replay[np.name] = src
 		}
 		if run != t.source && !mutRuntime("hot_source_unchecked") {
 			return "task " + np.name + " runs another source than the image's (an online edit not streamed yet?)"
@@ -235,6 +280,16 @@ func (r *Runtime) hotPrecheck(h *HotImage, lead retain.State) string {
 			}
 		}
 	}
+	// The edits go in as one group, as loadRetained will put them in: it
+	// must take them all (a call moved between two of them included).
+	if len(replay) > 0 && !mutRuntime("hot_replay_unchecked") {
+		// A switchover of an earlier leadership may still be marked here
+		// (a hand-back's check runs before the takeover ends it): the
+		// replay itself runs after, so it is no reason to refuse.
+		if _, err := r.swapGroup(replay, false, true); err != nil && !errors.Is(err, ErrSwitching) {
+			return "the image's online edits do not go in here together: " + err.Error()
+		}
+	}
 	return ""
 }
 
@@ -252,6 +307,11 @@ func (p *Program) layoutOf(src string) (string, error) {
 	p.mu.Unlock()
 	prog, err := lowerSource(src, opts)
 	if err != nil {
+		return "", err
+	}
+	// The edit's expressions must compile too, or the swap after the
+	// image's values are in would fail.
+	if _, err := p.compileExprs(src, opts); err != nil {
 		return "", err
 	}
 	return prog.Layout(), nil

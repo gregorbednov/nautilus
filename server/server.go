@@ -358,11 +358,14 @@ type Options struct {
 	// Auth with auth.oidc and Users (the pins and sign-outs live beside the
 	// users file); without them it is ignored. OIDCRedirectURL is
 	// auth.oidc.redirect-url: "" derives the redirect URI from a trusted
-	// Host.
+	// Host. OIDCIssuer is auth.oidc.issuer: on a redundant pair a name is
+	// pinned from the other controller's sign-in only when that sign-in's
+	// issuer is this one (#710); "" pins none that way.
 	// The seam's type is internal (internal/oidcseam): not stable Go API
 	// while #708 is open.
 	OIDC            oidcseam.Provider
 	OIDCRedirectURL string
+	OIDCIssuer      string
 
 	// Users is the controller's users file (#708): a personal access token
 	// it holds is a credential acting as "user:<name>", with the grants
@@ -450,6 +453,9 @@ type Options struct {
 	// SessionLog, on a redundant pair, carries browser sessions through the
 	// pair's operator log so they survive a takeover (#716).
 	SessionLog *SessionLog
+	// GrantsLog, on a redundant pair, carries the role grants changed live
+	// (#1568) through the pair's operator log, so a takeover keeps them.
+	GrantsLog *GrantsLog
 
 	// HMI, when set, serves a built HMI — a SvelteKit `adapter-static`
 	// build, or any other static SPA bundle — at "/", so the controller is
@@ -497,6 +503,26 @@ type Options struct {
 	// FieldTagWriter handles explicit operator writes to device-owned tags.
 	// Returning false lets the ordinary tag writer handle the request.
 	FieldTagWriter func(context.Context, string, any) (bool, error)
+
+	// Fronted, when set, stands in for the runtime's own program view on
+	// a server fronting a controller it does not run (`naut siemens
+	// serve`): that runtime runs no program, so it has no locals to stream
+	// and no declared types for /api/meta. Each field left nil falls back
+	// to the runtime's.
+	Fronted *Fronted
+}
+
+// Fronted is the program view of a controller the server fronts but does
+// not run: what naut run would stream and describe for the same project.
+type Fronted struct {
+	// Locals is the program locals as the frame's "locals" carries them:
+	// keyed by the local's bare name, an FB instance or struct as a map of
+	// its members (runtime.AllLocals's shape).
+	Locals func() map[string]any
+	// TagTypes and LocalTypes are the declared types /api/meta reports
+	// (runtime.TagTypes and runtime.LocalTypes's shape).
+	TagTypes   func() map[string]*ir.Type
+	LocalTypes func() map[string]*ir.Type
 }
 
 // DriverStatus is a field driver's or publisher's health, rendered by the
@@ -628,10 +654,10 @@ type Server struct {
 	shelveTimes    []time.Duration
 	tagWriter      func(name string, value any) error
 	fieldTagWriter func(context.Context, string, any) (bool, error)
-
-	subRules []SubstituteRule // Options.Substitutes
-	subLog   *SubstituteLog   // Options.SubstituteLog
-	alarmLog *AlarmLog        // Options.AlarmLog
+	fronted        Fronted
+	subRules       []SubstituteRule // Options.Substitutes
+	subLog         *SubstituteLog   // Options.SubstituteLog
+	alarmLog       *AlarmLog        // Options.AlarmLog
 	// ack links (#715, acklink.go): Options.AckLinks, AckURL, AckLinkSignIn
 	ackLinks      *acklink.Keyring
 	ackURL        string
@@ -682,7 +708,10 @@ type Server struct {
 	tagGen  uint64
 	tagSnap map[string]any
 
-	users      *users.Store
+	users      userDirectory     // the users file; nil without Options.Users (users_wire.go)
+	live       *liveState        // the role grants changed live (#1568); nil without a users file
+	grantsWake wake              // told when grants change (livegrants.go)
+	grantsLog  *GrantsLog        // a pair's live role changes (livegrants_log.go)
 	leaderURLs map[string]string // Options.LeaderURLs
 	sessions   *sessions         // browser sign-ins; nil without users to sign in
 	signin     *signInGate
@@ -692,6 +721,8 @@ type Server struct {
 	oidcFlows    *oidcFlows
 	oidcTickets  *oidcTickets
 	oidcRedirect string
+	oidcIssuer   string
+	oidcPair     bool // a redundant pair's: names are pinned from the log too (#710)
 
 	// unforceAllChecked, when set (tests only), runs between clear-all's
 	// check of the forced tags and its clearing of them.
@@ -743,7 +774,7 @@ func New(rt *runtime.Runtime, opts ...Options) *Server {
 }
 
 // NewPlayground is New without the HTML pages and without the controller-only
-// route groups (mounts_controller.go: sign-in and OIDC, push, ack links, the
+// route groups (mounts_controller.go and push.go: sign-in and OIDC, push, ack links, the
 // pair's commands, the disk-facing I/O and config routes, IO-Link, the
 // historian), for the browser playground (cmd/naut-wasm) only. Not for a
 // controller: there nobody could sign in, acknowledge from a link or stage a
@@ -808,12 +839,16 @@ func newServer(rt *runtime.Runtime, opts ...Options) *Server {
 		s.shelveTimes = opts[0].AlarmShelveTimes
 		s.tagWriter = opts[0].TagWriter
 		s.fieldTagWriter = opts[0].FieldTagWriter
+		if f := opts[0].Fronted; f != nil {
+			s.fronted = *f
+		}
 		s.subRules = opts[0].Substitutes
 		s.subLog = opts[0].SubstituteLog
 		s.alarmLog = opts[0].AlarmLog
 		s.ackLinks, s.ackURL, s.ackLinkSignIn = opts[0].AckLinks, opts[0].AckURL, opts[0].AckLinkSignIn
 		s.inbound = opts[0].Inbound
 		s.notes, s.notesLog = opts[0].Notes, opts[0].NotesLog
+		s.grantsLog = opts[0].GrantsLog
 		s.mounts, s.frameHooks = opts[0].Mounts, opts[0].FrameHooks
 		if len(opts[0].ShownPermissions) > 0 {
 			s.shown = map[string]bool{}
@@ -835,15 +870,7 @@ func newServer(rt *runtime.Runtime, opts ...Options) *Server {
 	// The logs tell this server what they apply that it proposed, so an
 	// "outcome unknown" is resolved on evidence, and an alarm lapse is
 	// journalled (oplog_unknown.go, alarms_oplog.go).
-	if s.subLog != nil {
-		s.subLog.observe(s.unknowns.applied)
-	}
-	if s.alarmLog != nil {
-		s.alarmLog.observe(s.unknowns.applied, s.audit.recordBatch)
-	}
-	if s.notesLog != nil {
-		s.notesLog.observe(s.unknowns.applied)
-	}
+	s.observeLogs()
 	if len(opts) > 0 {
 		s.policy = opts[0].Auth
 		s.proxies = opts[0].TrustedProxies
@@ -857,25 +884,7 @@ func newServer(rt *runtime.Runtime, opts ...Options) *Server {
 			}
 			s.services[strings.ToLower(name)] = secret
 		}
-		if u := opts[0].Users; u != nil {
-			s.users = u
-			if s.policy != nil {
-				s.sessions = newSessions(s.policy.Session())
-				s.sessions.OnEnd(s.endSessionStreams)
-				if sl := opts[0].SessionLog; sl != nil {
-					sl.bind(s.sessions)
-					sl.OnLocal(s.journalLocalSession)
-				}
-				s.signin = newSignInGate()
-				if opts[0].OIDC != nil && s.policy.OIDC() {
-					s.oidc, s.oidcFlows, s.oidcTickets, s.oidcRedirect = opts[0].OIDC, newOIDCFlows(), newOIDCTickets(), opts[0].OIDCRedirectURL
-				}
-			}
-			u.OnChange(s.journalUsersChange)
-			u.OnHealth(s.journalUsersHealth)
-			// What changed while the controller was stopped.
-			u.CatchUp()
-		}
+		s.wireUsers(&opts[0])
 	}
 	if unavailable != nil {
 		s.audit.unavailable = unavailable.Error()
@@ -950,7 +959,7 @@ func (s *Server) frame(pats []string) Frame {
 		TS:      now.UnixMilli(),
 		Scans:   stats.Count,
 		Tags:    filterTags(s.tagsFrame(), pats),
-		Locals:  s.rt.AllLocals(),
+		Locals:  s.allLocals(),
 		Scan:    &stats,
 		Quality: filterQuality(qualityJSON(s.rt.Quality()), pats),
 		Drivers: s.driverStatus(now),
@@ -999,12 +1008,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/meta", s.handleMeta)
 	mux.HandleFunc("GET /api/parameters", s.handleParameters)
 	mux.HandleFunc("GET /api/parameters/patch", s.handleParametersPatch)
-	mux.HandleFunc("GET /api/notes", s.handleNotesList)
-	mux.HandleFunc("GET /api/notes/counts", s.handleNotesCounts)
-	mux.HandleFunc("GET /api/notes/{id}", s.handleNoteGet)
-	mux.Handle("POST /api/notes", s.audited("note.add", noteAddTarget, s.handleNoteAdd))
-	mux.Handle("POST /api/notes/{id}/revise", s.audited("note.revise", noteChangeTarget, s.handleNoteRevise))
-	mux.Handle("POST /api/notes/{id}/retract", s.audited("note.retract", noteChangeTarget, s.handleNoteRetract))
+	s.mountNotes(mux)
+	s.mountLiveGrants(mux)
 	mux.HandleFunc("GET /api/drivers", s.handleDrivers)
 	// Alarms: always registered, 404 when no engine — see server/alarms.go.
 	// Registering them unconditionally is what makes "this controller has
@@ -1040,6 +1045,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sfc/transition", s.audited("sfc.transition", sfcTarget(false), s.handleSFCTransition))
 	mux.HandleFunc("GET /api/cluster", s.handleCluster)
 	mux.HandleFunc("GET /api/audit", s.handleAudit)
+	mux.HandleFunc("GET /api/audit.csv", s.handleAuditCSV)
 	mux.HandleFunc("GET /api/me", s.handleMe)
 	if s.hmi != nil {
 		// The HMI owns "/" (and whatever paths its own build wants under
@@ -1081,44 +1087,10 @@ func apiNotFound(mux *http.ServeMux) http.Handler {
 	})
 }
 
-// wirePush starts Web Push when the controller has a VAPID key (#722). Only
-// New calls it, so the sender and its HTTP client stay out of the browser
-// build; the push routes are mounted only by New as well (mountPush).
-func (s *Server) wirePush(rt *runtime.Runtime, po *PushOptions) {
-	if po == nil || po.Key == nil {
-		return
-	}
-	ps, err := newPushService(s, po)
-	if err != nil {
-		slog.Error("push: not started", "error", err)
-		return
-	}
-	s.push, s.pushKey = ps, po.Key.Public()
-	rt.SetPush(ps)
-}
-
 // leaderTransport is the transport a standby forwards with.
 type leaderTransport interface {
 	http.RoundTripper
 	CloseIdleConnections()
-}
-
-// wireTLS puts the controller's certificate source in service: the leader
-// transport a standby dials with, and the journal entries for a reload or a
-// change of the leaf. Only New calls it (NewPlayground serves no TLS and no
-// standby), which keeps crypto/tls, HTTP/2 and the client transport out of
-// the browser build.
-func (s *Server) wireTLS(c *CertSource) {
-	s.tls, s.leaderTLS = c, c.leaderTransport()
-	c.OnReload(s.journalTLSReload)
-	s.tlsPin, _ = c.current()
-	// A connection to the leader was verified against the leaves
-	// accepted then; when they change, make it again. A change of
-	// the leaf served is said and journalled (tls.changed).
-	c.OnPinsChange(func() {
-		s.leaderTLS.CloseIdleConnections()
-		s.noteTLSChange()
-	})
 }
 
 // proxyStandby wraps mux so that on a standby replica, requests it cannot
@@ -1216,6 +1188,7 @@ func (s *Server) proxyStandby(routes *http.ServeMux, mux http.Handler) http.Hand
 				return
 			}
 			auditedAnswer(routes, w, r, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "1") // a client tries again: an election, a gate reopening
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 					"error": "no leader: this controller is standing by and no leader is known (an election is under way, or the pair cannot elect); try again shortly",
 				})
@@ -1242,6 +1215,7 @@ func (s *Server) proxyStandby(routes *http.ServeMux, mux http.Handler) http.Hand
 				return
 			}
 			auditedAnswer(routes, w, r, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "1") // a client tries again: an election, a gate reopening
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 					"error": "this replica holds the lease but its write gate is closed (its scans are not completing); try again shortly",
 				})
@@ -1989,8 +1963,8 @@ type metaResponse struct {
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(metaResponse{
-		Tags:         metaTags(s.rt),
-		Locals:       metaLocals(s.rt),
+		Tags:         metaTags(s.rt, s.fronted.TagTypes),
+		Locals:       metaLocals(s.rt, s.fronted.LocalTypes),
 		Inputs:       nonNilStrings(s.rt.Inputs()),
 		Outputs:      nonNilStrings(s.rt.Outputs()),
 		ScanTargetMs: s.rt.Stats().TargetMs,
@@ -2244,6 +2218,13 @@ func (s *Server) handleWriteTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.fieldTagWriter != nil {
+		if s.rt.Switching() != 0 {
+			refuseSwitching(w, runtime.ErrSwitching)
+			return
+		}
+		if refuseSwitching(w, s.rt.TakenOver()) {
+			return
+		}
 		if owned, err := s.fieldTagWriter(r.Context(), req.Name, req.Value); owned {
 			respondTagWrite(w, err)
 			return
@@ -2353,7 +2334,7 @@ func (s *Server) frontDoor(w http.ResponseWriter, req writeTagRequest, whole boo
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, runtime.ErrForced):
 		http.Error(w, err.Error(), http.StatusConflict)
-	case errors.Is(err, runtime.ErrSwitching):
+	case errors.Is(err, runtime.ErrSwitching), errors.Is(err, runtime.ErrNotRunning):
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	case whole && errors.Is(err, ir.ErrTypeMismatch):

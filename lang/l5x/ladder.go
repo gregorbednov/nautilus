@@ -50,8 +50,11 @@ var blockInstr = map[string]bool{
 // LadderOptions selects what a Ladder call draws.
 type LadderOptions struct {
 	// Routine selects one routine as "Program/Routine", or just
-	// "Routine" when the name is unambiguous. Empty draws every RLL
-	// routine in the export, each as its own group.
+	// "Routine" when the name is unambiguous, or by its scope as
+	// "Program:<name>/Routine" or "AOI:<name>/Routine" — the form
+	// ProjectOutline's refs use, which a program and an AOI sharing a
+	// name cannot confuse. Empty draws every RLL routine in the export,
+	// each as its own group.
 	Routine string
 	// AOIs includes the routines inside Add-On Instruction definitions.
 	AOIs bool
@@ -69,19 +72,7 @@ func Ladder(f *File, opts LadderOptions) (*ld.Model, error) {
 	if f == nil || f.Controller == nil {
 		return nil, fmt.Errorf("l5x: no controller to read routines from")
 	}
-	var all []owned
-	for _, p := range f.Controller.Programs {
-		for _, r := range p.Routines {
-			all = append(all, owned{p.Name, "Program:" + p.Name, r})
-		}
-	}
-	if opts.AOIs {
-		for _, a := range f.Controller.AOIs {
-			for _, r := range a.Routines {
-				all = append(all, owned{a.Name, "AOI:" + a.Name, r})
-			}
-		}
-	}
+	all := allRoutines(f, opts.AOIs)
 
 	var picked []owned
 	var skipped []string
@@ -90,7 +81,7 @@ func Ladder(f *File, opts LadderOptions) (*ld.Model, error) {
 			skipped = append(skipped, o.owner+"/"+o.r.Name+" ("+o.r.Type+")")
 			continue
 		}
-		if opts.Routine != "" && !routineMatches(o.owner, o.r.Name, opts.Routine) {
+		if opts.Routine != "" && !routineMatches(o, opts.Routine) {
 			continue
 		}
 		picked = append(picked, o)
@@ -100,8 +91,7 @@ func Ladder(f *File, opts LadderOptions) (*ld.Model, error) {
 			return nil, fmt.Errorf("l5x: no RLL routine matches %q (have: %s)",
 				opts.Routine, strings.Join(routineNames(all), ", "))
 		}
-		return nil, fmt.Errorf("l5x: no RLL routines in this export (have: %s)",
-			strings.Join(skipped, ", "))
+		return nil, noLadder(f, skipped)
 	}
 
 	name := f.TargetName
@@ -132,12 +122,12 @@ func Ladder(f *File, opts LadderOptions) (*ld.Model, error) {
 	return m, nil
 }
 
-// routineMatches accepts "Program/Routine" or a bare routine name.
-func routineMatches(owner, name, sel string) bool {
-	if strings.EqualFold(sel, name) {
-		return true
-	}
-	return strings.EqualFold(sel, owner+"/"+name)
+// routineMatches accepts "Owner/Routine", "<scope>/Routine" or a bare
+// routine name.
+func routineMatches(o owned, sel string) bool {
+	return strings.EqualFold(sel, o.r.Name) ||
+		strings.EqualFold(sel, o.owner+"/"+o.r.Name) ||
+		strings.EqualFold(sel, o.scope+"/"+o.r.Name)
 }
 
 // owned pairs a routine with the program or AOI that declares it.
@@ -145,6 +135,66 @@ type owned struct {
 	owner string
 	scope string // "Program:<owner>" or "AOI:<owner>" — see ld.Rung.Scope
 	r     *Routine
+}
+
+// allRoutines is every program's routine and, with aois, every Add-On
+// Instruction's, in export order.
+// NoLadderError is an export with no ladder (RLL) routine to draw. It
+// says what the export does hold: the controller and its modules, and the
+// routines in other languages, which the Logix outline opens. The I/O-only
+// hardware.L5X `naut logix import --project` writes is one: no routines at
+// all, so a viewer shows it as the hardware configuration it is.
+type NoLadderError struct {
+	Controller string
+	Processor  string
+	// Modules counts the I/O configuration's modules, the controller's own
+	// (Local) left out.
+	Modules int
+	// Routines are the routines in other languages, as "Owner/Name (TYPE)".
+	Routines []string
+}
+
+func (e *NoLadderError) Error() string {
+	ctrl := e.Controller
+	if e.Processor != "" {
+		ctrl += " (" + e.Processor + ")"
+	}
+	mods := fmt.Sprintf("%d module", e.Modules)
+	if e.Modules != 1 {
+		mods += "s"
+	}
+	if len(e.Routines) == 0 {
+		return fmt.Sprintf("l5x: no routines to draw: this export is a hardware configuration (controller %s, %s)", ctrl, mods)
+	}
+	return fmt.Sprintf("l5x: no ladder routines to draw: this export holds %s, open them from the Logix outline (controller %s, %s)",
+		strings.Join(e.Routines, ", "), ctrl, mods)
+}
+
+func noLadder(f *File, routines []string) *NoLadderError {
+	e := &NoLadderError{Controller: f.Controller.Name, Processor: f.Controller.ProcessorType, Routines: routines}
+	for _, m := range f.Controller.Modules {
+		if m.Name != "Local" {
+			e.Modules++
+		}
+	}
+	return e
+}
+
+func allRoutines(f *File, aois bool) []owned {
+	var all []owned
+	for _, p := range f.Controller.Programs {
+		for _, r := range p.Routines {
+			all = append(all, owned{p.Name, "Program:" + p.Name, r})
+		}
+	}
+	if aois {
+		for _, a := range f.Controller.AOIs {
+			for _, r := range a.Routines {
+				all = append(all, owned{a.Name, "AOI:" + a.Name, r})
+			}
+		}
+	}
+	return all
 }
 
 func routineNames(all []owned) []string {

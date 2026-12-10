@@ -417,7 +417,7 @@ func (r *Runtime) retimeSubstitutes() {
 // newer substitute.
 func (r *Runtime) AckSubstitutes(ids []uint64, by string) []Substitution {
 	if r.standby() {
-		return nil // see Restore: a standby's ack would be undone at its takeover
+		return nil // see Restore: a standby's ack would be undone at its takeover (and the takeover gate, below)
 	}
 	return r.ackSubstitutes(ids, by, false)
 }
@@ -436,6 +436,13 @@ func (r *Runtime) ackSubstitutes(ids []uint64, by string, replicated bool) []Sub
 	var evs []SubstituteEvent
 	t := r.tags
 	t.mu.Lock()
+	if !replicated && t.notTakenOverLocked() != nil {
+		// A pair's takeover still to run, as for Restore: the table it
+		// loads would replace this acknowledgement (#1788). An oplog entry
+		// (replicated) is applied regardless, on a standby too.
+		t.mu.Unlock()
+		return nil
+	}
 	for _, ss := range t.subs {
 		for i := range ss.entries {
 			e := &ss.entries[i]
@@ -623,14 +630,8 @@ func (r *Runtime) ownSubstituteCompanions(subs, comps []string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for i, n := range subs {
-		root := ""
-		for _, in := range r.inputs {
-			if ir.SameName(in, n) {
-				root = in
-				break
-			}
-		}
-		if root == "" {
+		root, ok := r.substitutableRoot(n)
+		if !ok {
 			return fmt.Errorf("substitutable %s is not a driver-bound input: only an input can be substituted", n)
 		}
 		r.subRoots[ir.NameKey(root)] = struct{}{}

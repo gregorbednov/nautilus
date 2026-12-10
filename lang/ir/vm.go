@@ -176,8 +176,15 @@ func execStmt(ctx *EvalCtx, s Stmt) error {
 		if step == 0 {
 			return fmt.Errorf("FOR step is zero")
 		}
-		for i := startV.I; (step > 0 && i <= endV.I) || (step < 0 && i >= endV.I); i += step {
+		i := startV.I
+		for (step > 0 && i <= endV.I) || (step < 0 && i >= endV.I) {
+			if n.Ranged && (i < n.Lo || i > n.Hi) {
+				return fmt.Errorf("FOR %s: %d is outside %s (%d..%d)", n.Var, i, n.Type, n.Lo, n.Hi)
+			}
 			ctx.Frame.Slots[n.Slot] = IntVal(i)
+			if s := ctx.Frame.inout.slotRec(n.Slot); s != nil {
+				s.mark(MemberPath{}, false) // a FOR counter: the pin whole
+			}
 			if err := execBlock(ctx, n.Body); err != nil {
 				return err
 			}
@@ -191,6 +198,20 @@ func execStmt(ctx *EvalCtx, s Stmt) error {
 			if ctx.continueLoop {
 				ctx.continueLoop = false
 			}
+			next := i + step // wraps at 64 bits, as the exit value does
+			if (step > 0 && next < i) || (step < 0 && next > i) {
+				// Past the 64-bit range: no further pass can run.
+				i = next
+				break
+			}
+			i = next
+		}
+		if n.Wrap != nil {
+			i = n.Wrap.Apply(i)
+		}
+		ctx.Frame.Slots[n.Slot] = IntVal(i)
+		if s := ctx.Frame.inout.slotRec(n.Slot); s != nil {
+			s.mark(MemberPath{}, false)
 		}
 		return nil
 
@@ -320,13 +341,71 @@ func execStmt(ctx *EvalCtx, s Stmt) error {
 			// A VAR_IN_OUT pin is copied back out after Step instead.
 			inst.Slots[in.SlotIdx] = CopyValue(coerceValue(v, n.Def.Slot(in.SlotIdx).Type))
 		}
+		// VAR_IN_OUT pins of a block type: the caller's instances
+		// themselves, for this call only (FBRef). Every pin is restored
+		// to its placeholder below, whatever Step returns.
+		var held [4]Value
+		saved := held[:0]
+		for _, r := range n.Refs {
+			if r.SlotIdx < 0 || r.SlotIdx >= len(inst.Slots) {
+				restoreRefs(inst, n.Refs, saved)
+				return fmt.Errorf("FB in-out slot %d out of range", r.SlotIdx)
+			}
+			v, err := evalExpr(ctx, r.Target)
+			if err != nil {
+				restoreRefs(inst, n.Refs, saved)
+				return err
+			}
+			if v.Kind != TypeFB || v.FB == nil {
+				restoreRefs(inst, n.Refs, saved)
+				return fmt.Errorf("FB %s VAR_IN_OUT %s: no instance to pass", n.Def.Name, n.Def.Slot(r.SlotIdx).Name)
+			}
+			saved = append(saved, inst.Slots[r.SlotIdx])
+			inst.Slots[r.SlotIdx] = Value{Kind: TypeFB, FB: v.FB}
+		}
+		if len(saved) > 0 {
+			// A Step that panics (and a host that recovers it) still
+			// leaves no reference behind; the restore below is the
+			// ordinary path, and restoring twice changes nothing.
+			defer restoreRefs(inst, n.Refs, saved)
+		}
 		stepCtx := FBStepCtx{NowMs: ctx.Host.NowMs(), Host: ctx.Host}
-		if err := n.Def.Step(inst, stepCtx); err != nil {
+		// A user block's body records what it assigns into its in-out
+		// pins, so the copy-back can say exactly that (inout.go). A
+		// built-in's pins are written in Go, out of the VM's sight, and
+		// keep the whole copy-back.
+		var rec *inOutRec
+		var frame *Frame
+		if n.Def.Body != nil && len(n.Def.InOuts) > 0 {
+			if live := inst.StepFrame().inout; live != nil {
+				// An instance already being stepped, re-entered: its copy-in
+				// replaces the outer call's pins, so the outer call takes
+				// them whole, and this call is not recorded (the old rule).
+				for i := range live.slots {
+					live.slots[i].all, live.slots[i].paths = true, live.slots[i].paths[:0]
+				}
+			} else if rec = inst.startInOut(n.Def); rec != nil {
+				frame = inst.StepFrame()
+				frame.inout = rec
+			}
+		}
+		err := n.Def.Step(inst, stepCtx)
+		restoreRefs(inst, n.Refs, saved)
+		if frame != nil {
+			frame.inout = nil
+		}
+		if err != nil {
 			return err
 		}
 		for _, out := range n.Outputs {
 			if out.SlotIdx < 0 || out.SlotIdx >= len(inst.Slots) {
 				return fmt.Errorf("FB output slot %d out of range", out.SlotIdx)
+			}
+			if rec != nil && n.Def.IsInOut(out.SlotIdx) {
+				if err := copyBack(ctx, out.Target, inst.Slots[out.SlotIdx], rec.slotRec(out.SlotIdx)); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := writeLValue(ctx, out.Target, inst.Slots[out.SlotIdx]); err != nil {
 				return err
@@ -393,35 +472,14 @@ func writeLValueBits(ctx *EvalCtx, lv LValue, v Value, bits uint64) error {
 	for {
 		switch n := cur.(type) {
 		case *SlotRef:
+			if s := ctx.Frame.inout.slotRec(n.Slot); s != nil {
+				p, ok := memberPath(chain)
+				p.bits = bits
+				s.mark(p, ok)
+			}
 			return storeAtRoot(&ctx.Frame.Slots[n.Slot], chain, v)
 		case *GlobalRef:
-			if len(chain) == 0 {
-				if bits != 0 {
-					if mw, ok := ctx.Host.(MemberWriter); ok {
-						return mw.WriteGlobalMember(n.Name, v, MemberPath{bits: bits})
-					}
-				}
-				return ctx.Host.WriteGlobal(n.Name, CopyValue(v))
-			}
-			// Reaching into a field/element of a global: the tag store holds
-			// the whole aggregate, so read-modify-write it. This is the same
-			// thing a program used to have to spell out by hand ("copy →
-			// mutate the local → assign the whole struct back").
-			cur, err := ctx.Host.ReadGlobal(n.Name)
-			if err != nil {
-				return err
-			}
-			cur = CopyValue(coerceValue(cur, n.T))
-			if err := storeAtRoot(&cur, chain, v); err != nil {
-				return fmt.Errorf("assign to %s: %w", n.Name, err)
-			}
-			if mw, ok := ctx.Host.(MemberWriter); ok {
-				if p, ok := memberPath(chain); ok {
-					p.bits = bits
-					return mw.WriteGlobalMember(n.Name, cur, p)
-				}
-			}
-			return ctx.Host.WriteGlobal(n.Name, cur)
+			return writeGlobalChain(ctx, n, chain, v, bits)
 		case *IndexRef:
 			iv, err := evalExpr(ctx, n.Index)
 			if err != nil {
@@ -444,6 +502,43 @@ func writeLValueBits(ctx *EvalCtx, lv LValue, v Value, bits uint64) error {
 			return fmt.Errorf("unknown lvalue %T", lv)
 		}
 	}
+}
+
+// writeGlobalChain stores v at chain (leaf first) inside global n, of which
+// only bits were assigned (0: all of it).
+func writeGlobalChain(ctx *EvalCtx, n *GlobalRef, chain []accessor, v Value, bits uint64) error {
+	if len(chain) == 0 {
+		if bits != 0 {
+			if mw, ok := ctx.Host.(MemberWriter); ok {
+				return mw.WriteGlobalMember(n.Name, v, MemberPath{bits: bits})
+			}
+		}
+		// CloneValue: a block in the value (a tag's array of them) must
+		// not stay shared with the program's copy (globalinst.go).
+		return ctx.Host.WriteGlobal(n.Name, CloneValue(v))
+	}
+	// Reaching into a field/element of a global: the tag store holds the
+	// whole aggregate, so read-modify-write it. This is the same thing a
+	// program used to have to spell out by hand ("copy → mutate the local →
+	// assign the whole struct back").
+	cur, err := ctx.Host.ReadGlobal(n.Name)
+	if err != nil {
+		return err
+	}
+	// CloneValue, not CopyValue: the store's value is shared with every
+	// reader, and a block in it (a global instance, or a GVL's array of
+	// them) must be copied too, so the write never lands in the stored one.
+	cur = CloneValue(coerceValue(cur, n.T))
+	if err := storeAtRoot(&cur, chain, v); err != nil {
+		return fmt.Errorf("assign to %s: %w", n.Name, err)
+	}
+	if mw, ok := ctx.Host.(MemberWriter); ok {
+		if p, ok := memberPath(chain); ok {
+			p.bits = bits
+			return mw.WriteGlobalMember(n.Name, cur, p)
+		}
+	}
+	return ctx.Host.WriteGlobal(n.Name, cur)
 }
 
 // storeAtRoot walks the chain (built leaf-first) in reverse so we traverse
@@ -520,7 +615,7 @@ func evalExpr(ctx *EvalCtx, e Expr) (Value, error) {
 			return Value{}, err
 		}
 		if iv.I < 0 || int(iv.I) >= len(arr.Arr) {
-			return Value{}, fmt.Errorf("index %d out of bounds [0..%d]", iv.I, len(arr.Arr)-1)
+			return Value{}, ctx.Frame.indexErr(iv.I, len(arr.Arr)-1)
 		}
 		return arr.Arr[iv.I], nil
 	case *BitRef:
@@ -840,4 +935,13 @@ func isConstExpr(e Expr) bool {
 		return true
 	}
 	return false
+}
+
+// restoreRefs puts back the placeholder of each in-out block pin bound so
+// far (saved, in n.Refs order): after a call, a frame holds no reference
+// to the caller's instances.
+func restoreRefs(inst *FBInstance, refs []FBRef, saved []Value) {
+	for i, v := range saved {
+		inst.Slots[refs[i].SlotIdx] = v
+	}
 }

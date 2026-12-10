@@ -10,6 +10,26 @@ import (
 type tagMetaJSON struct {
 	runtime.TagMeta
 	typeInfo
+	// Instance is present on a tag of a wired type (struct wiring, #1458).
+	Instance *instanceMeta `json:"instance,omitempty"`
+}
+
+// instanceMeta is what an instance's members are: by member path as the
+// TYPE spells it, the wiring's entries only. A member with no entry takes
+// its nearest listed ancestor's kind ("Cmd" listed whole covers
+// "Cmd.Start"), else it is memory. A member's unit and desc are its own
+// tags entry ("P101.Speed"), as for any struct member.
+type instanceMeta struct {
+	Members map[string]memberMeta `json:"members"`
+}
+
+// memberMeta is one member entry: its kind (from, to, both, memory, expr),
+// the member that shows what the device did with a to: (readback), and
+// whether a to: is an event that is never sent twice.
+type memberMeta struct {
+	Kind     string `json:"kind"`
+	Readback string `json:"readback,omitempty"`
+	Event    bool   `json:"event,omitempty"`
 }
 
 // typeInfo is a declared type as a client needs it to show a value. Type
@@ -120,25 +140,53 @@ func holdsEnum(t *ir.Type, depth int) bool {
 	return false
 }
 
+// allLocals is the frame's program locals: the fronted controller's when
+// the server fronts one (Options.Fronted), else the runtime's.
+func (s *Server) allLocals() map[string]any {
+	if s.fronted.Locals != nil {
+		return s.fronted.Locals()
+	}
+	return s.rt.AllLocals()
+}
+
 // metaTags merges the runtime's tag documentation with every tag's
-// declared type, keyed by the spelling the stream uses.
-func metaTags(rt *runtime.Runtime) map[string]tagMetaJSON {
+// declared type, keyed by the spelling the stream uses. types, when set,
+// stands in for the runtime's (a fronted controller, Options.Fronted).
+func metaTags(rt *runtime.Runtime, types func() map[string]*ir.Type) map[string]tagMetaJSON {
 	out := map[string]tagMetaJSON{}
 	for name, m := range rt.Meta() {
 		out[name] = tagMetaJSON{TagMeta: m}
 	}
-	for name, t := range rt.TagTypes() {
+	tt := rt.TagTypes
+	if types != nil {
+		tt = types
+	}
+	for name, t := range tt() {
 		e := out[name]
 		e.typeInfo = describeType(t)
+		out[name] = e
+	}
+	for name, d := range rt.Instances() {
+		im := &instanceMeta{Members: make(map[string]memberMeta, len(d.Members))}
+		for p, m := range d.Members {
+			im.Members[p] = memberMeta{Kind: m.Kind.String(), Readback: m.Readback, Event: m.Event}
+		}
+		e := out[name]
+		e.Instance = im
 		out[name] = e
 	}
 	return out
 }
 
-// metaLocals is every streamed program local's declared type.
-func metaLocals(rt *runtime.Runtime) map[string]typeInfo {
+// metaLocals is every streamed program local's declared type; types, when
+// set, stands in for the runtime's (Options.Fronted).
+func metaLocals(rt *runtime.Runtime, types func() map[string]*ir.Type) map[string]typeInfo {
 	out := map[string]typeInfo{}
-	for name, t := range rt.LocalTypes() {
+	lt := rt.LocalTypes
+	if types != nil {
+		lt = types
+	}
+	for name, t := range lt() {
 		out[name] = describeType(t)
 	}
 	return out

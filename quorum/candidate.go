@@ -64,18 +64,93 @@ func (c Config) leaseFor() time.Duration {
 
 func (c Config) look() time.Duration { return c.Lease / 4 }
 
+// reaskEvery is how often a campaign no majority has answered is asked
+// again (Candidate.reask): a vote's own timeout at the driver, lease/8.
+func (c Config) reaskEvery() time.Duration { return c.Lease / 8 }
+
+// reaskFor is how long after its first send a campaign is asked again: a
+// lease less one reaskEvery (#1436). The last ask goes at three quarters
+// of a lease and its wait (reaskEvery) ends at seven eighths, the write
+// budget; an ask at seven eighths would wait until the round's own end
+// (expire, a lease from the first send), racing it, so the window stops
+// an eighth short of the round (it was three quarters, which left a
+// voter write between 3/4 and 7/8 answered to nobody). Each grant leases from the
+// send of the ask it answers (round.leaseFrom), so a grant of the last
+// ask leaves a full lease to renew in; and each re-ask a voter takes keeps
+// its promise alive for a lease from there (expire backs off from the
+// last).
+func (c Config) reaskFor() time.Duration {
+	if mut("reask_window_3q") {
+		return c.Lease * 3 / 4
+	}
+	return c.Lease - c.reaskEvery()
+}
+
+// WriteBudget is how long a voter's state write may take, from the ask
+// that needs it to the state on disk, for a campaign to win on it (#1436):
+// the end of the wait of the last ask a campaign sends (reask). A grant
+// leaves a voter only after its write, and a campaign is asked again
+// every reaskEvery up to reaskFor after its first send, each ask waiting
+// reaskEvery for its answer: a write that lands after the last wait has
+// ended is answered to nobody, and the campaign is lost. Writes slower
+// than this can leave a pair with no leader (it fails safe: never two).
+// The operator's warnings and the start-up probe judge by it, so a change
+// to the re-ask window moves them with it. Seven eighths of a lease. On
+// the loopback pair a cold election (both controllers campaigning at once,
+// or one alone) and a switchover won with every voter write up to a few
+// milliseconds under it (430 ms of 437 at a 500 ms lease, 870 of 875 at
+// 1 s), and none past it.
+func (c Config) WriteBudget() time.Duration {
+	every, window := c.reaskEvery(), c.reaskFor()
+	if every <= 0 {
+		return window
+	}
+	// The last ask goes at the last multiple of every before the window
+	// ends; its wait ends one every later.
+	last := (window - 1) / every * every
+	return last + every
+}
+
 // round is one request sent to every voter: a campaign or a renewal.
 type round struct {
-	id      uint64
-	term    uint64
-	sent    Instant
-	grants  map[NodeID]bool
-	replies map[NodeID]bool
+	id   uint64
+	term uint64
+	sent Instant
+	// asked is when the round was last sent: its first send, or a
+	// campaign's latest re-ask (reask). A voter's promise to it may run
+	// from there, so an unheard campaign backs off from there (expire).
+	asked Instant
+	// asks is, per request id, when it was sent: the round's own id, and
+	// each re-ask's (a campaign asked again goes under a new id, same
+	// term). A grant answers one of them, and is timed from its send.
+	asks   map[uint64]Instant
+	grants map[NodeID]bool
+	// grantSent is, per voter that granted, when the request its grant
+	// answers was sent: the lease runs from there (OnReply).
+	grantSent map[NodeID]Instant
+	replies   map[NodeID]bool
 	// campaign: a request for a new term, not a renewal.
 	campaign bool
 	// recs: each reply's records, by voter (#710 S2c): a campaign that
 	// wins hands its own round's to the takeover (HotCheck).
 	recs map[NodeID]WonReply
+}
+
+// leaseFrom is when a lease this round's majority won starts: the send of
+// the request each grant answers, the earlier of the two latest (#710).
+// A voter promises from when it took the request it grants, so each grant
+// holds from that request's send; two of them hold from the earlier. A
+// round asked once (every renewal) is its one send.
+func (rd *round) leaseFrom() Instant {
+	ts := make([]Instant, 0, len(rd.grants))
+	for v := range rd.grants {
+		ts = append(ts, rd.grantSent[v])
+	}
+	slices.Sort(ts)
+	if len(ts) < 2 {
+		return rd.sent // no majority: never asked (OnReply checks first)
+	}
+	return ts[len(ts)-2]
 }
 
 // Candidate is a controller's campaign and lease state machine (design
@@ -154,6 +229,19 @@ type Candidate struct {
 	// pending is the campaign in flight: no new campaign starts until a
 	// majority has answered it or a lease has passed (expire).
 	pending *round
+	// reaskAt is when the pending campaign is next asked again (reask).
+	reaskAt Instant
+	// renewing is the latest renewal round. grantedTerm is, per voter, the
+	// highest term it granted this boot; never reset: a term only rises, a
+	// new leadership's is above every earlier one, and a voter never
+	// promises one term to two grantees (a wiped one comes back with a
+	// floor above it). retermOwn: a voter that granted
+	// this boot the term renewals go out at refused it at that very term
+	// (its restart wait, a promise relayed to it, a floor at the term): a
+	// re-term only if the latest renewal has no majority (Tick, #1120).
+	renewing    *round
+	grantedTerm map[NodeID]uint64
+	retermOwn   bool
 
 	// countInc is the witness incarnation whose grants count (0: none),
 	// and countFrom when they start to: a newly adopted incarnation is
@@ -195,7 +283,53 @@ type Candidate struct {
 	// (fencedHold).
 	fencedBy    map[NodeID]bool
 	witnessWord bool
+
+	// words: each voter's latest word on this boot's campaigns (Word),
+	// for the operator: why no leader (#1436). Never read by the vote.
+	words map[NodeID]Word
 }
+
+// Word is a voter's latest answer to one of this boot's campaigns, as the
+// candidate took it (Candidate.Word): a note for the operator, never part
+// of the vote (#1436).
+type Word struct {
+	At   Instant
+	Term uint64
+	// Granted: the voter granted the term asked. Counted: the candidate
+	// counted the answer (a grant toward a lease, a refusal as a refusal);
+	// when not, Why says why it did not.
+	Granted, Counted bool
+	Why              string
+	// Promised is the term the voter said it promised.
+	Promised uint64
+}
+
+// Word is the latest answer voter v gave one of this boot's campaigns,
+// and whether there is one.
+func (c *Candidate) Word(v NodeID) (Word, bool) {
+	w, ok := c.words[v]
+	return w, ok
+}
+
+// noteWord keeps r as its voter's latest campaign answer. A probe's or a
+// renewal's reply says nothing about a campaign.
+func (c *Candidate) noteWord(now Instant, r Reply, counted bool, why string) {
+	if r.Term == 0 || c.leading {
+		return
+	}
+	if c.words == nil {
+		c.words = map[NodeID]Word{}
+	}
+	c.words[r.From] = Word{At: now, Term: r.Term, Granted: r.Granted, Counted: counted, Why: why, Promised: r.Promised}
+}
+
+// HoldUntil is the end of its own voter's restart wait: no campaign
+// before it (NewAdoption).
+func (c *Candidate) HoldUntil() Instant { return c.holdUntil }
+
+// FencedHold reports whether this candidate holds because a voter said
+// its state is fenced (fencedHold).
+func (c *Candidate) FencedHold() bool { return c.fencedHold() }
 
 // fencedHold: this boot campaigns no more, as a state from before an
 // operator replaced its name (#1029 3c-3c-1b): the witness's latest word
@@ -289,7 +423,11 @@ func (c *Candidate) Observe(term uint64) {
 // timer for it (and ticks again after any reply).
 func (c *Candidate) NextLook() Instant {
 	if !c.leading {
-		return max(c.nextLook, c.backoffUntil, c.holdUntil)
+		next := max(c.nextLook, c.backoffUntil, c.holdUntil)
+		if c.reasks() {
+			next = min(next, max(c.reaskAt, c.backoffUntil, c.holdUntil))
+		}
+		return next
 	}
 	return max(c.nextLook, c.backoffUntil)
 }
@@ -309,7 +447,7 @@ func (c *Candidate) yield(now Instant) bool {
 	}
 	for _, rd := range c.rounds {
 		if rd.campaign && len(rd.replies) < 2 {
-			c.backoffUntil = max(c.backoffUntil, rd.sent.Add(2*c.cfg.Lease))
+			c.backoffUntil = max(c.backoffUntil, rd.asked.Add(2*c.cfg.Lease))
 		}
 	}
 	c.rounds = c.rounds[:0]
@@ -356,6 +494,9 @@ func (c *Candidate) LeaseEnd() Instant { return c.leaseEnd }
 // send to every voter (self included), or nil.
 func (c *Candidate) Tick(now Instant, seenFrom NodeID, seenUntil Instant, healthy bool) *Request {
 	c.expire(now)
+	if q := c.reask(now, seenFrom, seenUntil, healthy); q != nil {
+		return q
+	}
 	if now < c.nextLook || now < c.backoffUntil {
 		return nil
 	}
@@ -364,10 +505,10 @@ func (c *Candidate) Tick(now Instant, seenFrom NodeID, seenUntil Instant, health
 		return nil
 	}
 	if c.Leading(now) {
-		if c.reterm {
-			c.reterm = false
+		if c.reterm || (c.retermOwn && c.renewLacksMajority()) {
 			c.renewTerm = above(c.maxSeen)
 		}
+		c.reterm, c.retermOwn = false, false
 		return c.send(now, c.renewTerm) // renewal
 	}
 	// A standby campaigns once the lease its own voter last saw another
@@ -389,6 +530,91 @@ func (c *Candidate) Tick(now Instant, seenFrom NodeID, seenUntil Instant, health
 		return nil // a state from before an operator replaced this name (#1029 3c-3c-1b)
 	}
 	return c.send(now, above(c.maxSeen))
+}
+
+// reask asks the pending campaign again (#710, the lost switchover
+// campaign): the same term, under a new id and Seq. A grant leaves a voter
+// only after its write, so on a slow disk (a write longer than a vote's
+// timeout, lease/8) the first ask times out at the driver though the
+// voter granted. Asked again, a voter that already promised this term to
+// this boot answers at once: a promise it holds needs no new write (the
+// id is no part of it). A new campaign would ask a new term, which does,
+// and would time out again. A voter that has since promised another, or a
+// higher term, refuses it as it would the first ask arriving late.
+//
+// Each grant is timed from the send of the request it answers, by its id
+// (round.leaseFrom): a voter promises from when it took that request, so
+// a re-ask lengthens no lease beyond the voters' promises, and a campaign
+// won on a re-ask is not left a lease shorter than its renewal's round
+// trip. A voter's promise runs a lease from when it took the latest ask,
+// so an unheard campaign backs off two leases from the last (expire,
+// yield), as from the one send before: the other controller still gets
+// the lease of silence it campaigns in (design §3.1, one-way partitions).
+// Asked every lease/8 while no majority has answered, before seven
+// eighths of a lease after the first send (reaskFor): the last ask at
+// three quarters, its wait ending at seven eighths; with the same
+// guards as a new campaign. nil otherwise.
+func (c *Candidate) reask(now Instant, seenFrom NodeID, seenUntil Instant, healthy bool) *Request {
+	if !c.reasks() || now < c.reaskAt || now < c.backoffUntil || now < c.holdUntil {
+		return nil
+	}
+	// The next re-ask's look moves on whether this one asks or not:
+	// NextLook names it, and a look left in the past would fire a driver's
+	// timer at once, again and again, until the round expired.
+	if !mut("reask_declined_stays") {
+		c.reaskAt = now.Add(c.cfg.reaskEvery())
+	}
+	rd := c.pending
+	if !healthy || now >= rd.sent.Add(c.cfg.reaskFor()) {
+		return nil
+	}
+	if seenFrom != "" && seenFrom != c.cfg.Self && now < seenUntil.Add(time.Duration(c.cfg.Rho*float64(c.cfg.Lease))) {
+		return nil // its own voter took another leader's lease since
+	}
+	if (c.Marked() && !mut("marked_still_campaigns")) || c.fencedHold() {
+		return nil
+	}
+	if mut("reask_declined_stays") {
+		c.reaskAt = now.Add(c.cfg.reaskEvery())
+	}
+	if mut("reask_new_term") {
+		c.pending = nil
+		return c.send(now, above(c.maxSeen))
+	}
+	rd.asked = now
+	c.nextID++
+	rd.asks[c.nextID] = now
+	c.seq++
+	return &Request{From: c.cfg.Self, Term: rd.term, Nonce: c.cfg.Nonce, ID: c.nextID, Seq: c.seq, Gen: c.gen(), Fences: c.fences(),
+		Uncommissioned: c.commissioned != nil && !c.commissioned()}
+}
+
+// renewLacksMajority reports whether the latest renewal at the term
+// renewals go out at has no majority of grants: a refusal from a voter that
+// promised this boot that term (retermOwn) re-terms only then. A re-term
+// needs a write at every voter, which on a slow disk can outlast the lease
+// (#1120: a restarted standby in its restart wait refuses the term it
+// promised this leader, and the re-term's witness write lost the lease).
+// While the other two grant, a re-term wins nothing a voter refusing its
+// own promise for another reason would grant; once they don't (a witness
+// adoption raised the floor to the term promised, which refuses it at this
+// controller's own voter), it is needed, as before.
+//
+// The rule knows a voter promised the term only from a grant it heard:
+// for about one write and one look after a new term (a win, a re-term),
+// a voter whose grant of it timed out (a slow disk) refuses as one that
+// never granted it, and the leader re-terms as before. Closing that
+// window needs the refusal to say the promise is the asker's own, a wire
+// change (#616).
+func (c *Candidate) renewLacksMajority() bool {
+	rd := c.renewing
+	return rd == nil || rd.term != c.renewTerm || len(rd.grants) < 2 || mut("reterm_with_majority")
+}
+
+// reasks reports whether a campaign is pending that reask may ask again:
+// not leading, no majority has answered it yet.
+func (c *Candidate) reasks() bool {
+	return c.pending != nil && !c.leading && len(c.pending.replies) < 2 && !mut("no_reask")
 }
 
 // Probe returns a probe for the witness, a term-0 request (id ProbeID) it
@@ -643,11 +869,15 @@ func (c *Candidate) send(now Instant, term uint64) *Request {
 	if term > c.maxSeen {
 		c.maxSeen = term
 	}
-	rd := &round{id: c.nextID, term: term, sent: now,
-		grants: map[NodeID]bool{}, replies: map[NodeID]bool{}, campaign: !c.leading}
+	rd := &round{id: c.nextID, term: term, sent: now, asked: now, asks: map[uint64]Instant{c.nextID: now},
+		grants: map[NodeID]bool{}, grantSent: map[NodeID]Instant{}, replies: map[NodeID]bool{}, campaign: !c.leading}
+	if !rd.campaign {
+		c.renewing = rd
+	}
 	if rd.campaign {
 		c.term = term
 		c.pending = rd
+		c.reaskAt = now.Add(c.cfg.reaskEvery())
 		c.campaigns = append(c.campaigns, term)
 		if len(c.campaigns) > maxCampaigns {
 			c.campaigns = slices.Delete(c.campaigns, 0, len(c.campaigns)-maxCampaigns)
@@ -692,6 +922,9 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 	case r.From == c.cfg.Witness && mut("any_incarnation"):
 	case mut("any_sender") && r.From != c.cfg.Witness:
 	default:
+		if r.From == c.cfg.Witness && (r.To == c.cfg.Self && r.Nonce == c.cfg.Nonce) {
+			c.noteWord(now, r, false, fmt.Sprintf("it answered as witness incarnation %d, and this controller counts %d", r.Incarnation, c.countInc))
+		}
 		return // not one of our voters, or a witness incarnation we don't count
 	}
 	if (r.To != c.cfg.Self && !mut("no_grantee_check")) || (r.Nonce != c.cfg.Nonce && !mut("no_nonce_check")) {
@@ -701,6 +934,7 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 		// The voter's state is from before an operator replaced its name
 		// (recommission --from-spare): its word counts for nothing here,
 		// grant, refusal or promised term (#1029 3c-3c-1b).
+		c.noteWord(now, r, false, "its state is fenced: from before an operator replaced it")
 		return
 	}
 	discounted := false
@@ -711,6 +945,7 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 		// Two processes cast this voter's vote: it backs no lease, this
 		// controller's own included (#1029 step 1). It is still a grant,
 		// not a term conflict: it never re-terms a leader.
+		c.noteWord(now, r, false, "two processes cast its vote")
 		r.Granted = false
 		discounted = !mut("discount_reterms")
 	}
@@ -719,17 +954,27 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 	}
 	var rd *round
 	for _, x := range c.rounds {
-		if (x.id == r.ID || mut("match_by_term")) && x.term == r.Term {
+		if _, asked := x.asks[r.ID]; (asked || mut("match_by_term")) && x.term == r.Term {
 			rd = x
 		}
 	}
 	if rd == nil {
+		if r.Granted {
+			c.noteWord(now, r, false, "its grant came after the campaign was given up")
+		}
 		return // not ours, or long gone: a replay, or late
 	}
 	if !mut("retired_reply_unmatched") && c.noteRetired(now, &r) {
 		discounted = true
 	}
 	rd.replies[r.From] = true
+	if rd.campaign && !discounted {
+		why := ""
+		if quiet {
+			why = "the witness is in its quiet period after an adoption"
+		}
+		c.noteWord(now, r, !quiet, why)
+	}
 	if rd.campaign && (!discounted || mut("discounted_vouches")) {
 		// A discounted voter's word (two processes cast it) never vouches
 		// for a hot takeover either.
@@ -740,7 +985,23 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 	}
 	if r.Granted {
 		if !quiet {
+			if c.grantedTerm == nil {
+				c.grantedTerm = map[NodeID]uint64{}
+			}
+			c.grantedTerm[r.From] = max(c.grantedTerm[r.From], rd.term)
 			rd.grants[r.From] = true
+			sent, ok := rd.asks[r.ID]
+			if !ok { // match_by_term only
+				sent = rd.sent
+			}
+			// The later of a voter's grants: its promise runs from the
+			// latest ask it took, so a grant of an earlier ask arriving
+			// last never moves the lease's start back (Fable review).
+			if mut("grant_sent_last_reply") {
+				rd.grantSent[r.From] = sent
+			} else {
+				rd.grantSent[r.From] = max(rd.grantSent[r.From], sent)
+			}
 		}
 	} else if !discounted && c.leading && !rd.campaign && rd.term == c.renewTerm && r.Promised >= rd.term {
 		// A voter refused our renewal at the term we renew at now: it
@@ -751,7 +1012,15 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 		// or stragglers would re-term us without end. Nor does a grant
 		// discounted above: re-terming would not change it, and a voter
 		// marked for good would re-term every renewal (#1029 3c).
-		c.reterm = !mut("no_reterm")
+		switch {
+		case mut("no_reterm"):
+		case r.Promised == rd.term && (c.grantedTerm[r.From] == rd.term || mut("own_promise_unchecked")) && !mut("reterm_on_own_promise"):
+			// It promised this boot this very term: refused for another
+			// reason. A re-term only if the term stops renewing (Tick).
+			c.retermOwn = true
+		default:
+			c.reterm = true
+		}
 	}
 	if (!r.Granted || (len(rd.replies) == 2 && !mut("retry_after_refusal_only"))) && !c.leading && len(rd.replies) >= 2 && len(rd.grants) < 2 {
 		// Heard, and refused by a majority: retry on a later look, after
@@ -782,7 +1051,13 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 	if !c.leading && now < c.backoffUntil {
 		return // a lapse is final: no lease from a late majority in the back-off
 	}
-	end := rd.sent.Add(c.cfg.leaseFor())
+	end := rd.leaseFrom().Add(c.cfg.leaseFor())
+	if mut("reask_lease_from_last_ask") {
+		end = rd.asked.Add(c.cfg.leaseFor())
+	}
+	if mut("reask_lease_from_first_send") {
+		end = rd.sent.Add(c.cfg.leaseFor())
+	}
 	if mut("lease_from_reply") {
 		end = now.Add(c.cfg.leaseFor())
 	}
@@ -801,7 +1076,7 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 		c.epoch, c.renewTerm = rd.term, rd.term
 		c.markSeq, c.markCurrent = 0, false
 		c.won = c.wonFrom(rd)
-		c.reterm = false // a refusal from before this lease means nothing to it
+		c.reterm, c.retermOwn = false, false // a refusal from before this lease means nothing to it
 		// Renew at once, not at the next look: a slow vote (a voter's
 		// fsync, a long link) may have left less of this lease than a look.
 		// The renewal changes nothing durable at a voter (same term, same
@@ -831,7 +1106,7 @@ func (c *Candidate) OnReply(now Instant, r Reply) {
 func (c *Candidate) expire(now Instant) {
 	if c.leading && now >= c.leaseEnd {
 		c.leading = false
-		c.reterm = false
+		c.reterm, c.retermOwn = false, false
 		switch {
 		case mut("no_backoff"):
 		case mut("one_lease_backoff"):
@@ -847,7 +1122,11 @@ func (c *Candidate) expire(now Instant) {
 			continue
 		}
 		if rd.campaign && len(rd.replies) < 2 && !mut("no_backoff") {
-			if b := rd.sent.Add(2 * c.cfg.Lease); b > c.backoffUntil {
+			from := rd.asked
+			if mut("backoff_from_first_send") {
+				from = rd.sent
+			}
+			if b := from.Add(2 * c.cfg.Lease); b > c.backoffUntil {
 				c.backoffUntil = b
 			}
 		}

@@ -1,3 +1,5 @@
+//go:build !js
+
 package lsp
 
 // The Logix deploy target's rules, on the keystroke.
@@ -7,6 +9,10 @@ package lsp
 // construct the writer cannot express must be a squiggle where it is typed,
 // not a download failure (docs/design/logix-authoring.md §5.1). `naut check`
 // runs the same rules over the same sources; the two must agree.
+//
+// Native only: the browser playground (GOOS=js) does not link the writer,
+// 533 KB of wasm code, so its editor shows no Logix-target diagnostics
+// (logix_js.go).
 
 import (
 	"github.com/joyautomation/nautilus/internal/stproject"
@@ -32,15 +38,24 @@ func logixDiagnostics(path, text string, libs []string) []Diagnostic {
 	}
 	if logix.Language(path) == "" {
 		return []Diagnostic{logixDiag(text, programLine(text), "",
-			"only ladder (.ld) and structured text (.st) programs are in the Logix subset; FBD and SFC come later")}
+			"only ladder (.ld), structured text (.st) and FBD (.fbd) programs are in the Logix subset; SFC comes later")}
 	}
-	diags, err := logix.CheckProgram(path, text, libs...)
+	diags, warnings, err := logix.CheckProgramWarnings(path, text, libs...)
 	if err != nil {
 		return []Diagnostic{logixDiag(text, programLine(text), "", err.Error())}
 	}
-	out := make([]Diagnostic, 0, len(diags))
+	out := make([]Diagnostic, 0, len(diags)+len(warnings))
 	for _, d := range diags {
 		out = append(out, logixDiag(text, d.Line, d.Rule, d.Message))
+	}
+	quiet := logixQuiet(path)
+	for _, d := range warnings {
+		if quiet[d.Rule] {
+			continue // check: disable: in nautilus.yaml
+		}
+		w := logixDiag(text, d.Line, d.Rule, d.Message)
+		w.Severity = SeverityWarning
+		out = append(out, w)
 	}
 	return out
 }
@@ -69,14 +84,4 @@ func programLine(text string) int {
 		}
 	}
 	return 1
-}
-
-// hasErrors reports whether any diagnostic is an error.
-func hasErrors(diags []Diagnostic) bool {
-	for _, d := range diags {
-		if d.Severity == SeverityError {
-			return true
-		}
-	}
-	return false
 }

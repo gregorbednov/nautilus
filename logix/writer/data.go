@@ -47,6 +47,9 @@ func (c *rungCtx) logixExpr(e ld.Expr) (string, string) {
 			if ms, ok := parseTime(t); ok {
 				return msText(ms), "" // TIME is DINT milliseconds
 			}
+			if _, _, why := timeLiteral(t); why != "" {
+				return "", "the literal " + t + " (" + why + ")"
+			}
 			i := strings.Index(t, "#")
 			switch strings.ToUpper(t[:i]) {
 			case "16", "2", "8":
@@ -227,6 +230,19 @@ func (c *rungCtx) assign(e ld.Element) ([]string, bool) {
 		// its own type, is the store a data box makes anyway (#777).
 		if inner, ok := c.storeConversion(a); ok {
 			a.Value = inner
+		}
+		if kind := c.lw.presetKind(a.Target); kind != "" {
+			if e := parseSTExpr(a.Value.IEC()); e != nil {
+				text, why := c.lw.presetConst(e, kind)
+				if why != "" {
+					c.lw.diag(rulePreset, c.r.Line, c.r.Name, "{ %s := %s }: %s", a.Target, a.Value.IEC(), why)
+					return nil, false
+				}
+				if text != "" {
+					out = append(out, "MOVE("+text+","+target+")") // nautilus's value
+					continue
+				}
+			}
 		}
 		if c.realQuotient(a.Target, a.Value.IEC()) {
 			c.lw.diag(ruleConversion, c.r.Line, c.r.Name, "{ %s := %s }: %s", a.Target, a.Value.IEC(), realQuotientMsg)

@@ -7,6 +7,7 @@ package modbus
 import (
 	"math"
 	"sort"
+	"time"
 
 	nio "github.com/joyautomation/nautilus/io"
 )
@@ -42,6 +43,13 @@ type SourceHealth struct {
 	// NOW, waiting for a reconnect — a gauge that clears itself when the
 	// source comes back and they go out.
 	QueuedWrites int `json:"queuedWrites"`
+	// DroppedEvents counts, since the driver started, the event commands
+	// (TagBinding.Event) raised while the source was offline and dropped at
+	// its reconnect rather than sent late. It moves only at a reconnect.
+	DroppedEvents uint64 `json:"droppedEvents"`
+	// LinkSources is how many sources share this one's connection (its
+	// host and port, #1531), itself included; 0 while it holds none.
+	LinkSources int `json:"linkSources"`
 }
 
 // Health returns the current per-source states and counters.
@@ -56,18 +64,22 @@ func (d *Driver) Health() Health {
 	for _, s := range d.sources {
 		s.mu.Lock()
 		row := SourceHealth{
-			ID:           s.cfg.ID,
-			Addr:         s.cfg.Addr(),
-			State:        s.state,
-			SinceMs:      s.sinceMs,
-			Retries:      s.retries,
-			RTTMs:        s.rttMs,
-			Blocks:       len(s.blocks),
-			Exceptions:   s.excs,
-			QueuedWrites: len(s.pending),
+			ID:            s.cfg.ID,
+			Addr:          s.cfg.Addr(),
+			State:         s.state,
+			SinceMs:       s.sinceMs,
+			Retries:       s.retries,
+			RTTMs:         s.rttMs,
+			Blocks:        len(s.blocks),
+			Exceptions:    s.excs,
+			QueuedWrites:  len(s.pending),
+			DroppedEvents: s.dropped,
 		}
 		if s.lastErr != nil {
 			row.LastError = s.lastErr.Error()
+		}
+		if l := s.link.Load(); l != nil {
+			row.LinkSources = int(l.sources.Load())
 		}
 		for _, br := range s.blocks {
 			if br.bad {
@@ -91,6 +103,9 @@ func (d *Driver) Health() Health {
 //     which is Bad too: the reading, not the link, is the problem.
 //   - a tag delivered at least once whose source is now dead or parked is
 //     Stale: the value holds, greyed, with its age — never a silent zero.
+//     So is one on a shared link (#1531) whose block is overdue by more
+//     than max(rate, Timeout): its read is waiting behind the other units'
+//     on the line, and until it lands the value is not current.
 //   - a tag never delivered on a dead/parked source is NotConnected.
 //
 // The __Online and __Outages companions are the driver's own truth and are
@@ -105,15 +120,21 @@ func (d *Driver) Quality() map[string]nio.Quality {
 	}
 	d.srcMu.RLock()
 	defer d.srcMu.RUnlock()
+	now := time.Now()
 	for _, s := range d.sources {
+		l := s.link.Load()
+		shared := l != nil && l.shared()
 		s.mu.Lock()
 		for _, br := range s.blocks {
+			overdue := shared && !br.landed.IsZero() && now.Sub(br.landed) > br.rate+max(br.rate, s.cfg.Timeout)
 			for _, t := range br.Bindings {
 				switch {
 				case s.held:
 					mark(t.Name, nio.Bad)
 				case s.online && br.bad:
 					mark(t.Name, nio.Bad)
+				case s.online && overdue && !mut("overdue_good"):
+					mark(t.Name, nio.Stale)
 				case s.online:
 					// Good — omitted, per the non-Good-only contract — once
 					// the block has been delivered on some connection. A tag

@@ -158,13 +158,36 @@ type StreamStatus struct {
 	// empty before its first. TakeoverCold says why it was cold.
 	Takeover     string `json:"takeover,omitempty"`
 	TakeoverCold string `json:"takeoverCold,omitempty"`
+	// TakeoverCause is why this controller last took the lead: start,
+	// switchover, failback, hand-back or failover (#798 follow-up).
+	TakeoverCause string `json:"takeoverCause,omitempty"`
 	// TakeoverOldestFrameMs is, after a hot takeover, how old the oldest
 	// task's frame was at the install (a fast task's state can be older
 	// than the image by up to the slowest task's period).
 	TakeoverOldestFrameMs int64 `json:"takeoverOldestFrameMs,omitempty"`
+	// TakeoverSinceLastStateMs is, at this controller's last takeover
+	// other than the pair's first start, the time from the newest state it
+	// received from the old leader to the moment it led (its first scan as
+	// leader came next): an upper bound on the time from the fault to this
+	// controller running the logic, since the fault came after that state.
+	// TakeoverElectedAfterMs is the part until it was elected; the rest it
+	// waited (TakeoverWait*Ms: the state flush and store read, the drivers'
+	// live inputs, the operator log's catch-up). Absent when not measured:
+	// no state from the old leader reached this process (a standby that
+	// restarted since, or never followed).
+	TakeoverSinceLastStateMs *int64 `json:"takeoverSinceLastStateMs,omitempty"`
+	TakeoverElectedAfterMs   *int64 `json:"takeoverElectedAfterMs,omitempty"`
+	TakeoverWaitPrepareMs    int64  `json:"takeoverWaitPrepareMs,omitempty"`
+	TakeoverWaitInputsMs     int64  `json:"takeoverWaitInputsMs,omitempty"`
+	TakeoverWaitLogMs        int64  `json:"takeoverWaitLogMs,omitempty"`
+	// TakeoverInstancesReset is, after a hot takeover, each global block
+	// instance the image held no copy of and what it went back to (its
+	// declaration, or its retained value), in words (#1661).
+	TakeoverInstancesReset []string `json:"takeoverInstancesReset,omitempty"`
 	// RetainInMemory: this leader took over hot over a retain store it
-	// could not read, and holds its retained values only in memory until
-	// a save succeeds (a power cycle now loses them).
+	// could not read, or took over again from its own memory (#1801), and
+	// holds its retained values only in memory until a save succeeds (a
+	// power cycle now loses them).
 	RetainInMemory bool `json:"retainInMemory,omitempty"`
 	// TakeoverHold is the leader's takeover hold (#710 (b2)), nil when the
 	// manifest sets none, and on a standby.
@@ -235,6 +258,10 @@ type LogStatus struct {
 	SupersedeTo uint64   `json:"supersedeTo,omitempty"`
 	Superseded  string   `json:"superseded,omitempty"`
 	Forked      []string `json:"forked,omitempty"` // by name
+	// CompactedThrough is the seq this copy's log was compacted through
+	// (#1455; 0: never). From the first compaction on, a build from before
+	// compaction can't open the file: no downgrade past it.
+	CompactedThrough uint64 `json:"compactedThrough,omitempty"`
 }
 
 // LogReplica is one copy of the log: a, b or the witness.
@@ -468,6 +495,10 @@ func newWithClient(c *k8sapi.Client, leaseName, identity, selfAddr string) *Elec
 	}
 }
 
+// tickEvery is how often a replica decides: a quarter of the lease, so 1 s
+// on the 4 s default, whether it leads or stands by.
+func (e *Elector) tickEvery() time.Duration { return e.duration / 4 }
+
 // Run drives the acquire/renew loop until ctx is done.
 func (e *Elector) Run(ctx context.Context) {
 	if e.mode == "standalone" {
@@ -488,7 +519,7 @@ func (e *Elector) Run(ctx context.Context) {
 		}
 	}
 	e.markDecided()
-	tick := time.NewTicker(e.duration / 4)
+	tick := time.NewTicker(e.tickEvery())
 	defer tick.Stop()
 	for {
 		select {
@@ -516,7 +547,7 @@ func (e *Elector) runStandalone(ctx context.Context) {
 		return
 	}
 	e.standaloneTick(time.Now())
-	tick := time.NewTicker(e.duration / 4)
+	tick := time.NewTicker(e.tickEvery())
 	defer tick.Stop()
 	for {
 		select {

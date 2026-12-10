@@ -114,7 +114,7 @@ func (c *rungCtx) series(elems []ld.Element, top bool) string {
 					c.lw.diag(ruleTOFPosition, c.r.Line, c.r.Name, "%s:%s inside a branch: Logix skips an Add-On Instruction whose rung-in is false; put the block on its own rung", e.Inst, e.Type)
 					continue
 				}
-				t, cont, ok := c.aoiCall(e, parts, top)
+				t, cont, ok := c.aoiCall(e, parts, top, last && len(c.r.Coils) == 0)
 				if !ok {
 					continue
 				}
@@ -731,19 +731,27 @@ func (c *rungCtx) preset(e ld.Element, st, val string) bool {
 	} else {
 		lit, isLit = parseInt(val)
 	}
+	if isLit && st == "COUNTER" {
+		if why := presetRangeWhy(st, lit); why != "" {
+			c.lw.diag(rulePreset, c.r.Line, c.r.Name, "%s:%s: preset: %s", e.Inst, e.Type, why)
+			return false
+		}
+	}
 	if isLit {
 		switch {
 		case instIdx == "":
-			tag.Preset = lit
+			tag.Preset, tag.PresetLit = lit, true
 		case literalIdx:
 			if tag.Presets == nil {
 				tag.Presets = map[int]int64{}
 			}
 			tag.Presets[idx] = lit
 			if c.lw.computedIdx[strings.ToLower(instBase)] {
+				c.lw.notePreMove(instBase)
 				c.pre = append(c.pre, rungOut{Text: "MOVE(" + strconv.FormatInt(lit, 10) + "," + e.Inst + ".PRE)", Source: c.r.Name, Line: c.r.Line})
 			}
 		default:
+			c.lw.notePreMove(instBase)
 			c.pre = append(c.pre, rungOut{Text: "MOVE(" + strconv.FormatInt(lit, 10) + "," + e.Inst + ".PRE)", Source: c.r.Name, Line: c.r.Line})
 		}
 		return true
@@ -752,6 +760,7 @@ func (c *rungCtx) preset(e ld.Element, st, val string) bool {
 		if v, ok := c.lw.vars[strings.ToLower(val)]; ok {
 			typ := strings.ToUpper(strings.TrimSpace(v.Type))
 			if st == "TIMER" && typ == "TIME" || st == "COUNTER" && (typ == "SINT" || typ == "INT" || typ == "DINT") {
+				c.lw.notePreMove(preKey(instBase, literalIdx, idx))
 				c.pre = append(c.pre, rungOut{Text: "MOVE(" + val + "," + e.Inst + ".PRE)", Source: c.r.Name, Line: c.r.Line})
 				return true
 			}
@@ -763,6 +772,7 @@ func (c *rungCtx) preset(e ld.Element, st, val string) bool {
 		if v, ok := toTimeOfVar(val); ok {
 			if d, ok := c.lw.vars[strings.ToLower(v)]; ok {
 				if typ := strings.ToUpper(strings.TrimSpace(d.Type)); typ == "SINT" || typ == "INT" || typ == "DINT" {
+					c.lw.notePreMove(preKey(instBase, literalIdx, idx))
 					c.pre = append(c.pre, rungOut{Text: "MOVE(" + v + "," + e.Inst + ".PRE)", Source: c.r.Name, Line: c.r.Line})
 					return true
 				}
@@ -773,8 +783,33 @@ func (c *rungCtx) preset(e ld.Element, st, val string) bool {
 	if st == "COUNTER" {
 		want = "an integer literal or a SINT/INT/DINT variable"
 	}
+	if why := timeWhy(val); st == "TIMER" && why != "" {
+		c.lw.diag(rulePreset, c.r.Line, c.r.Name, "%s:%s: preset: %s", e.Inst, e.Type, why)
+		return false
+	}
 	c.lw.diag(rulePreset, c.r.Line, c.r.Name, "%s:%s: preset %q must be %s", e.Inst, e.Type, val, want)
 	return false
+}
+
+// notePreMove records that a MOVE in the logic writes a block's preset:
+// its PRE is the logic's, never a code value (CodeValues). The key is the
+// block's name for a whole tag or every element of an array (a computed
+// index can land anywhere), "name[3]" for one element a literal index
+// names.
+func (lw *lowered) notePreMove(key string) {
+	if lw.movedPre == nil {
+		lw.movedPre = map[string]bool{}
+	}
+	lw.movedPre[strings.ToLower(key)] = true
+}
+
+// preKey is notePreMove's key for a call: the element for a literal
+// index, else the whole block.
+func preKey(base string, literalIdx bool, idx int) string {
+	if literalIdx {
+		return fmt.Sprintf("%s[%d]", base, idx)
+	}
+	return base
 }
 
 // scanPresets finds the variables that feed a preset, before declarations

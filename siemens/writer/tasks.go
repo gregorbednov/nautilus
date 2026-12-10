@@ -78,37 +78,43 @@ func (pw *progWriter) use(g Global) *tagUse {
 // the path of the member written below it (as leaves() spells paths), the
 // member's declared type, and the bit written (-1: the whole member). ok
 // is false for anything else (a local, an FB pin).
-func (pw *progWriter) assignTarget(e st.Expression) (g Global, path, typ string, bit int, ok bool) {
+//
+// A part (w.%X3, w.%B1, a part of a part flattened) is the bits it covers:
+// bit is its first, width its width (1 for a bit; 0 for the whole member).
+func (pw *progWriter) assignTarget(e st.Expression) (g Global, path, typ string, bit, width int, ok bool) {
 	switch e := e.(type) {
 	case *st.IdentExpr:
 		if _, local := pw.locals[strings.ToLower(e.Name)]; local {
-			return Global{}, "", "", 0, false
+			return Global{}, "", "", 0, 0, false
 		}
 		g, ok := pw.w.globals[strings.ToLower(e.Name)]
-		return g, "", g.Type, -1, ok
+		return g, "", g.Type, -1, 0, ok
 	case *st.MemberExpr:
-		if n, isBit := bitIndex(e.Member); isBit {
-			g, path, typ, b, ok := pw.assignTarget(e.Object)
+		if obj, w, off, isPart := partOf(e); isPart {
+			g, path, typ, b, _, ok := pw.assignTarget(obj)
 			if !ok || b >= 0 {
-				return Global{}, "", "", 0, false
+				return Global{}, "", "", 0, 0, false
 			}
-			return g, path, typ, n, true
+			if fullPart(typ, w, off) { // Bx.%B0, lw.%L0: the whole member
+				return g, path, typ, -1, 0, true
+			}
+			return g, path, typ, off, w, true
 		}
-		g, path, typ, b, ok := pw.assignTarget(e.Object)
+		g, path, typ, b, _, ok := pw.assignTarget(e.Object)
 		if !ok || b >= 0 {
-			return Global{}, "", "", 0, false
+			return Global{}, "", "", 0, 0, false
 		}
 		sd := pw.w.structOf(typ)
 		if sd == nil {
-			return Global{}, "", "", 0, false
+			return Global{}, "", "", 0, 0, false
 		}
 		f, found := sd.fieldOf(e.Member)
 		if !found {
-			return Global{}, "", "", 0, false
+			return Global{}, "", "", 0, 0, false
 		}
-		return g, path + "." + sclName(f.Name), f.Datatype, -1, true
+		return g, path + "." + sclName(f.Name), f.Datatype, -1, 0, true
 	}
-	return Global{}, "", "", 0, false
+	return Global{}, "", "", 0, 0, false
 }
 
 // assigned follows every statement that writes target (an assignment, an
@@ -117,11 +123,15 @@ func (pw *progWriter) assignTarget(e st.Expression) (g Global, path, typ string,
 // wrote.
 func (pw *progWriter) assigned(b *strings.Builder, in string, at int, target st.Expression) {
 	pw.fcInputWrite(target, at)
-	g, path, typ, bit, ok := pw.assignTarget(target)
+	if hasIndex(target) || hasIndex(partObject(target)) {
+		pw.assignedElement(at, target)
+		return
+	}
+	g, path, typ, bit, width, ok := pw.assignTarget(target)
 	if !ok {
 		return
 	}
-	if pw.structTag == "" && pw.w.structOf(g.Type) != nil {
+	if pw.structTag == "" && (pw.w.structOf(g.Type) != nil || isArrayType(g.Type)) {
 		pw.structTag = g.Name
 	}
 	u := pw.use(g)
@@ -133,7 +143,9 @@ func (pw *progWriter) assigned(b *strings.Builder, in string, at int, target st.
 		if u.bits[path] == nil {
 			u.bits[path] = map[int]bool{}
 		}
-		u.bits[path][bit] = true
+		for n := bit; n < bit+width; n++ {
+			u.bits[path][n] = true // a byte or word written: each of its bits
+		}
 	}
 	sh := pw.share
 	if sh == nil {
@@ -145,7 +157,13 @@ func (pw *progWriter) assigned(b *strings.Builder, in string, at int, target st.
 	}
 	flag := quote(sh.db) + ".assigned." + sclName(g.Name)
 	if bit >= 0 {
-		pw.emit(b, at, "%s%s%s.%%X%d := TRUE;\n", in, flag, path, bit)
+		// Every bit the write covers: a byte's flags all set, so the other
+		// bits of the word keep another task's writes at copy-out.
+		if width == 1 {
+			pw.emit(b, at, "%s%s%s.%%X%d := TRUE;\n", in, flag, path, bit)
+		} else {
+			pw.emit(b, at, "%s%s%s%s := %s;\n", in, flag, path, sliceOf(width, bit), allOnes(width))
+		}
 		return
 	}
 	ls, why := pw.w.paths(typ, path)
@@ -158,31 +176,48 @@ func (pw *progWriter) assigned(b *strings.Builder, in string, at int, target st.
 	}
 }
 
-// fcInputWrite refuses a write to a FUNCTION's STRUCT input, or to any
-// member of it: TIA hands an FC a STRUCT input by reference, so the write
-// would land in the caller's variable, where nautilus writes the
-// function's own copy (pous.go).
+// fcInputWrite refuses a write to a FUNCTION's STRUCT or ARRAY input, or
+// to any member or element of it: TIA hands an FC such an input by
+// reference, so the write would land in the caller's variable, where
+// nautilus writes the function's own copy (pous.go).
 func (pw *progWriter) fcInputWrite(target st.Expression, at int) {
 	if pw.kind != kindFC {
 		return
 	}
-	root := target
-	for {
-		m, ok := root.(*st.MemberExpr)
-		if !ok {
-			break
-		}
-		root = m.Object
-	}
-	id, ok := root.(*st.IdentExpr)
-	if !ok {
+	id := rootIdent(target)
+	if id == nil {
 		return
 	}
 	pn, ok := pw.pou.pins()[strings.ToUpper(id.Name)]
-	if !ok || pn.kind != "VAR_INPUT" || pw.w.structOf(pn.typ) == nil {
+	if !ok || pn.kind != "VAR_INPUT" || pw.w.structOf(pn.typ) == nil && !isArrayType(pn.typ) {
 		return
 	}
-	pw.gap("siemens/var", at, gapStructured, "writing "+exprShort(target)+", a STRUCT input of "+pw.what(), "TIA hands a function its STRUCT input by reference, so the write would reach the caller's variable; nautilus writes the function's own copy")
+	pw.gap("siemens/var", at, gapOther, "writing "+exprShort(target)+", a STRUCT or ARRAY input of "+pw.what(), "TIA hands a function its STRUCT or ARRAY input by reference, so the write would reach the caller's variable; nautilus writes the function's own copy")
+}
+
+// assignedElement records a write through an array element (a[i] := …,
+// a[i].x := …, a[i].%X0 := …). nautilus lands the elements a scan
+// assigned one by one; a shared tag is copied back per member here, so a
+// write into an element of a shared tag is refused (#1305).
+func (pw *progWriter) assignedElement(at int, target st.Expression) {
+	id := rootIdent(target)
+	if id == nil {
+		return
+	}
+	if _, local := pw.locals[strings.ToLower(id.Name)]; local {
+		return
+	}
+	g, ok := pw.w.globals[strings.ToLower(id.Name)]
+	if !ok {
+		return
+	}
+	if pw.structTag == "" {
+		pw.structTag = g.Name
+	}
+	pw.use(g).written = true
+	if sh := pw.share; sh != nil && sh.tags[strings.ToLower(g.Name)] != nil {
+		pw.gap("siemens/task", at, gapOther, "writing an element of "+g.Name+", a tag several tasks share", "nautilus lands each element a scan assigned; the writer copies a shared tag back member by member")
+	}
 }
 
 // flagAll is the value that marks leaf l of a shared tag wholly assigned:
@@ -329,7 +364,12 @@ func (w *writer) flagType(typ, path, ind string, u *tagUse) (string, string) {
 // obSource writes a task's OB: it calls the program's FB, and when the
 // task shares tags, copies them in first and lands what the scan
 // assigned after.
-func (w *writer) obSource(ob OB, instDB string, sh *share, dt *dtOf) ([]byte, string) {
+//
+// When the program can fault the scan (arrays.go), faults is the faults
+// DB: the OB counts the program's fault (its instance's naut_fault) into
+// the task's record last, after the copy-out (nautilus commits what a
+// faulted scan wrote).
+func (w *writer) obSource(ob OB, instDB string, sh *share, dt *dtOf, faults, task string) ([]byte, string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "ORGANIZATION_BLOCK %s\n", quote(ob.Name))
 	fmt.Fprintf(&b, "TITLE = \"Cyclic interrupt, %s\"\n", ob.Cycle)
@@ -346,6 +386,9 @@ func (w *writer) obSource(ob OB, instDB string, sh *share, dt *dtOf) ([]byte, st
 	}
 	if sh == nil {
 		fmt.Fprintf(&b, "\t%s();\n", quote(instDB))
+		if faults != "" {
+			b.WriteString(faultCount(faults, task, instDB))
+		}
 		b.WriteString("END_ORGANIZATION_BLOCK\n")
 		return []byte(b.String()), ""
 	}
@@ -400,6 +443,9 @@ func (w *writer) obSource(ob OB, instDB string, sh *share, dt *dtOf) ([]byte, st
 			fmt.Fprintf(&b, "\t\tIF %s%s THEN\n\t\t\t%s%s := %s%s;\n\t\tEND_IF;\n", flag, bit, to, bit, from, bit)
 		}
 		fmt.Fprintf(&b, "\tEND_IF;\n\t%s := %s;\n", flag, bitsLit(0, mask))
+	}
+	if faults != "" {
+		b.WriteString(faultCount(faults, task, instDB))
 	}
 	b.WriteString("END_ORGANIZATION_BLOCK\n")
 	return []byte(b.String()), ""

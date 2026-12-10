@@ -49,21 +49,40 @@ type Driver struct {
 	leafMode  map[string]bool
 	leafCache map[string][]leafDesc
 	// deadLeaves records members the controller permanently refuses to serve
-	// (internal words like TIMER.Control). They read as zero.
+	// (internal words like TIMER.Control, AOI members with External Access
+	// None). They read as zero, and Quality reports each one Bad under its
+	// own path (unreadable) so nobody takes that zero for a reading (#1629).
 	deadLeaves map[string]map[string]bool
+	// rechecking holds the bindings whose refusals were forgotten
+	// (forgetRefusals) and not yet asked again: their members stay in
+	// unreadable, Bad, until a read proves them (run goroutine only).
+	rechecking map[string]bool
+	// recheck asks the run goroutine to forget its refusals before its
+	// next poll (RetryRefused).
+	recheck atomic.Bool
 
 	mu       sync.Mutex
 	snapshot nio.Values // latest polled values (nautilus tag name -> value)
 	// failed holds the tags whose last read failed on a live session: their
 	// snapshot value is the last good one, and Quality says Bad until a
 	// read succeeds again (publish clears it).
-	failed    map[string]bool
-	connected bool
+	failed map[string]bool
+	// unreadable is deadLeaves as member paths ("TRS.Count", "Arr[2].X"),
+	// kept under mu for Quality: deadLeaves belongs to the run goroutine.
+	// It outlives a forgotten deadLeaves (forgetRefusals) until a read
+	// settles each member: a refused zero never reads Good in between.
+	unreadable map[string]bool
+	// refusedRev moves whenever unreadable changes (RefusedRevision).
+	refusedRev uint64
+	connected  bool
 	// primed is set once every scan class has completed a poll on the
 	// current connection, and cleared when the connection changes. The
 	// snapshot fills tag by tag during a poll, so before this a reader can
 	// see some of the first poll's tags and not the rest.
 	primed bool
+	// settled: the first connect attempt is over, whichever way it went
+	// (InputsReady). Sticky, never cleared.
+	settled atomic.Bool
 	// leafModeN is len(leafMode), kept under mu for Health: the map itself
 	// belongs to the run goroutine, and Health is called from others (a
 	// Sparkplug device's health check, every tick).
@@ -163,6 +182,14 @@ func WithLogger(l *slog.Logger) Option { return func(d *Driver) { d.log = l } }
 // same idea. The name must not collide with a binding.
 func WithOnlineTag(name string) Option { return func(d *Driver) { d.onlineTag = name } }
 
+// OnlineTags is io.OnlineTagger: the companion WithOnlineTag names, if any.
+func (d *Driver) OnlineTags() []string {
+	if d.onlineTag == "" {
+		return nil
+	}
+	return []string{d.onlineTag}
+}
+
 // DefaultClass is the scan class of every binding that isn't assigned one.
 // Its rate is WithScanRate.
 const DefaultClass = "default"
@@ -224,6 +251,7 @@ func New(host string, m Manifest, opts ...Option) (*Driver, error) {
 		leafMode:   map[string]bool{},
 		leafCache:  map[string][]leafDesc{},
 		deadLeaves: map[string]map[string]bool{},
+		rechecking: map[string]bool{},
 	}
 	for _, o := range opts {
 		o(d)
@@ -242,6 +270,9 @@ func New(host string, m Manifest, opts ...Option) (*Driver, error) {
 			return nil, fmt.Errorf("eip: duplicate binding name %q", b.Name)
 		}
 		seen[b.Name] = true
+		if (b.WriteDevice != "" || b.WriteOnly) && !b.Writable {
+			return nil, fmt.Errorf("eip: binding %q gives WriteDevice or WriteOnly but is not Writable", b.Name)
+		}
 		if _, isElem := elementaryCode(b.Type); !isElem && b.Type != "STRING" {
 			if _, ok := d.defs[b.Type]; !ok {
 				return nil, fmt.Errorf("eip: binding %q references unknown type %q", b.Name, b.Type)
@@ -284,6 +315,9 @@ func (d *Driver) resolveClasses() error {
 		class := b.ScanClass
 		if class == "" {
 			class = DefaultClass
+		}
+		if b.WriteOnly {
+			continue // never polled, whatever a tag class says
 		}
 		for _, a := range d.assignments {
 			for _, p := range a.patterns {
@@ -351,6 +385,29 @@ func (d *Driver) InputNames() []string {
 	return out
 }
 
+// TagTypes reports the structure type of every struct tag the driver
+// delivers (and every array of structures), keyed by its nautilus tag
+// name, for /api/meta: a server fronting a controller has no program to
+// declare them (server.Fronted). A UDT or Add-On Instruction instance is
+// named by its controller type, so a client can tell which tags are
+// instances of which block. Elementary tags are left out. The types are
+// the ones the driver decodes with; reading members is unchanged.
+func (d *Driver) TagTypes() map[string]*ir.Type {
+	out := map[string]*ir.Type{}
+	for _, b := range d.manifest.Tags {
+		sd, ok := d.defs[b.Type]
+		if !ok {
+			continue
+		}
+		t := &ir.Type{Kind: ir.TypeStruct, Struct: sd}
+		if b.ArrayLen > 0 {
+			t = &ir.Type{Kind: ir.TypeArray, Elem: t, ArrLen: b.ArrayLen}
+		}
+		out[b.Name] = t
+	}
+	return out
+}
+
 // InputType names the IEC type an input delivers — for a manifest tag with
 // no type: that no program declares, so it can still start at the zero of
 // the right type (runtime.TagDef.DriverType). An elementary Logix type is
@@ -410,6 +467,54 @@ func (d *Driver) Start(ctx context.Context) {
 	go d.run(ctx)
 }
 
+// RetryRefused asks the driver to read again, from its next poll, what
+// the controller refused: struct roots it reads member by member and the
+// members it took as never readable. Call it when the controller's
+// program may have changed (a download, an online edit): a refusal is
+// remembered as for good, and a controller in the middle of a download
+// refuses what it will serve again once it is done (#1629). Members stay
+// Bad until a read settles them. Safe from any goroutine; a new session
+// forgets the refusals too.
+func (d *Driver) RetryRefused() { d.recheck.Store(true) }
+
+// forgetRefusals drops the refusal memo, keeping unreadable: each binding
+// that had refused members is rechecking until a poll settles it. Run
+// goroutine only.
+func (d *Driver) forgetRefusals() {
+	for b, dead := range d.deadLeaves {
+		if len(dead) > 0 {
+			d.rechecking[b] = true
+		}
+	}
+	d.deadLeaves = map[string]map[string]bool{}
+	d.leafMode = map[string]bool{}
+	d.mu.Lock()
+	d.leafModeN = 0
+	d.mu.Unlock()
+}
+
+// settleRefused clears the refused marks a read has disproved: the one
+// member of binding (its path by nautilus names), or (member "") every
+// member under it. Run goroutine only, for a binding that is rechecking.
+func (d *Driver) settleRefused(binding, member string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if member != "" {
+		p := memberPath(binding, member)
+		if d.unreadable[p] {
+			delete(d.unreadable, p)
+			d.refusedRev++
+		}
+		return
+	}
+	for p := range d.unreadable {
+		if strings.HasPrefix(p, binding+".") || strings.HasPrefix(p, binding+"[") {
+			delete(d.unreadable, p)
+			d.refusedRev++
+		}
+	}
+}
+
 // Stop tears the driver down.
 func (d *Driver) Stop() {
 	if d.cancel != nil {
@@ -426,6 +531,7 @@ type driverStats struct {
 	reconnects uint64
 	sinceMs    int64 // ms epoch of the last connect/disconnect transition
 	lastPollMs int64 // ms epoch of the last successful poll
+	lastPollUs int64 // how long the last successful poll's reads took (µs)
 }
 
 // Health reports connection state and poll-loop counters for diagnostics and
@@ -445,6 +551,10 @@ type Health struct {
 	Reconnects uint64 `json:"reconnects"` // transport reconnects
 	SinceMs    int64  `json:"sinceMs"`    // last connect/disconnect (epoch ms)
 	LastPollMs int64  `json:"lastPollMs"` // last successful poll (epoch ms)
+	// LastPollUs is how long the last successful poll cycle's reads took,
+	// request to answer: the controller's EtherNet/IP read latency as this
+	// driver sees it, not anything about the controller's own scan.
+	LastPollUs int64 `json:"lastPollUs"`
 	// Primed: every scan class has completed a poll since this connection
 	// came up — the snapshot holds a whole read, not the first part of one.
 	// A tag that failed its read does not hold this back.
@@ -467,6 +577,7 @@ func (d *Driver) Health() Health {
 		Reconnects: d.stats.reconnects,
 		SinceMs:    d.stats.sinceMs,
 		LastPollMs: d.stats.lastPollMs,
+		LastPollUs: d.stats.lastPollUs,
 	}
 	if d.lastErr != nil {
 		h.LastError = d.lastErr.Error()
@@ -544,10 +655,45 @@ func (d *Driver) Quality() map[string]nio.Quality {
 			out[b.Name] = q
 		}
 	}
+	// A member the controller refuses is no reading at all: the zero the
+	// struct carries in its place is Bad, member by member, while the rest
+	// of the struct stays as good as its delivery.
+	for path := range d.unreadable {
+		if out == nil {
+			out = map[string]nio.Quality{}
+		}
+		out[path] = nio.Bad
+	}
 	return out
 }
 
 var _ nio.QualityReporter = (*Driver)(nil)
+
+// RefusedRevision moves whenever a member is newly found refused
+// (io.RefusalReporter): before the poll that found it publishes its zero.
+func (d *Driver) RefusedRevision() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.refusedRev
+}
+
+// RefusedMembers lists the members the controller refuses to serve, as
+// member paths under their tag's name, sorted (io.RefusalReporter).
+func (d *Driver) RefusedMembers() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.unreadable) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(d.unreadable))
+	for p := range d.unreadable {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+var _ nio.RefusalReporter = (*Driver)(nil)
 
 // WriteOutputs queues changed values for the writer goroutine. Unknown or
 // non-writable names are ignored (the runtime hands us exactly the Outputs
@@ -942,7 +1088,17 @@ func (d *Driver) OutputsWanted() bool {
 	return d.wanted.Load() && d.wanted.Swap(false)
 }
 
+// InputsReady is the driver's io.InputsReadier. Its one source is the
+// controller connection: ready once the first connection's priming poll of
+// every scan class is over, or the first connect attempt failed, or the
+// first connection broke before it primed. A driver with no inputs is ready
+// at once. Sticky: a later disconnect does not take it back. An atomic load.
+func (d *Driver) InputsReady() bool {
+	return d.settled.Load() || len(d.inputs) == 0
+}
+
 var (
+	_ nio.InputsReadier                      = (*Driver)(nil)
 	_ nio.OutputsRequester                   = (*Driver)(nil)
 	_ interface{ SetWriteGate(func() bool) } = (*Driver)(nil)
 	_ nio.SendGated                          = (*Driver)(nil)
@@ -967,6 +1123,7 @@ func (d *Driver) run(ctx context.Context) {
 		sess, err := d.connect(ctx)
 		if err != nil {
 			d.setErr(err)
+			d.settled.Store(true) // a failed first attempt counts (InputsReady)
 			d.log.Warn("eip: connect failed", "host", d.host, "error", err, "retryIn", backoff)
 			if !d.backoffWait(ctx, backoff) {
 				return
@@ -987,8 +1144,13 @@ func (d *Driver) run(ctx context.Context) {
 		everConnected = true
 		d.mu.Unlock()
 		d.log.Info("eip: connected", "host", d.host, "slot", d.slot, "tags", len(d.inputs))
+		// A new session may be a new program (the connection dropped for a
+		// download): what the last one refused is asked again.
+		d.recheck.Store(false)
+		d.forgetRefusals()
 
 		d.serve(ctx, sess)
+		d.settled.Store(true) // a connection that broke before it primed counts too (InputsReady)
 
 		_ = sess.ctrl.Close()
 		d.mu.Lock()
@@ -1065,19 +1227,12 @@ func (d *Driver) validate(sess *session) error {
 	}
 	var problems []string
 	for _, b := range d.inputs {
+		if b.WriteDevice != "" && !rootKnown(symbols, b.WriteDevice) {
+			problems = append(problems, fmt.Sprintf("tag %q (where %s is written) not found on controller", b.WriteDevice, b.Name))
+		}
 		sym, ok := symbols[strings.ToUpper(b.Device)]
 		if !ok {
-			// Member paths ("Motor.Cfg") and array elements bind below a
-			// symbol; validate their root exists.
-			root := b.Device
-			if i := strings.IndexAny(root, ".["); i > 0 && !strings.HasPrefix(root, "Program:") {
-				root = root[:i]
-			} else if strings.HasPrefix(root, "Program:") {
-				if j := strings.IndexAny(root[strings.Index(root, ".")+1:], ".["); j >= 0 {
-					root = root[:strings.Index(root, ".")+1+j]
-				}
-			}
-			if _, ok := symbols[strings.ToUpper(root)]; !ok {
+			if !rootKnown(symbols, b.Device) {
 				problems = append(problems, fmt.Sprintf("tag %q not found on controller", b.Device))
 			}
 			continue
@@ -1118,6 +1273,25 @@ func (d *Driver) validate(sess *session) error {
 	return nil
 }
 
+// rootKnown says whether the controller has the symbol a device path binds
+// below: member paths ("Motor.Cfg") and array elements bind below a symbol,
+// so their root is what must exist.
+func rootKnown(symbols map[string]logix.Symbol, device string) bool {
+	if _, ok := symbols[strings.ToUpper(device)]; ok {
+		return true
+	}
+	root := device
+	if i := strings.IndexAny(root, ".["); i > 0 && !strings.HasPrefix(root, "Program:") {
+		root = root[:i]
+	} else if strings.HasPrefix(root, "Program:") {
+		if j := strings.IndexAny(root[strings.Index(root, ".")+1:], ".["); j >= 0 {
+			root = root[:strings.Index(root, ".")+1+j]
+		}
+	}
+	_, ok := symbols[strings.ToUpper(root)]
+	return ok
+}
+
 // serve polls until the connection breaks or ctx ends: each scan class runs
 // at its own interval over the shared connection, and queued writes flush
 // between polls (Controller serializes requests internally).
@@ -1133,6 +1307,7 @@ func (d *Driver) serve(ctx context.Context, sess *session) {
 	d.mu.Lock()
 	d.primed = true
 	d.mu.Unlock()
+	d.settled.Store(true)
 	d.decideAtPoll()
 	for {
 		// At least once a second, so the write gate is looked at (see
@@ -1162,6 +1337,9 @@ func (d *Driver) serve(ctx context.Context, sess *session) {
 			if !d.flushWrites(ctx, sess) {
 				return
 			}
+			if d.recheck.Swap(false) {
+				d.forgetRefusals()
+			}
 			now := time.Now()
 			for _, c := range d.classes {
 				if c.next.After(now) {
@@ -1179,11 +1357,13 @@ func (d *Driver) serve(ctx context.Context, sess *session) {
 // pollClass reads one scan class's bindings and refreshes the snapshot.
 // Returns false when the connection is broken.
 func (d *Driver) pollClass(ctx context.Context, sess *session, bindings []TagBinding) (ok bool) {
+	started := time.Now()
 	defer func() {
 		d.mu.Lock()
 		if ok {
 			d.stats.polls++
 			d.stats.lastPollMs = time.Now().UnixMilli()
+			d.stats.lastPollUs = time.Since(started).Microseconds()
 		} else {
 			d.stats.pollErrors++
 		}
@@ -1222,6 +1402,7 @@ func (d *Driver) pollClass(ctx context.Context, sess *session, bindings []TagBin
 	// Struct roots the controller refuses (AOI access restrictions) drop to
 	// leaf mode permanently for this session.
 	var leafBindings []TagBinding
+	var refusedRoots []string
 	for _, b := range bindings {
 		_, isElem := elementaryCode(b.Type)
 		if isElem && b.ArrayLen == 0 {
@@ -1247,7 +1428,8 @@ func (d *Driver) pollClass(ctx context.Context, sess *session, bindings []TagBin
 				d.leafModeN = len(d.leafMode)
 				d.mu.Unlock()
 				leafBindings = append(leafBindings, b)
-				d.log.Info("eip: struct root read refused; switching to member reads",
+				refusedRoots = append(refusedRoots, b.Name)
+				d.log.Debug("eip: struct root read refused; switching to member reads",
 					"tag", b.Name, "device", b.Device, "error", err)
 				continue
 			}
@@ -1255,8 +1437,30 @@ func (d *Driver) pollClass(ctx context.Context, sess *session, bindings []TagBin
 			continue
 		}
 		d.storeRaw(sess, b, raw)
+		if d.rechecking[b.Name] {
+			// The whole struct read: none of its members is refused now.
+			delete(d.rechecking, b.Name)
+			d.settleRefused(b.Name, "")
+		}
+	}
+	// One line for the lot, not one per tag: a controller full of AOI
+	// instances refuses dozens of these at once, and it is routine (#1629).
+	if len(refusedRoots) > 0 {
+		d.log.Info("eip: whole-struct reads refused by the controller (AOI or UDT access); reading these member by member",
+			"count", len(refusedRoots), "tags", sample(refusedRoots))
 	}
 	return d.pollLeaves(ctx, sess, leafBindings)
+}
+
+// sample names at most five of names, sorted, and how many more there
+// are: enough to recognise in a log line, never a wall of text.
+func sample(names []string) string {
+	s := append([]string(nil), names...)
+	sort.Strings(s)
+	if len(s) <= 5 {
+		return strings.Join(s, ", ")
+	}
+	return strings.Join(s[:5], ", ") + fmt.Sprintf(", … (+%d)", len(s)-5)
 }
 
 // storeRaw decodes one read and publishes it into the snapshot.
@@ -1458,6 +1662,10 @@ func (d *Driver) flushWrites(ctx context.Context, sess *session) bool {
 // the rest as last written (unknown, and so sent again, where nothing was
 // written before). It is nil for a scalar.
 func (d *Driver) writeOne(ctx context.Context, sess *session, b TagBinding, v any, term uint64) (held any, err error) {
+	dev := b.Device
+	if b.WriteDevice != "" {
+		dev = b.WriteDevice
+	}
 	if code, isElem := elementaryCode(b.Type); isElem && b.ArrayLen == 0 {
 		data, err := logix.EncodeScalar(code, scalarOf(v))
 		if err != nil {
@@ -1468,7 +1676,7 @@ func (d *Driver) writeOne(ctx context.Context, sess *session, b TagBinding, v an
 			return nil, err
 		}
 		defer cancel()
-		return nil, sess.ctrl.WriteTag(sctx, b.Device, code, 1, data)
+		return nil, sess.ctrl.WriteTag(sctx, dev, code, 1, data)
 	}
 	iv, ok := v.(ir.Value)
 	if !ok {
@@ -1485,7 +1693,7 @@ func (d *Driver) writeOne(ctx context.Context, sess *session, b TagBinding, v an
 		return nil, fmt.Errorf("eip: cannot write type %q", b.Type)
 	}
 	h := heldFrom(iv, prev)
-	if err := d.writeStructLeaves(ctx, sess, b.Device, td, iv, &h, term); err != nil {
+	if err := d.writeStructLeaves(ctx, sess, dev, td, iv, &h, term); err != nil {
 		return h, err
 	}
 	return nil, nil

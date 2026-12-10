@@ -93,6 +93,48 @@ type WriteDecl struct {
 	// 2 graceful off, 3 force off, 4 restart) whose read-back is the BOOL
 	// PowerOn. TypeVoid (the zero value) means the target member's kind.
 	Kind ir.TypeKind
+	// Action: the manifest says the write is an action (a reset, a power
+	// command), not a setting (kind: action|setting). It changes only a
+	// Wired command: a scalar command tag behaves the same either way.
+	Action bool
+	// Wired: the command is a struct-wiring member (#1458 slice 15b), named
+	// by its full path ("NODE1.Cmd.Restart"), a clone of the manifest write
+	// Origin. The runtime's push rules own its baseline: it hands a member
+	// over only once something wrote it, and an event: member only once it
+	// moved off its baseline, so the first value Base sees is a command, not
+	// a baseline. What Base keeps is the value it dropped at a closed gate or
+	// a parked source: the first value after is compared with it, so a press
+	// dropped then never fires on the reopen.
+	//
+	// A Wired action is an event: BOOL member. Its TRUE edge hands Write
+	// Press (or TRUE when Press is nil); its FALSE, the release, sends
+	// nothing. Two actions of one Origin that rise in one WriteOutputs send
+	// nothing at all (Health.Conflicts).
+	Wired  bool
+	Origin string
+	Press  *ir.Value
+}
+
+// Clone is what makes a manifest write a struct-wiring member's (#1458
+// slice 15b): the project copies the write a member names, under the
+// member's full path, and sets Clone on the copy (WriteDecl.Wired). Never
+// in a manifest file.
+type Clone struct {
+	// Origin is the manifest write's own name ("NODE1_PowerCmd").
+	Origin string
+	// Press is what an action member's TRUE hands the driver's write: the
+	// value the scalar command tag would be set to (a Redfish 4 restarts);
+	// nil hands TRUE (an SNMP set: map names its integer).
+	Press *ir.Value
+}
+
+// Decl fills d's wiring fields from c (nil: a scalar command tag).
+func (c *Clone) Decl(d WriteDecl, action bool) WriteDecl {
+	d.Action = action
+	if c != nil {
+		d.Wired, d.Origin, d.Press = true, c.Origin, c.Press
+	}
+	return d
 }
 
 // Update is one member value that came back from a poll.
@@ -184,6 +226,11 @@ type Base struct {
 	classes  map[string][]string
 
 	polls, errs, writesN atomic.Uint64
+	// conflicts counts the scans two Wired actions of one write rose in
+	// together, which sent neither (risen).
+	conflicts atomic.Uint64
+	// inputsOK is InputsReady's sticky answer.
+	inputsOK atomic.Bool
 
 	gateMu    sync.Mutex
 	writeGate func() bool
@@ -264,8 +311,21 @@ type Source struct {
 	// map every distinct change is delivered, in the order it was made.
 	pending []queuedWrite
 	written map[string]ir.Value // baseline / last value handed to Write
-	kick    chan struct{}
+	// gated is the last value handed over per command tag while the write
+	// gate was closed, so a change made then is seen (and warned of) as a
+	// dropped command; gateWarnAt is when that warning was last logged.
+	gated      map[string]ir.Value
+	gateWarnAt time.Time
+	kick       chan struct{}
+
+	// settled: the source's first poll round is over, answered or failed
+	// (InputsReady's per-source fact). Never cleared.
+	settled atomic.Bool
 }
+
+// gateWarnEvery bounds the dropped-at-a-closed-gate warning to one log
+// line per source per interval; the row keeps the latest one.
+const gateWarnEvery = time.Minute
 
 // NewBase validates the whole configuration offline and builds the driver
 // state; nothing is polled until Start.
@@ -474,7 +534,10 @@ func NewBase(c Config) (*Base, error) {
 		if !ok {
 			return nil, fmt.Errorf("%s: write %q: type %s has no member %q", b.kind, w.Name, t.decl.Type, w.Member)
 		}
-		if w.Kind != ir.TypeVoid {
+		if w.Wired && w.Action {
+			// An action member is an event: BOOL; what it sends is Press.
+			f = Field{Name: w.Member, Kind: ir.TypeBool}
+		} else if w.Kind != ir.TypeVoid {
 			switch w.Kind {
 			case ir.TypeBool, ir.TypeInt, ir.TypeReal, ir.TypeString:
 				f = Field{Name: w.Member, Kind: w.Kind}
@@ -582,6 +645,18 @@ func (b *Base) SetWriteGate(gate func() bool) {
 	b.gateMu.Unlock()
 }
 
+// PlainWriteGate makes Base io.PlainGated (#938): `naut run` gives it the
+// liveness gate in a project without `redundancy:` (#625), closed while
+// the scans hang. Its gate rules already fit a plain gate: closed, nothing
+// is queued or sent (a command queued before it closed waits, and goes out
+// on reopen only while younger than StaleAfter); a value handed over while
+// it is closed is dropped, and the next one after it reopens is a baseline
+// (WriteOutputs rule 2), so nothing goes out twice. Base treats every gate
+// alike, so this is only the marker.
+func (b *Base) PlainWriteGate() {}
+
+var _ nio.PlainGated = (*Base)(nil)
+
 // WriteSources lists the sources that take commands (sorted), for a
 // driver's WriteTimeouts.
 func (b *Base) WriteSources() []string {
@@ -625,6 +700,12 @@ func (b *Base) gateOpen() bool {
 	return ok
 }
 
+// lookPair is look with three results, for a lazily filled triple.
+func (b *Base) lookPair() (bool, uint64, bool) {
+	ok, term := b.look()
+	return ok, term, true
+}
+
 // look reads the gate once: open, and the lease's term (0 without a pair).
 func (b *Base) look() (bool, uint64) {
 	g := b.gate()
@@ -650,6 +731,30 @@ func (b *Base) Start(ctx context.Context) {
 		}(s)
 	}
 }
+
+// InputsReady is the io.InputsReadier of every driver built on Base. A
+// source is one polled device (a Redfish BMC, an SNMP agent, a Prometheus
+// endpoint): it has settled once its first round of polls, every scan
+// class once, is over and merged, or the device failed that round (a
+// source that has never answered goes to the error state on the first
+// failure). True when every enabled source has settled (a source parked by
+// its enable tag is not waited for), or there are none; sticky, so a later
+// outage does not take it back. A driver wrapping Base forwards it.
+func (b *Base) InputsReady() bool {
+	if b.inputsOK.Load() {
+		return true
+	}
+	for _, s := range b.sources {
+		if s.settled.Load() || !s.isEnabled() {
+			continue
+		}
+		return false
+	}
+	b.inputsOK.Store(true)
+	return true
+}
+
+var _ nio.InputsReadier = (*Base)(nil)
 
 // Stop ends every loop and waits for them.
 func (b *Base) Stop() {
@@ -786,8 +891,18 @@ func (b *Base) Quality() map[string]nio.Quality {
 //     down or slow device) is dropped at flush, with a warning and the
 //     reason on the device row. A parked source (Enable false) queues and
 //     records nothing, like a closed gate.
+//
+// A Wired command (a struct-wiring member, WriteDecl.Wired) has no rule 3:
+// the runtime's push rules are its baseline. Rules 2 and 5 hold, keeping
+// the value dropped as the one the next is compared with. Its actions rise
+// here and are queued after every value of the call is seen, so two of
+// one write rising together are seen together (risen).
 func (b *Base) WriteOutputs(vals nio.Values) error {
 	var errs []error
+	var rises []rise
+	defer func() { b.risen(rises) }()
+	var wOpen, looked bool
+	var wTerm uint64
 	for name, raw := range vals {
 		if srcs, ok := b.enables[name]; ok {
 			on, isBool := raw.(bool)
@@ -821,16 +936,61 @@ func (b *Base) WriteOutputs(vals nio.Values) error {
 			continue
 		}
 		s := w.src
-		open, term := b.look()
-		if !open || !s.isEnabled() {
+		var open bool
+		var term uint64
+		if w.decl.Wired && !mut("wired_gate_per_key") {
+			// One look per call for Wired commands, so two actions of one
+			// write rising together meet one gate: both go to risen, or
+			// both are dropped.
+			if !looked {
+				wOpen, wTerm, looked = b.lookPair()
+			}
+			open, term = wOpen, wTerm
+		} else {
+			open, term = b.look()
+		}
+		enabled := s.isEnabled()
+		if !open || !enabled {
 			// Rules 2 and 5: neither queued nor recorded; forget the last
 			// value too, so the first one after is a baseline.
 			s.mu.Lock()
+			last, known := s.written[name]
+			if g, ok := s.gated[name]; ok {
+				last, known = g, true
+			}
 			delete(s.written, name)
+			warn := false
+			if !open && enabled || w.decl.Wired {
+				// A change the program made while the gate was closed is a
+				// command dropped: say so, on the row and in the log (#938).
+				// A Wired command's dropped value, parked source too, is what
+				// the next one is compared with (wired).
+				if s.gated == nil {
+					s.gated = map[string]ir.Value{}
+				}
+				s.gated[name] = v
+				if !open && enabled && known && !sameScalar(last, v) {
+					s.lastWrite = fmt.Errorf("write %s: dropped: the write gate was closed (scans were hung, or this controller does not lead); the next change after it reopens is sent", name)
+					if now := b.now(); s.gateWarnAt.IsZero() || now.Sub(s.gateWarnAt) >= gateWarnEvery {
+						s.gateWarnAt, warn = now, true
+					}
+				}
+			}
 			s.mu.Unlock()
+			if warn {
+				b.log.Warn(b.kind+": command dropped: the write gate was closed (scans were hung, or this controller does not lead); the next change after it reopens is sent",
+					"source", s.cfg.ID, "tag", name, "value", v)
+			}
+			continue
+		}
+		if w.decl.Wired {
+			if r, ok := b.wired(s, name, w, v, term); ok {
+				rises = append(rises, r)
+			}
 			continue
 		}
 		s.mu.Lock()
+		delete(s.gated, name)
 		prev, seen := s.written[name]
 		if !seen {
 			s.written[name] = v // baseline
@@ -847,6 +1007,100 @@ func (b *Base) WriteOutputs(vals nio.Values) error {
 		s.wake()
 	}
 	return errors.Join(errs...)
+}
+
+// rise is a Wired action's TRUE edge, queued by risen.
+type rise struct {
+	s    *Source
+	name string
+	w    *writeRun
+	term uint64
+}
+
+// wired takes one value of a Wired command at an open gate: compared with
+// the last value handed over, or with the one dropped at a closed gate or a
+// parked source; never a baseline of its own. A setting's change is queued;
+// an action's TRUE edge is returned for risen, its FALSE sends nothing.
+func (b *Base) wired(s *Source, name string, w *writeRun, v ir.Value, term uint64) (rise, bool) {
+	s.mu.Lock()
+	// Base keeps a Wired command's memory across a lease term on purpose: a
+	// scan that passed its gate under the old term may still push its held
+	// press after the term changed (#621), and the memory is what swallows
+	// it. The cost is fail-safe: a press sent and released while standing
+	// by is remembered, so the first press of the next leadership is lost
+	// until the next release and press (Fable re-check of #1554; the
+	// runtime-side forget is a follow-up).
+	prev, seen := s.written[name]
+	if g, ok := s.gated[name]; ok && !seen && !mut("wired_gate_forgotten") {
+		prev, seen = g, true
+	}
+	delete(s.gated, name)
+	if seen && sameScalar(prev, v) {
+		if !mut("wired_gate_unrecorded") {
+			// Handed over now: the runtime re-hands the whole push, this
+			// value in it, whenever any output moves.
+			s.written[name] = v
+		}
+		s.mu.Unlock()
+		return rise{}, false
+	}
+	s.written[name] = v
+	if w.decl.Action {
+		s.mu.Unlock()
+		if !v.B && !mut("action_release_sent") {
+			return rise{}, false // the release: nothing on the wire
+		}
+		return rise{s, name, w, term}, true
+	}
+	s.pending = append(s.pending, queuedWrite{name, v, b.now(), term})
+	s.mu.Unlock()
+	s.wake()
+	return rise{}, false
+}
+
+// risen queues the actions that rose in one WriteOutputs, unless two or
+// more of one manifest write (Origin) rose together: then none is sent,
+// whatever the order the call's map gave them, the conflict is counted, and
+// one log line and the row name them all.
+func (b *Base) risen(rises []rise) {
+	groups := map[string][]rise{}
+	var order []string
+	for _, r := range rises {
+		k := r.s.cfg.ID + "\x00" + r.w.decl.Origin
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], r)
+	}
+	for _, k := range order {
+		g := groups[k]
+		s := g[0].s
+		if len(g) > 1 && !mut("conflict_sent") {
+			names := make([]string, len(g))
+			for i, r := range g {
+				names[i] = r.name
+			}
+			sort.Strings(names)
+			b.conflicts.Add(1)
+			err := fmt.Errorf("write %s: %s rose in the same scan: nothing sent (one write takes one action at a time; press one, then the other)", g[0].w.decl.Origin, strings.Join(names, " and "))
+			s.mu.Lock()
+			s.lastWrite = err
+			s.mu.Unlock()
+			b.log.Warn(b.kind+": conflicting actions in one scan, none sent", "source", s.cfg.ID, "write", g[0].w.decl.Origin, "members", names)
+			continue
+		}
+		now := b.now()
+		s.mu.Lock()
+		for _, r := range g {
+			v := ir.Value{Kind: ir.TypeBool, B: true}
+			if r.w.decl.Press != nil {
+				v = *r.w.decl.Press
+			}
+			s.pending = append(s.pending, queuedWrite{r.name, v, now, r.term})
+		}
+		s.mu.Unlock()
+		s.wake()
+	}
 }
 
 func sameScalar(a, b ir.Value) bool {
@@ -989,6 +1243,7 @@ func (b *Base) run(ctx context.Context, s *Source) {
 			s.answered = false
 			s.mu.Unlock()
 			s.setState("error", err, b.now())
+			s.settled.Store(true) // down at its first round counts (InputsReady)
 			b.log.Warn(b.kind+": source down", "source", s.cfg.ID, "addr", s.cfg.Addr, "error", err, "retryIn", backoff)
 			b.applied(s.cfg.ID, failed)
 			select {
@@ -1003,6 +1258,7 @@ func (b *Base) run(ctx context.Context, s *Source) {
 			prime, broke = true, true
 			continue
 		}
+		s.settled.Store(true) // every class has had its first poll, merged (InputsReady)
 		b.flushWrites(ctx, s)
 
 		wake := time.Hour
@@ -1256,6 +1512,9 @@ type Health struct {
 	Polls   uint64         `json:"polls"`
 	Writes  uint64         `json:"writes"`
 	Errors  uint64         `json:"errors"`
+	// Conflicts counts the scans in which two wired action members of one
+	// manifest write rose together: neither was sent.
+	Conflicts uint64 `json:"conflicts,omitempty"`
 }
 
 // SourceHealth is one source's row.
@@ -1311,7 +1570,7 @@ func (b *Base) ConnectionUp(id string) bool {
 
 // Health returns the current per-source states and counters.
 func (b *Base) Health() Health {
-	h := Health{Kind: b.kind, Polls: b.polls.Load(), Writes: b.writesN.Load(), Errors: b.errs.Load()}
+	h := Health{Kind: b.kind, Polls: b.polls.Load(), Writes: b.writesN.Load(), Errors: b.errs.Load(), Conflicts: b.conflicts.Load()}
 	now := b.now()
 	for _, s := range b.sources {
 		s.mu.Lock()

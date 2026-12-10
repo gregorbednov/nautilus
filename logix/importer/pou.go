@@ -28,6 +28,13 @@ type scope struct {
 	// im types a controller alias tag through its target (alias.go); nil
 	// in an Add-On Instruction, which has no alias tags.
 	im *importer
+	// routine is the routine being imported (nil in an Add-On
+	// Instruction's scope): sharedInstance looks at the others.
+	routine *l5x.Routine
+	// everyScan: the routine runs on every scan of a continuous or
+	// periodic task (its program's main routine, or one the dispatcher
+	// calls), so a block in it is called every scan (aoisnap.go).
+	everyScan bool
 }
 
 // found is one resolved operand base.
@@ -38,9 +45,11 @@ type found struct {
 	name  string
 	dtype string
 	dims  string
-	// alias is why an alias tag cannot be carried (alias.go): an operand
-	// naming it is refused with this, by name, never as an untyped tag.
-	alias *refusal
+	// refused is why the operand cannot be carried: an alias tag nautilus
+	// cannot type (alias.go), or a promoted name that is already a
+	// controller tag's. An operand naming it is refused with this, by
+	// name, never carried as something else.
+	refused *refusal
 }
 
 func (s *scope) lookup(base string) *found {
@@ -53,9 +62,16 @@ func (s *scope) lookup(base string) *found {
 		if s.promoted != "" {
 			f.name = l5x.Ident(s.promoted) + "_" + f.name
 			f.ext = true
+			// The promoted name must be the program tag's alone: a
+			// controller tag already named so would silently become the
+			// same tag, and a write-back would put both on one.
+			if c, clash := s.ctrl[strings.ToLower(f.name)]; clash {
+				f.refused = refuse("collision", "program tag %s becomes controller tag %s, which the export already has (%s); rename one of them in Logix and export again", t.Name, f.name, c.Name)
+				return f
+			}
 		}
 		if t.AliasFor != "" {
-			f.alias = refuse("alias", "%s is a program-scoped alias tag (of %s); nautilus binds an alias on a controller tag", t.Name, t.AliasFor)
+			f.refused = refuse("alias", "%s is a program-scoped alias tag (of %s); nautilus binds an alias on a controller tag", t.Name, t.AliasFor)
 		}
 		return f
 	}
@@ -63,7 +79,7 @@ func (s *scope) lookup(base string) *found {
 		f := &found{tag: t, ext: true, name: l5x.Ident(t.Name), dtype: t.DataType, dims: t.Dimensions}
 		if t.AliasFor != "" && s.im != nil {
 			// An alias tag has no DataType in an export: its target's.
-			f.dtype, f.dims, f.alias = s.im.aliasType(t)
+			f.dtype, f.dims, f.refused = s.im.aliasType(t)
 		}
 		return f
 	}
@@ -97,6 +113,9 @@ type pou struct {
 	complete bool
 	total    int
 	imported int
+	// latchReads counts an FBD routine's reads a nautilus run sees
+	// differently from Logix (fbd.go).
+	latchReads int
 }
 
 type outRung struct {
@@ -119,6 +138,49 @@ func (p *pou) declare(d decl) {
 	dd := d
 	p.declIdx[k] = &dd
 	p.decls = append(p.decls, &dd)
+}
+
+type declGroup struct {
+	sec   string
+	decls []*decl
+}
+
+// sections groups the declarations into the VAR blocks a POU writes. A
+// program's sit in sectionOrder. An Add-On Instruction's parameters keep
+// their DEFINITION order, a block re-opened wherever the usage changes
+// (VAR_INPUT, VAR_OUTPUT, VAR_INPUT again): an instance's data is
+// positional in Logix, so the order the export gave is the order a
+// download must give back.
+func (p *pou) sections() []declGroup {
+	var out []declGroup
+	isParam := func(s string) bool { return s == "VAR_INPUT" || s == "VAR_OUTPUT" || s == "VAR_IN_OUT" }
+	if p.kind == "FUNCTION_BLOCK" {
+		for _, d := range p.decls {
+			if !isParam(d.Section) {
+				continue
+			}
+			if n := len(out); n > 0 && out[n-1].sec == d.Section {
+				out[n-1].decls = append(out[n-1].decls, d)
+			} else {
+				out = append(out, declGroup{sec: d.Section, decls: []*decl{d}})
+			}
+		}
+	}
+	for _, sec := range sectionOrder {
+		if p.kind == "FUNCTION_BLOCK" && isParam(sec) {
+			continue
+		}
+		var ds []*decl
+		for _, d := range p.decls {
+			if d.Section == sec {
+				ds = append(ds, d)
+			}
+		}
+		if len(ds) > 0 {
+			out = append(out, declGroup{sec: sec, decls: ds})
+		}
+	}
+	return out
 }
 
 var sectionOrder = []string{"VAR_INPUT", "VAR_OUTPUT", "VAR_IN_OUT", "VAR_EXTERNAL", "VAR"}
@@ -145,12 +207,10 @@ func (im *importer) ldPragma() string {
 		strings.Join(ids, " "), safeComment(src))
 }
 
-func (p *pou) source(pragma string) []byte {
-	var b strings.Builder
-	if pragma != "" {
-		b.WriteString(pragma + "\n")
-	}
-	fmt.Fprintf(&b, "%s %s\n", p.kind, p.name)
+// writeHeader writes the POU line, its header comment and its VAR
+// sections: everything ahead of the body.
+func (p *pou) writeHeader(b *strings.Builder) {
+	fmt.Fprintf(b, "%s %s\n", p.kind, p.name)
 	if len(p.header) > 0 {
 		b.WriteString("(* ")
 		for i, line := range p.header {
@@ -164,20 +224,12 @@ func (p *pou) source(pragma string) []byte {
 		}
 		b.WriteString(" *)\n")
 	}
-	for _, sec := range sectionOrder {
-		var ds []*decl
-		for _, d := range p.decls {
-			if d.Section == sec {
-				ds = append(ds, d)
-			}
-		}
-		if len(ds) == 0 {
-			continue
-		}
+	for _, g := range p.sections() {
+		sec, ds := g.sec, g.decls
 		if sec == "VAR_EXTERNAL" {
 			sort.Slice(ds, func(i, j int) bool { return strings.ToLower(ds[i].Name) < strings.ToLower(ds[j].Name) })
 		}
-		fmt.Fprintf(&b, "%s\n", sec)
+		fmt.Fprintf(b, "%s\n", sec)
 		width := 0
 		for _, d := range ds {
 			if len(d.Name) > width {
@@ -185,18 +237,26 @@ func (p *pou) source(pragma string) []byte {
 			}
 		}
 		for _, d := range ds {
-			fmt.Fprintf(&b, "    %-*s : %s", width, d.Name, d.Type)
+			fmt.Fprintf(b, "    %-*s : %s", width, d.Name, d.Type)
 			if d.Init != "" {
-				fmt.Fprintf(&b, " := %s", d.Init)
+				fmt.Fprintf(b, " := %s", d.Init)
 			}
 			b.WriteString(";")
 			if d.Comment != "" {
-				fmt.Fprintf(&b, " (* %s *)", safeComment(d.Comment))
+				fmt.Fprintf(b, " (* %s *)", safeComment(d.Comment))
 			}
 			b.WriteString("\n")
 		}
 		b.WriteString("END_VAR\n")
 	}
+}
+
+func (p *pou) source(pragma string) []byte {
+	var b strings.Builder
+	if pragma != "" {
+		b.WriteString(pragma + "\n")
+	}
+	p.writeHeader(&b)
 	b.WriteString("LD\n")
 	for i, r := range p.rungs {
 		if i > 0 {
@@ -245,21 +305,44 @@ func rungComment(text string) (header string, lines []string) {
 var blockInstr = map[string]bool{"TON": true, "TOF": true, "RTO": true, "CTU": true, "CTD": true, "MSG": true}
 
 // progFile is one imported routine: the file it became and where it was.
-type progFile struct{ File, Program, Routine string }
+// Unscheduled is a routine the program's dispatcher never calls: imported,
+// but in no task.
+type progFile struct {
+	File, Program, Routine string
+	Unscheduled            bool
+}
 
 // importProgram emits one POU per routine and returns their files.
-func (im *importer) importProgram(prog *l5x.Program) []progFile {
+func (im *importer) importProgram(prog *l5x.Program, task *l5x.Task) []progFile {
 	local := map[string]*l5x.Tag{}
 	for _, t := range prog.Tags {
 		local[strings.ToLower(t.Name)] = t
 	}
 	var logic []*l5x.Routine
+	// A main routine that only calls the others (an FBD sheet of JSRs) is
+	// not logic of its own: its calls are the program's order (the
+	// manifest's task list), and a routine it never calls is in no task.
+	var order []string
 	for _, r := range prog.Routines {
-		if r.Type == "RLL" || r.Type == "ST" {
+		if r.Type == "FBD" && strings.EqualFold(r.Name, prog.MainRoutineName) {
+			if body, err := l5x.ParseFBD(r); err == nil && isDispatcher(body, prog.Routines) {
+				order = dispatchOrder(body)
+				im.proj.RoutineResults = append(im.proj.RoutineResults, RoutineResult{
+					Program: prog.Name, Routine: r.Name, Language: "fbd", Complete: true,
+					Reasons: []string{"dispatcher: its JSRs are the task's program order; no file of its own"},
+				})
+				im.proj.note(prog.Name+"/"+r.Name, -1, "dispatcher", fmt.Sprintf("the main routine only calls the others (%d JSRs): their order is the program's task order", len(order)))
+				continue
+			}
+		}
+		if r.Type == "RLL" || r.Type == "ST" || r.Type == "FBD" {
 			logic = append(logic, r)
 		} else {
 			im.proj.note(prog.Name+"/"+r.Name, -1, r.Type, "routine type has no nautilus import yet")
 		}
+	}
+	if order != nil {
+		logic = byDispatch(logic, order)
 	}
 	multi := len(logic) > 1
 	owners := map[string]string{}
@@ -284,29 +367,80 @@ func (im *importer) importProgram(prog *l5x.Program) []progFile {
 	}
 	var files []progFile
 	for _, r := range logic {
-		sc := &scope{owner: prog.Name + "/" + r.Name, local: local, ctrl: im.ctrl, blockOwner: owners, im: im}
+		sc := &scope{owner: prog.Name + "/" + r.Name, local: local, ctrl: im.ctrl, blockOwner: owners, im: im, routine: r}
+		sc.everyScan = task != nil && (task.Type == "CONTINUOUS" || task.Type == "PERIODIC") &&
+			(strings.EqualFold(r.Name, prog.MainRoutineName) || order != nil && calls(order, r.Name))
 		name := l5x.Ident(prog.Name)
 		if multi {
 			sc.promoted = prog.Name
 			name = l5x.Ident(prog.Name) + "_" + l5x.Ident(r.Name)
 		}
 		p := &pou{kind: "PROGRAM", name: name}
-		var file string
-		if r.Type == "ST" {
+		var file, lang string
+		var reasons, kinds []string
+		var merged int
+		switch r.Type {
+		case "ST":
 			im.lowerST(sc, r, p)
-			file = im.fileName(name, ".st")
+			file, lang = im.fileName(name, ".st"), "st"
 			im.proj.Files[file] = p.stSource(r.Text)
-		} else {
+		case "FBD":
+			fl := im.lowerFBD(sc, r, p)
+			file, lang = im.fileName(name, ".fbd"), "fbd"
+			im.proj.Files[file] = im.fbdSource(p, fl)
+			reasons, kinds, merged = fl.refused, fl.kinds, len(fl.merged)
+		default:
 			im.lowerRoutine(sc, r, p)
-			file = im.fileName(name, ".ld")
+			file, lang = im.fileName(name, ".ld"), "ld"
 			im.proj.Files[file] = p.source(im.ldPragma())
+			if !p.complete {
+				reasons = []string{fmt.Sprintf("%d of %d rungs carried", p.imported, p.total)}
+			}
 		}
-		files = append(files, progFile{File: file, Program: prog.Name, Routine: r.Name})
+		pf := progFile{File: file, Program: prog.Name, Routine: r.Name}
+		if order != nil && !calls(order, r.Name) {
+			pf.Unscheduled = true
+			im.proj.note(prog.Name+"/"+r.Name, -1, "unscheduled", "the main routine never calls it: imported, in no task")
+		}
+		files = append(files, pf)
+		im.proj.RoutineResults = append(im.proj.RoutineResults, RoutineResult{
+			Program: prog.Name, Routine: r.Name, File: file, Language: lang, Complete: p.complete, Reasons: reasons, LatchReads: p.latchReads, LayoutMerged: merged, kinds: kinds,
+		})
 	}
 	if multi {
 		im.proj.note(prog.Name, -1, "promoted", fmt.Sprintf("%d routines: the program's tags become controller tags named %s_<Tag>, one PROGRAM per routine", len(logic), l5x.Ident(prog.Name)))
 	}
 	return files
+}
+
+// byDispatch orders a program's routines as its dispatcher calls them;
+// the ones it never calls follow, in export order.
+func byDispatch(rs []*l5x.Routine, order []string) []*l5x.Routine {
+	var out []*l5x.Routine
+	used := map[*l5x.Routine]bool{}
+	for _, name := range order {
+		for _, r := range rs {
+			if strings.EqualFold(r.Name, name) && !used[r] {
+				out = append(out, r)
+				used[r] = true
+			}
+		}
+	}
+	for _, r := range rs {
+		if !used[r] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func calls(order []string, name string) bool {
+	for _, n := range order {
+		if strings.EqualFold(n, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func walkTerms(terms []l5x.Term, fn func(*l5x.Instr)) {
@@ -372,15 +506,58 @@ func (im *importer) importAOI(a *l5x.AddOnInstruction) {
 		if sec == "" {
 			continue
 		}
-		p.declare(decl{Name: l5x.Ident(pr.Name), Type: typ, Section: sec, Comment: firstLine(pr.Description)})
+		p.declare(decl{Name: l5x.Ident(pr.Name), Type: typ, Section: sec, Init: paramDefault(pr), Comment: firstLine(pr.Description)})
 	}
 	if logic.Type == "ST" {
 		im.lowerST(sc, logic, p)
 		im.proj.Files["lib/"+im.fileName(p.name, ".st")] = p.stSource(logic.Text)
 		return
 	}
+	if logic.Type == "FBD" {
+		fl := im.lowerFBD(sc, logic, p)
+		file := "lib/" + im.fileName(p.name, ".fbd")
+		im.proj.Files[file] = im.fbdSource(p, fl)
+		// An AOI's body is a routine too: its completeness is reported
+		// like a program routine's (a routine calling the AOI runs it).
+		im.proj.RoutineResults = append(im.proj.RoutineResults, RoutineResult{
+			Program: "AOI:" + a.Name, Routine: logic.Name, File: file, Language: "fbd",
+			Complete: p.complete, Reasons: fl.refused, LatchReads: p.latchReads, LayoutMerged: len(fl.merged), kinds: fl.kinds,
+		})
+		return
+	}
 	im.lowerRoutine(sc, logic, p)
 	im.proj.Files["lib/"+im.fileName(p.name, ".ld")] = p.source(im.ldPragma())
+}
+
+// sharedInstance reports an Add-On Instruction instance that routines
+// other than this one also name. Logix shares it: one routine calls it,
+// others read and write its members. A nautilus instance belongs to the
+// one program that declares it, and the import makes a program per
+// routine, so each would get its own copy — the reading routines a copy
+// that never runs. Until programs can share an instance, such an operand
+// is refused (a program tag: the program's other routines; a controller
+// tag: every routine).
+func (im *importer) sharedInstance(sc *scope, f *found) bool {
+	if sc == nil || sc.routine == nil || f == nil || f.tag == nil || im.aois[strings.ToLower(f.dtype)] == nil {
+		return false
+	}
+	re := regexp.MustCompile(`(^|[^a-z0-9_.])` + regexp.QuoteMeta(strings.ToLower(f.tag.Name)) + `($|[^a-z0-9_])`)
+	for _, p := range im.file.Controller.Programs {
+		if f.tag.Scope != "" && !strings.EqualFold(p.Name, f.tag.Scope) {
+			continue
+		}
+		for _, r := range p.Routines {
+			if r != sc.routine && re.MatchString(im.textOf(r)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sharedRefusal is the refusal for an operand naming a shared instance.
+func sharedRefusal(f *found) *refusal {
+	return refuse("shared-instance", "%s is an Add-On Instruction instance other routines also use; a nautilus instance belongs to one program, so this routine would run its own copy", f.tag.Name)
 }
 
 // typeMissing says why a type has no nautilus declaration: a
@@ -422,6 +599,7 @@ var identRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)`)
 func (im *importer) lowerST(sc *scope, r *l5x.Routine, p *pou) {
 	seen := map[string]bool{}
 	renames := map[string]string{}
+	refused := false
 	for _, m := range identRe.FindAllStringSubmatch(r.Text, -1) {
 		name := m[1]
 		k := strings.ToLower(name)
@@ -431,6 +609,16 @@ func (im *importer) lowerST(sc *scope, r *l5x.Routine, p *pou) {
 		seen[k] = true
 		f := sc.lookup(name)
 		if f == nil {
+			continue
+		}
+		if f.refused == nil && im.sharedInstance(sc, f) {
+			f.refused = sharedRefusal(f)
+		}
+		if f.refused != nil {
+			// Verbatim text cannot leave the name out: the routine is
+			// incomplete, and says why.
+			refused = true
+			im.proj.note(sc.owner, -1, f.refused.reason, f.refused.text)
 			continue
 		}
 		im.declareFound(sc, p, f, "")
@@ -456,7 +644,7 @@ func (im *importer) lowerST(sc *scope, r *l5x.Routine, p *pou) {
 	p.stText = text
 	p.total = strings.Count(r.Text, "\n") + 1
 	p.imported = p.total
-	p.complete = true
+	p.complete = !refused
 	im.proj.note(sc.owner, -1, "st-verbatim", "the ST routine is carried as written; `naut check` reports what nautilus ST lacks")
 }
 
@@ -467,19 +655,17 @@ func (p *pou) stSource(text string) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s\n", p.kind, p.name)
 	b.WriteString("(* Imported verbatim from the Logix ST routine by `naut logix import`.\n   Logix dialect — TONR, 1/0 for BOOL — is reported by `naut check`. *)\n")
-	for _, sec := range sectionOrder {
-		var ds []*decl
-		for _, d := range p.decls {
-			if d.Section == sec {
-				ds = append(ds, d)
+	if !p.complete {
+		b.WriteString("(* It names a tag the import could not carry (the import's report says\n   which and why): this program is NOT deployable until that is resolved. *)\n")
+	}
+	for _, g := range p.sections() {
+		fmt.Fprintf(&b, "%s\n", g.sec)
+		for _, d := range g.decls {
+			fmt.Fprintf(&b, "    %s : %s", d.Name, d.Type)
+			if d.Init != "" {
+				fmt.Fprintf(&b, " := %s", d.Init)
 			}
-		}
-		if len(ds) == 0 {
-			continue
-		}
-		fmt.Fprintf(&b, "%s\n", sec)
-		for _, d := range ds {
-			fmt.Fprintf(&b, "    %s : %s;\n", d.Name, d.Type)
+			b.WriteString(";\n")
 		}
 		b.WriteString("END_VAR\n")
 	}
@@ -610,6 +796,14 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 			d.Comment = strings.TrimSpace(movedComment + d.Comment)
 			im.movedInstance(f)
 		}
+		if f.ext && f.tag != nil {
+			im.aoiDeclared[strings.ToLower(f.tag.Name)] = true
+		}
+		// An FBD routine initializes its instances where it lowers the
+		// call (it knows which pins a wire feeds); the others from here.
+		if f.tag != nil && sc.routine != nil && sc.routine.Type != "FBD" {
+			d.Init = aoiInstanceInit(a, f.tag.Value, im, sc.routine.Type == "RLL")
+		}
 		p.declare(d)
 		return true
 	}
@@ -627,6 +821,60 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 	}
 	p.declare(d)
 	return true
+}
+
+// aoiInstanceInit is the initializer an Add-On Instruction instance gets
+// from the export's stored values: `(Gain := 3, Raw := 0)`, every
+// parameter whose stored value differs from the parameter's default (a
+// stored 0 against a default of 27648 is carried as 0), in definition
+// order. Left out: Required inputs and InOuts (a call binds them), and
+// every input when inputsBound (a ladder call lists them all),
+// EnableIn/EnableOut, array and non-scalar parameters, and outputs the
+// body overwrites on every run (a snapshot, aoisnap.go). "" when nothing
+// differs or the export stores no values.
+func aoiInstanceInit(a *l5x.AddOnInstruction, value any, im *importer, inputsBound bool) string {
+	order, lits, _ := aoiCarried(a, value, im, inputsBound)
+	return initList(order, lits)
+}
+
+// aoiCarried is the parameters aoiInstanceInit carries, in order, as
+// literals and as the export's own values (a tag file's init: takes values).
+func aoiCarried(a *l5x.AddOnInstruction, value any, im *importer, inputsBound bool) (order []string, lits map[string]string, vals map[string]any) {
+	m, ok := value.(map[string]any)
+	if !ok {
+		return nil, nil, nil
+	}
+	if im.snaps == nil {
+		im.snaps = map[*l5x.AddOnInstruction]map[string]bool{}
+	}
+	if _, ok := im.snaps[a]; !ok {
+		im.snaps[a] = snapshotOutputs(a)
+	}
+	lits, vals = map[string]string{}, map[string]any{}
+	for i := range a.Parameters {
+		pr := &a.Parameters[i]
+		if strings.EqualFold(pr.Name, "EnableIn") || strings.EqualFold(pr.Name, "EnableOut") ||
+			pr.Required || pr.Usage == "InOut" || pr.Dimension > 0 || (inputsBound && pr.Usage == "Input") {
+			continue
+		}
+		if pr.Usage == "Output" && im.snaps[a][strings.ToLower(pr.Name)] {
+			continue
+		}
+		if _, ok := im.typeText(pr.DataType, ""); !ok {
+			continue
+		}
+		for k, v := range m {
+			if !strings.EqualFold(k, pr.Name) {
+				continue
+			}
+			if lit, carry, ok := carryStored(v, pr.DataType, paramDefault(pr)); ok && carry {
+				name := l5x.Ident(pr.Name)
+				lits[name], vals[name] = lit, v
+				order = append(order, name)
+			}
+		}
+	}
+	return order, lits, vals
 }
 
 // movedComment heads the declaration of a controller-scoped block
@@ -666,10 +914,7 @@ func initText(v any, dtype string) string {
 		}
 	case float64:
 		if x != 0 {
-			s := fmt.Sprintf("%g", x)
-			if !strings.ContainsAny(s, ".eE") {
-				s += ".0"
-			}
+			s := iecReal(x)
 			return s
 		}
 	}

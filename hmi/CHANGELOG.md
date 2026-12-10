@@ -4,6 +4,26 @@
 
 ### Added
 
+- **`TagMeta.instance`** (#1458): the `GET /api/meta` entry of an instance (a tag of a wired type) says what each member entry is (`kind`, `readback`, `event`), so a screen can put a command beside its read-back. Types only (`InstanceMeta`, `InstanceMemberMeta`); nothing in the kit reads it yet.
+
+## 0.11.0 — 2026-11-27 (minor: additive, one type widening: `Quality` gains `'substituted'`; state colours change a little for contrast; sign-in needs one line in your root layout, below)
+
+### Fixed
+
+- **State colours hold AA contrast as text** (#927): light-theme `--good`, `--warn` and `--serious` are darker and dark-theme `--crit` is lighter, so every state token clears 4.5:1 on `--bg`, `--surface` and `--surface-2` in both themes (as the operator-screens guide says). `palette.test.ts` now fails on any state pair under the bar.
+
+### Added
+
+- **`<Mimic>` shows per-tag quality, and the default shell shows a dead field device** (#1056): a `quality` prop
+  (the frame's `quality` map); a label or piece of equipment reading a bad, not-connected or stale tag wears a
+  `BAD` / `STALE` badge (a tag with no entry draws as before). New exports `tagQuality`, `worstStatus`,
+  `driversDown`. The shell's browser-link pill now reads *Controller linked* / *Controller offline*, with a red
+  *N devices down* pill beside it and a banner on the mimic page when a driver is in error.
+- **A mimic's `bind` reaches a struct member, and a bind that matches no tag says so** (#717): `resolveBindings`
+  resolves a dotted path (`CONV.Run`) through the frame's nested struct, after a flat key of that name, so a device
+  tag's members bind like any tag. A `bind` that resolves to nothing was silent (the component kept its default);
+  `<Mimic>` now shows a status banner naming each one (worded "not in the live frame", since a `?tags=` subscription can leave a tag out on purpose) (`data-unresolved` on the root), once a frame has arrived. New
+  export `unresolvedBindings`.
 - **Live video from an RTSP camera plays in the panel** (#724 slice 3b, kit side): a camera the controller marks
   `hls` shows a muted `<video>` instead of the motion-JPEG `<img>`, started only by "Watch live" and stopped by Stop,
   a hidden tab, leaving the page and any error (the viewer cap, the 15-minute limit and a camera that did not open

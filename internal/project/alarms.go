@@ -291,22 +291,35 @@ func (p *Project) AlarmDefs(rt *runtime.Runtime) ([]alarm.Def, error) {
 	if p.Alarms == nil {
 		return nil, nil
 	}
-	defs, _, _, err := p.alarmDefsTuned(rt)
+	defs, _, _, _, err := p.alarmDefsTuned(rt)
 	return defs, err
 }
 
 // alarmDefsTuned is AlarmDefs with the overlay's account: the rows applied
 // and the ids no alarm has (CheckAlarms refuses those; a start logs them).
-func (p *Project) alarmDefsTuned(rt *runtime.Runtime) (defs []alarm.Def, applied []AlarmTuning, missing []string, err error) {
+//
+// The system alarms beside them (the devices' and the instances' comms-loss
+// alarms, the input read; composeAlarmSet) are tuned by the same overlay: sys
+// returns them with their delays applied, and an overlay row naming one is
+// not a missing id.
+func (p *Project) alarmDefsTuned(rt *runtime.Runtime) (defs []alarm.Def, sys []SystemAlarm, applied []AlarmTuning, missing []string, err error) {
 	if p.Alarms == nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
-	defs, err = p.Alarms.alarmConfig().Compose(p.deviceAlarmFiles(), p.alarmTagInfo(rt))
+	set, err := p.composeAlarmSet(rt)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	defs, applied, missing = p.Alarms.tuneDefs(defs)
-	return defs, applied, missing, nil
+	all := append([]alarm.Def(nil), set.defs...)
+	for _, s := range set.sys {
+		all = append(all, s.Def)
+	}
+	all, applied, missing = p.Alarms.tuneDefs(all)
+	sys = make([]SystemAlarm, len(set.sys))
+	for i, s := range set.sys {
+		sys[i] = SystemAlarm{Def: all[len(set.defs)+i], Active: s.Active} // with the overlay's delays
+	}
+	return all[:len(set.defs)], sys, applied, missing, nil
 }
 
 // deviceAlarmFiles are the alarms the project's devices raise by default
@@ -315,6 +328,9 @@ func (p *Project) alarmDefsTuned(rt *runtime.Runtime) (defs []alarm.Def, applied
 // answering so a master that is down does not hold it in alarm. A manifest
 // definition with the same id is a duplicate-id error, as for any two files.
 func (p *Project) deviceAlarmFiles() []alarm.File {
+	if p.devices.Members() {
+		return nil // the port's wiring raises it, on its IdentityFault member
+	}
 	var defs []alarm.Def
 	for _, port := range p.devices.Ports() {
 		defs = append(defs, alarm.Def{
@@ -331,6 +347,84 @@ func (p *Project) deviceAlarmFiles() []alarm.File {
 		return nil
 	}
 	return []alarm.File{{Path: "devices:", Defs: defs}}
+}
+
+// deviceAlarmRules are the alarms the devices' profiles declare, as rules
+// over each device type, after the manifest's own so that a project rule on
+// the same member wins. Each is enabled while its device answers: a device
+// that went quiet suppresses its alarms (designed suppression), and the
+// device's comms-loss alarm (deviceCommsAlarms) is what says so.
+func (p *Project) deviceAlarmRules() []alarm.File {
+	var rules []alarm.Rule
+	for _, r := range p.devices.AlarmRows() {
+		rule := alarm.Rule{
+			Match:  alarm.Match{Type: r.Type, Member: r.Member},
+			Name:   r.Name,
+			Class:  r.Class,
+			Notes:  r.Notes,
+			Enable: "{tag}__Online",
+		}
+		if r.Priority != "" {
+			if pr, err := alarm.ParsePriority(r.Priority); err == nil { // the profile was validated
+				rule.Priority = &pr
+			}
+		}
+		if r.OnDelay != "" {
+			if d, err := time.ParseDuration(r.OnDelay); err == nil {
+				ad := alarm.Duration(d)
+				rule.OnDelay = &ad
+			}
+		}
+		rules = append(rules, rule)
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	return []alarm.File{{Path: "devices:", Rules: rules}}
+}
+
+// DeviceOfflineAlarmID is the id of a device's comms-loss alarm.
+func DeviceOfflineAlarmID(device string) string { return device + "__Offline" }
+
+// deviceCommsAlarms raise one alarm per devices: row while the device does
+// not answer (its <Device>__Online is false): the other half of the
+// suppression in deviceAlarmRules, so a device that drops off the network
+// is never a quiet screen. It is never enabled-off by the device, and a
+// system alarm because an alarm's condition is true-is-alarm and the
+// driver's companion is true-is-healthy.
+func (p *Project) deviceCommsAlarms(rt *runtime.Runtime) []SystemAlarm {
+	var out []SystemAlarm
+	if p.devices.Members() {
+		return nil // the wiring raises each connection's comms-loss alarm
+	}
+	for _, row := range p.devices.Rows() {
+		online := row.Name + "__Online"
+		def := alarm.Def{
+			ID: DeviceOfflineAlarmID(row.Name), Tag: "__device-offline." + row.Name,
+			Name:     row.Name + ": not answering (its alarms are suppressed until it answers)",
+			Priority: alarm.High, Class: "comms", Equipment: row.Name,
+			OnDelay:     5 * time.Second,
+			AckRequired: true, AutoClear: true, Shelvable: true,
+			Notes: "The device's driver reports it unreachable (" + online + " is false). Its own alarms are held off meanwhile, so what they would say is unknown until it answers again.",
+		}
+		if o := row.OfflineAlarm; o != nil {
+			if o.Off {
+				continue // the row's choice; CheckAlarms warns about it
+			}
+			if o.Priority != "" {
+				if pr, err := alarm.ParsePriority(o.Priority); err == nil { // checked when the row resolved
+					def.Priority = pr
+				}
+			}
+			if o.OnDelay != "" {
+				if dur, err := time.ParseDuration(o.OnDelay); err == nil {
+					def.OnDelay = dur
+				}
+			}
+		}
+		out = append(out, commsAlarm(rt, def.ID, def.Tag, online, def.Name, def.Equipment, def.Priority, def.OnDelay, def.Notes))
+	}
+	return out
 }
 
 // alarmTagInfo describes every declared tag to the rule expander: its
@@ -412,8 +506,24 @@ func (p *Project) CheckAlarms(rt *runtime.Runtime) (defs []alarm.Def, errs, warn
 		return nil, nil, nil, nil
 	}
 	tags := p.alarmTagInfo(rt)
-	if defs, err = p.Alarms.alarmConfig().Compose(p.deviceAlarmFiles(), tags); err != nil {
+	set, err := p.composeAlarmSet(rt)
+	if err != nil {
 		return nil, nil, nil, err
+	}
+	defs = set.defs
+	// A device that raises no comms-loss alarm and suppresses its other
+	// alarms when it drops is a quiet failure: the row asked for it, and
+	// check says so every time.
+	for _, row := range p.devices.Rows() {
+		if p.devices.Members() {
+			break // the wiring's own warnings (wiredAlarms.offWarns) say it
+		}
+		if row.OfflineAlarm != nil && row.OfflineAlarm.Off {
+			warns = append(warns, fmt.Sprintf("device %s: offline-alarm is off: when it stops answering nothing is raised, and the device's own alarms are suppressed meanwhile", row.Name))
+		}
+	}
+	if p.wiredAlarms != nil {
+		warns = append(warns, p.wiredAlarms.offWarns...)
 	}
 	// The overlay: every row's id must be an alarm of the project (a renamed
 	// alarm leaves a dead row that tunes nothing), and a delay shorter than
@@ -423,8 +533,17 @@ func (p *Project) CheckAlarms(rt *runtime.Runtime) (defs []alarm.Def, errs, warn
 	for _, d := range defs {
 		byIDDef[d.ID] = d
 	}
+	for _, sa := range set.sys { // the overlay tunes these too
+		byIDDef[sa.Def.ID] = sa.Def
+	}
 	for _, t := range p.Alarms.TuningRows {
 		d, ok := byIDDef[t.ID]
+		if !ok && set.off[t.ID] {
+			// The project turned the alarm off (an instance's alarms: or
+			// offline-alarm: false): the row tunes nothing, and that is said.
+			warns = append(warns, fmt.Sprintf("alarms.tuning %s: %s is turned off in the wiring, so its row tunes nothing", p.Alarms.Tuning, t.ID))
+			continue
+		}
 		if !ok {
 			errs = append(errs, fmt.Sprintf("alarms.tuning %s: no alarm has the id %q", p.Alarms.Tuning, t.ID))
 			continue
@@ -597,6 +716,10 @@ type Alarms struct {
 	// always nil off `naut run` (a test never pages anyone).
 	Escalation *escalate.Dispatcher
 
+	// Pair is the pair member's no-leader alarm (#1436, alarms_pair.go):
+	// its own engine and dispatcher, nil off a pair or off `naut run`.
+	Pair *PairAlarms
+
 	cancel  func()
 	closers []io.Closer
 }
@@ -614,6 +737,10 @@ func (a *Alarms) Close() error {
 		a.Escalation.Close()
 	}
 	var errs []error
+	if a.Pair != nil {
+		errs = append(errs, a.Pair.close())
+		a.Pair = nil
+	}
 	if a.Engine != nil {
 		errs = append(errs, a.Engine.Close())
 	}
@@ -663,7 +790,7 @@ func (p *Project) alarms(rt *runtime.Runtime, durable bool, log *slog.Logger, sy
 	if p.Alarms == nil {
 		return nil, nil
 	}
-	defs, applied, missing, err := p.alarmDefsTuned(rt)
+	defs, comms, applied, missing, err := p.alarmDefsTuned(rt)
 	if err != nil {
 		return nil, err
 	}
@@ -671,7 +798,7 @@ func (p *Project) alarms(rt *runtime.Runtime, durable bool, log *slog.Logger, sy
 		log = slog.Default()
 	}
 	for _, id := range missing {
-		log.Warn("alarm tuning: no alarm has this id; its row is skipped (naut check refuses it)", "id", id)
+		log.Warn("alarm tuning: no alarm has this id; its row is skipped (naut check refuses it, or warns when the wiring turned the alarm off)", "id", id)
 	}
 	tuned := make([]alarm.Tuned, 0, len(applied))
 	for _, t := range applied {
@@ -679,6 +806,7 @@ func (p *Project) alarms(rt *runtime.Runtime, durable bool, log *slog.Logger, sy
 	}
 	tags := rt.Tags()
 	read := tags.ReadPath
+	sys = append(comms, sys...) // comms carry the overlay's delays
 	if len(sys) > 0 {
 		conds := make(map[string]func() bool, len(sys))
 		for _, a := range sys {
@@ -720,8 +848,10 @@ func (p *Project) alarms(rt *runtime.Runtime, durable bool, log *slog.Logger, sy
 	out := &Alarms{Defs: defs, ShelveTimes: p.Alarms.ShelveDurations()}
 
 	journal := alarm.Journal(alarm.NewRing(p.Alarms.Journal.Keep))
+	var sink alarm.Journal
 	if durable {
-		sink, closer, err := p.alarmSink()
+		var closer io.Closer
+		sink, closer, err = p.alarmSink()
 		if err != nil {
 			return nil, err
 		}
@@ -738,6 +868,7 @@ func (p *Project) alarms(rt *runtime.Runtime, durable bool, log *slog.Logger, sy
 		}
 	}
 
+	manifestNotify := slices.Clone(notify)
 	if durable {
 		notify = append(notify, p.AlarmNotifiers...)
 	}
@@ -759,17 +890,21 @@ func (p *Project) alarms(rt *runtime.Runtime, durable bool, log *slog.Logger, sy
 		CarryGrace: carryGrace(p.WriteGate == nil),
 		// An alarm on a substituted signal is suppressed (#715 PR 5, #707).
 		Substituted: substitutedCache(tags),
-		Chatter:     p.Alarms.Chatter,
-		Flood:       p.Alarms.Flood,
-		Tuned:       tuned,
+		// An alarm on a member the controller refuses to serve is
+		// suppressed, unreadable: its zero is no reading (#1629).
+		Refused: refusedCache(rt.RefusedRevision, rt.RefusedMembers),
+		Chatter: p.Alarms.Chatter,
+		Flood:   p.Alarms.Flood,
+		Tuned:   tuned,
 	})
 	if err != nil {
 		out.Close()
 		return nil, err
 	}
 	out.Engine = eng
+	var chans map[string]escalate.Channel
 	if esc != nil {
-		chans := map[string]escalate.Channel{"log": escalate.LogChannel{Log: log}}
+		chans = map[string]escalate.Channel{"log": escalate.LogChannel{Log: log}}
 		if kinds := p.Alarms.Channels.Kinds(); len(kinds) > 0 {
 			if p.AlarmDirectory == nil {
 				out.Close()
@@ -812,6 +947,16 @@ func (p *Project) alarms(rt *runtime.Runtime, durable bool, log *slog.Logger, sy
 		}
 		disp.Store(d)
 		out.Escalation = d
+	}
+	if durable && p.PairAlarm != nil {
+		// Its own engine, never the scan's: a pair with no leader scans
+		// nothing. The same journal sink, notifiers and channels.
+		side, err := p.pairAlarms(sink, manifestNotify, esc, chans, log)
+		if err != nil {
+			out.Close()
+			return nil, err
+		}
+		out.Pair = side
 	}
 	// Evaluate after each main scan, not on a ticker: the store is
 	// consistent there, and a wall-clock ticker inside the engine would
@@ -891,6 +1036,35 @@ func carryGrace(standalone bool) time.Duration {
 		return StandaloneCarryGrace
 	}
 	return 0
+}
+
+// refusedCache answers Options.Refused from the driver's refused members
+// (io.RefusalReporter), re-read only when its revision moves. The driver
+// moves it before it publishes a refused member's zero, so the scan that
+// first reads the zero is evaluated knowing the member is refused: there
+// is no window in which the zero could activate or clear an alarm. While
+// nothing is refused it is one revision read: no allocation.
+func refusedCache(revision func() uint64, members func() []string) func(string) (string, bool) {
+	var (
+		rev   uint64
+		list  []string
+		cache = map[string]string{}
+	)
+	return func(path string) (string, bool) {
+		if r := revision(); r != rev {
+			rev, list = r, members()
+			clear(cache)
+		}
+		if len(list) == 0 {
+			return "", false
+		}
+		if addr, ok := cache[path]; ok {
+			return addr, addr != ""
+		}
+		addr, _ := runtime.CoveringRefusal(list, path)
+		cache[path] = addr
+		return addr, addr != ""
+	}
 }
 
 // substitutedCache is alarm.Options.Substituted over the tag store: the

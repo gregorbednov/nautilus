@@ -2,6 +2,7 @@ package writer
 
 import (
 	"fmt"
+	"github.com/joyautomation/nautilus/lang/st"
 	"strings"
 	"testing"
 	"time"
@@ -95,7 +96,7 @@ func writeStructs(src string, globals []Global, libs ...string) (Output, []Diag)
 	return out, diags
 }
 
-const motorLib = "TYPE\n  Motor : STRUCT\n    Run : BOOL;\n    Speed : REAL;\n    Tag : STRING;\n  END_STRUCT;\n  Pump : STRUCT\n    Run : BOOL;\n    Count : UINT;\n  END_STRUCT;\nEND_TYPE\n"
+const motorLib = "TYPE\n  Motor : STRUCT\n    Run : BOOL;\n    Speed : REAL;\n    Tag : WSTRING;\n  END_STRUCT;\n  Pump : STRUCT\n    Run : BOOL;\n    Count : UINT;\n  END_STRUCT;\nEND_TYPE\n"
 
 // TestStructFromLibrary: a library's TYPE types a tag and a program's
 // variable, as nautilus composes the library ahead of the program.
@@ -128,7 +129,7 @@ func TestStructFromLibrary(t *testing.T) {
 func TestStructRefusals(t *testing.T) {
 	src := "PROGRAM P\nVAR_EXTERNAL M1, M2, M3 : Motor; END_VAR\nM1.Run := TRUE;\nEND_PROGRAM\n"
 	_, diags := writeStructs(src, []Global{{Name: "M1", Type: "Motor"}, {Name: "M2", Type: "Motor"}, {Name: "M3", Type: "Motor"}}, motorLib)
-	if len(diags) != 1 || diags[0].Rule != "siemens/type" || !strings.Contains(diags[0].Message, "tag M1: the type Motor: member Tag: the Siemens writer doesn't translate STRING yet (#1303)") {
+	if len(diags) != 1 || diags[0].Rule != "siemens/type" || !strings.Contains(diags[0].Message, "tag M1: the type Motor: member Tag: the Siemens writer doesn't translate WSTRING yet (#1303)") {
 		t.Errorf("STRING member: %v", diags)
 	}
 	src = "PROGRAM P\nVAR_EXTERNAL P1 : Pump; END_VAR\nP1.Run := TRUE;\nEND_PROGRAM\n"
@@ -146,9 +147,9 @@ func TestStructRefusals(t *testing.T) {
 			t.Errorf("start %v: %v, want %q", c.start, diags, c.want)
 		}
 	}
-	// An enumeration is B's second half: still the writer's gap.
+	// An enumeration is written as its integer (enums.go, #1299).
 	_, diags = writeStructs("PROGRAM P\nVAR m : Mode; END_VAR\nEND_PROGRAM\n", nil, "TYPE Mode : (Idle, Run); END_TYPE\n")
-	if len(diags) == 0 || !strings.Contains(diags[0].Message, "the type Mode yet (#1299)") {
+	if len(diags) != 0 {
 		t.Errorf("enum: %v", diags)
 	}
 }
@@ -172,8 +173,8 @@ func TestReservedNamesQuotedEverywhere(t *testing.T) {
 		"      \"Name\" : INT;\n", "      \"Static\" : TON_TIME;\n", "      \"Title\" : BOOL;\n",
 		"\t#\"Title\" := FALSE;\n",
 		"\t#\"Name\" := LINT_TO_INT(",
-		"\t#\"Static\"(IN := TRUE, PT := T#1s);\n",
-		"\t#\"Title\" := #\"Static\".Q;\n",
+		"\t#\"Static\"(IN := TRUE, PT := T#1s, Q => #naut_Static_last.Q, ET => #naut_Static_last.ET);\n",
+		"\t#\"Title\" := #naut_Static_last.Q;\n",
 		"\t\"naut_Tags\".P1.Count := 2;\n",
 		"\t#\"Author\".S1 := #\"Title\";\n",
 	} {
@@ -201,8 +202,8 @@ func TestDeclTypeNeverDropsAStartValue(t *testing.T) {
 }
 
 // TestRefusedOncePerType: many variables of a type the writer cannot
-// write yet say so once per program, and a bare enumeration member names
-// the enum gap rather than an unknown name.
+// write yet say so once per program, and a bare enumeration member is
+// its constant, never an unknown name.
 func TestRefusedOncePerType(t *testing.T) {
 	_, diags := writeStructs("PROGRAM P\nVAR a, b : Motor; c : Motor; m1, m2 : Motor; END_VAR\nEND_PROGRAM\n", nil, motorLib)
 	if len(diags) != 2 || !strings.Contains(diags[0].Message, "member Tag:") {
@@ -213,7 +214,7 @@ func TestRefusedOncePerType(t *testing.T) {
 		t.Fatalf("no enum used: %v", diags)
 	}
 	_, diags = writeStructs("PROGRAM P\nVAR_EXTERNAL k : INT; END_VAR\nVAR m : BOOL; END_VAR\nm := Run = Run;\nEND_PROGRAM\n", []Global{{Name: "k", Type: "INT"}}, "TYPE Mode : (Idle, Run); END_TYPE\n")
-	if len(diags) == 0 || diags[0].Rule != "siemens/enum" || !strings.Contains(diags[0].Message, "enumerations (Mode) yet (#1299)") {
+	if len(diags) != 0 {
 		t.Errorf("bare member: %v", diags)
 	}
 }
@@ -281,7 +282,7 @@ func TestStartValueEdges(t *testing.T) {
 	}
 	// A literal TIA's TIME cannot hold is refused, not written empty.
 	_, diags = writeStructs(strings.Replace(src, "m : M", "m : Q", 1), []Global{{Name: "k", Type: "INT"}, {Name: "m", Type: "Q"}}, "TYPE Q : STRUCT d : TIME := T#30d; END_STRUCT; END_TYPE\n")
-	if len(diags) != 1 || !strings.Contains(diags[0].Message, "member d: its initial value: the Siemens writer doesn't translate the time literal 30d yet (#1304): it is beyond TIA") {
+	if len(diags) != 1 || !strings.Contains(diags[0].Message, "member d: its initial value: the time literal 30d is beyond the CPU's TIME") {
 		t.Errorf("TIME beyond range: %v", diags)
 	}
 }
@@ -301,7 +302,7 @@ func paths(out Output) []string {
 const d1bLib = `TYPE
   M : STRUCT run : BOOL; speed : REAL := 50.0; END_STRUCT;
   W : STRUCT pump : M; depth : REAL; END_STRUCT;
-  Unused : STRUCT label : STRING; END_STRUCT;
+  Unused : STRUCT label : WSTRING; END_STRUCT;
 END_TYPE
 FUNCTION_BLOCK H
 VAR_INPUT i : M; END_VAR
@@ -452,7 +453,7 @@ func TestFunctionStructInputWrites(t *testing.T) {
 	} {
 		lib := types + "FUNCTION G : INT\nVAR_INPUT m : M; END_VAR\nVAR o : M; END_VAR\n" + body + "G := 1;\nEND_FUNCTION\n"
 		_, diags := writeStructs("PROGRAM P\nVAR a : M; n : INT; END_VAR\nn := G(m := a);\nEND_PROGRAM\n", nil, lib)
-		if len(diags) != 1 || !strings.Contains(diags[0].Message, "a STRUCT input of FUNCTION G yet (#1299): TIA hands a function its STRUCT input by reference") {
+		if len(diags) != 1 || !strings.Contains(diags[0].Message, "a STRUCT or ARRAY input of FUNCTION G yet (#1305): TIA hands a function its STRUCT or ARRAY input by reference") {
 			t.Errorf("%s: %v", name, diags)
 		}
 	}
@@ -483,25 +484,28 @@ func TestInOutFromOutside(t *testing.T) {
 	}
 }
 
-// TestProgramTypeGapKeepsChecking: an enumeration the program declares is
+// TestProgramTypeGapKeepsChecking: a type alias the program declares is
 // refused, and the rest of the program is still checked in the same run
 // (#1301 D1b fold b).
 func TestProgramTypeGapKeepsChecking(t *testing.T) {
-	src := "PROGRAM P\nTYPE Mode : (Idle, Run); END_TYPE\nVAR s : STRING; END_VAR\nEND_PROGRAM\n"
+	src := "PROGRAM P\nTYPE Level : INT; END_TYPE\nVAR s : WSTRING; END_VAR\nEND_PROGRAM\n"
 	_, diags := writeStructs(src, nil)
 	got := fmt.Sprint(diags)
-	if !strings.Contains(got, "the type Mode yet (#1299)") || !strings.Contains(got, "STRING yet (#1303)") {
+	if !strings.Contains(got, "the type alias Level yet (#1305)") || !strings.Contains(got, "WSTRING yet (#1303)") {
 		t.Errorf("%v", diags)
 	}
 }
 
 // TestInstanceInVarRetain: an instance of the project's block in a
-// program's VAR RETAIN is refused (unused in every example; how TIA
-// retains a multi-instance is unmeasured) (#1301 D1b fold c).
+// program's VAR RETAIN is refused (unused in every example) (#1301 D1b
+// fold c). Keep it so, or revisit pid.go first: TIA keeps a multi-instance
+// in a RETAIN section (it compiles, V21), so a PID inside such a block
+// would be kept across a restart, which nautilus never does
+// (TestPIDNeverRetained).
 func TestInstanceInVarRetain(t *testing.T) {
 	src := "PROGRAM P\nVAR RETAIN h : H; END_VAR\nVAR w : W; END_VAR\nh(io := w);\nEND_PROGRAM\n"
 	_, diags := writeStructs(src, nil, d1bLib)
-	if len(diags) == 0 || diags[0].Line != 2 || !strings.Contains(diags[0].Message, "an instance of FUNCTION_BLOCK H in VAR RETAIN (h) yet (#1301)") {
+	if len(diags) == 0 || diags[0].Line != 2 || !strings.Contains(diags[0].Message, "an instance of FUNCTION_BLOCK H in VAR RETAIN (h) yet (#1305)") {
 		t.Errorf("%v", diags)
 	}
 }
@@ -533,11 +537,11 @@ func TestFunctionStructInputAliasesATag(t *testing.T) {
 	prog := "PROGRAM P\nVAR_EXTERNAL T : M; K : INT; END_VAR\nVAR b : BOOL; END_VAR\nb := F(s := T);\nEND_PROGRAM\n"
 	for name, c := range map[string]struct{ lib, want string }{
 		"direct": {"FUNCTION F : BOOL\nVAR_INPUT s : M; END_VAR\nVAR_EXTERNAL T : M; END_VAR\nT.run := TRUE;\nF := s.run;\nEND_FUNCTION\n",
-			"FUNCTION F, which takes the STRUCT input s and writes the STRUCT tag T yet (#1299)"},
+			"FUNCTION F, which takes the STRUCT or ARRAY input s and writes the STRUCT or ARRAY tag T yet (#1305)"},
 		"whole": {"FUNCTION F : BOOL\nVAR_INPUT s : M; END_VAR\nVAR o : M; END_VAR\nVAR_EXTERNAL T : M; END_VAR\nT := o;\nF := s.run;\nEND_FUNCTION\n",
-			"writes the STRUCT tag T yet"},
+			"writes the STRUCT or ARRAY tag T yet"},
 		"through": {"FUNCTION G : BOOL\nVAR_INPUT x : BOOL; END_VAR\nVAR_EXTERNAL T : M; END_VAR\nT.n := 1;\nG := x;\nEND_FUNCTION\nFUNCTION F : BOOL\nVAR_INPUT s : M; END_VAR\nF := G(x := s.run);\nEND_FUNCTION\n",
-			"writes the STRUCT tag T (through FUNCTION G) yet"},
+			"writes the STRUCT or ARRAY tag T (through FUNCTION G) yet"},
 	} {
 		_, diags := writeStructs(prog, globals, types+c.lib)
 		if !strings.Contains(fmt.Sprint(diags), c.want) {
@@ -555,5 +559,89 @@ func TestFunctionStructInputAliasesATag(t *testing.T) {
 		if _, diags := writeStructs(p, globals, types+lib); len(diags) > 0 {
 			t.Errorf("%s: %v", name, diags)
 		}
+	}
+}
+
+// STRUCT EXTENDS: a Siemens UDT has no inheritance, so the extension is
+// written as one flat type, base members first, with the base's initial
+// values; and member paths through the chain resolve against it.
+func TestStructExtendsIsFlatUDT(t *testing.T) {
+	lib := `TYPE
+  Motor : STRUCT
+    Run   : BOOL;
+    Speed : REAL := 50.0;
+  END_STRUCT;
+  Pump : STRUCT EXTENDS Motor
+    Flow  : REAL;
+  END_STRUCT;
+  Skid : STRUCT EXTENDS Pump
+    Level : DINT := 3;
+  END_STRUCT;
+END_TYPE
+`
+	src := "PROGRAM P\nVAR_EXTERNAL\n  S1 : Skid;\nEND_VAR\nS1.Flow := S1.Speed * 2.0;\nEND_PROGRAM\n"
+	out, diags, err := Write(Input{Programs: []Program{{Path: "p.st", Source: src, Libs: []string{lib}}}, Globals: []Global{{Name: "S1", Type: "Skid"}}, Tasks: []Task{{Name: "main", Program: "P", Interval: time.Second}}, BlockPrefix: "naut_"})
+	if err != nil || len(diags) > 0 {
+		t.Fatal(err, diags)
+	}
+	udt := fileOf(t, out, "naut_Skid.udt")
+	want := "   STRUCT\n      Run : BOOL;\n      Speed : REAL := 50.0;\n      Flow : REAL;\n      Level : DINT := 3;\n   END_STRUCT;\n"
+	if !strings.Contains(udt, want) {
+		t.Errorf("naut_Skid.udt lacks the flat member list:\n%s", udt)
+	}
+	if strings.Contains(udt, "EXTENDS") {
+		t.Errorf("the UDT must carry no inheritance:\n%s", udt)
+	}
+	if !strings.Contains(fileOf(t, out, "naut_P.scl"), `"naut_Tags".S1.Flow := `) {
+		t.Errorf("the member path through the chain is not written")
+	}
+}
+
+// Two declarations of one type that differ only in what they extend are
+// two types, not one: a type is its base and its members.
+func TestTypeSignatureIncludesTheBase(t *testing.T) {
+	sig := func(src string) string {
+		prog, err := st.Parse(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return typeSignature(prog.TypeDecls[0])
+	}
+	a := sig("TYPE P : STRUCT EXTENDS A X : INT; END_STRUCT; END_TYPE")
+	b := sig("TYPE P : STRUCT EXTENDS B X : INT; END_STRUCT; END_TYPE")
+	c := sig("TYPE P : STRUCT X : INT; END_STRUCT; END_TYPE")
+	if a == b || a == c {
+		t.Errorf("signatures must differ by base: %q %q %q", a, b, c)
+	}
+}
+
+// A STRUCT EXTENDS chain the writer cannot flatten is refused with the
+// reason, never written as a UDT with members missing.
+func TestStructExtendsUnflattenableIsRefused(t *testing.T) {
+	for name, lib := range map[string]string{
+		"repeated member": "TYPE\n Motor : STRUCT\n  Run : BOOL;\n  Speed : REAL;\n END_STRUCT;\n Pump : STRUCT EXTENDS Motor\n  speed : DINT;\n END_STRUCT;\nEND_TYPE\n",
+		"missing base":    "TYPE\n Pump : STRUCT EXTENDS Missing\n  Run : BOOL;\n END_STRUCT;\nEND_TYPE\n",
+		"cycle":           "TYPE\n Motor : STRUCT EXTENDS Pump\n  Run : BOOL;\n END_STRUCT;\n Pump : STRUCT EXTENDS Motor\n  Flow : REAL;\n END_STRUCT;\nEND_TYPE\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The writer's own defence, whatever the compiler did first.
+			w := &writer{lib: loadLibrary([]string{lib}, nil)}
+			if why := w.typeRefusal("Pump", map[string]bool{}); why == "" || !strings.Contains(why, "Pump") {
+				t.Errorf("typeRefusal(Pump) = %q, want the flatten failure naming Pump", why)
+			}
+			src := "PROGRAM P\nVAR_EXTERNAL\n  S1 : Pump;\nEND_VAR\nS1.Run := TRUE;\nEND_PROGRAM\n"
+			out, diags, err := Write(Input{Programs: []Program{{Path: "p.st", Source: src, Libs: []string{lib}}}, Globals: []Global{{Name: "S1", Type: "Pump"}}, Tasks: []Task{{Name: "main", Program: "P", Interval: time.Second}}, BlockPrefix: "naut_"})
+			if err != nil {
+				return // refused outright
+			}
+			if len(diags) == 0 {
+				t.Errorf("no refusal; files: %v", paths(out))
+			}
+			for _, f := range out.Files {
+				if f.Path == "naut_Pump.udt" {
+					t.Errorf("naut_Pump.udt written despite the refusal:\n%s", f.Data)
+				}
+			}
+		})
 	}
 }

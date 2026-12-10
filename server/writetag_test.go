@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -436,4 +437,53 @@ func TestWriteTagAnyCasing(t *testing.T) {
 	if rec := postTag(t, srv, `{"name": "feed.START", "value": true}`); rec.Code != 400 {
 		t.Errorf("input member write by another casing = %d, want 400", rec.Code)
 	}
+}
+
+func TestFieldTagWriterWaitsForCurrentTakeover(t *testing.T) {
+	coord := &leaseFlag{}
+	coord.lead.Store(true)
+	coord.term.Store(1)
+	rt, err := runtime.New(runtime.Options{
+		Program: testProgram, Driver: nio.NewMemory(), Coordinator: coord,
+		Inputs: []string{"Level"}, Outputs: []string{"Out"},
+		Tags: []runtime.TagDef{runtime.Setpoint("SP", 65.0)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writes := 0
+	srv := New(rt, Options{FieldTagWriter: func(context.Context, string, any) (bool, error) {
+		writes++
+		return true, nil
+	}})
+	write := func(stage string, status, wantWrites int) {
+		t.Helper()
+		rec := postTag(t, srv, `{"name":"DeviceBit","value":true}`)
+		if rec.Code != status || writes != wantWrites {
+			t.Fatalf("%s: HTTP %d, field writes %d, body %q; want HTTP %d and %d writes",
+				stage, rec.Code, writes, rec.Body, status, wantWrites)
+		}
+		if status == http.StatusServiceUnavailable && rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s: missing Retry-After", stage)
+		}
+	}
+
+	write("lease held before first takeover", http.StatusServiceUnavailable, 0)
+	rt.Scan()
+	write("first takeover complete", http.StatusNoContent, 1)
+
+	if err := rt.BeginSwitch(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	write("planned switchover before lease loss", http.StatusServiceUnavailable, 1)
+	rt.EndSwitch()
+
+	coord.lead.Store(false)
+	write("lease lost before a scan", http.StatusServiceUnavailable, 1)
+	coord.term.Store(2)
+	coord.lead.Store(true)
+	write("lease held again before takeover in the new term", http.StatusServiceUnavailable, 1)
+	rt.Scan()
+	write("takeover in the new term complete", http.StatusNoContent, 2)
 }

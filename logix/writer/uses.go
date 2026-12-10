@@ -1,6 +1,7 @@
 package writer
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -33,7 +34,11 @@ import (
 // with the manifest's spelling and type. line maps a position in prog to a
 // line of the user's source (ladder: through the transpilation).
 func (lw *lowered) implicitFrom(prog *st.Program, line func(int) int) []ld.VarDecl {
-	if len(lw.opts.Tags) == 0 || prog == nil {
+	if prog == nil {
+		return nil
+	}
+	lw.refuseSystemTags(prog, line)
+	if len(lw.opts.Tags) == 0 {
 		return nil
 	}
 	declared := map[string]bool{}
@@ -216,6 +221,12 @@ func (lw *lowered) declareUnnamed() {
 		n, tags := len(lw.diags), len(lw.ctrlTags)
 		lw.declare(v)
 		if len(lw.diags) > n {
+			// An Add-On Instruction instance whose init: it cannot carry
+			// is refused by name, never left out: the tag is the
+			// controller's, and its data would be lost (aoidata.go).
+			if lw.blockSourceExists(v.Type) && hasRule(lw.diags[n:], ruleInit) {
+				continue
+			}
 			lw.diags, lw.ctrlTags = lw.diags[:n], lw.ctrlTags[:tags]
 			continue
 		}
@@ -223,16 +234,14 @@ func (lw *lowered) declareUnnamed() {
 	}
 }
 
-// checkControllerScoped refuses an Options.ControllerScoped name that is
-// not a program VAR: a controller tag already, or nothing at all, is a
-// stale target.logix.controller-scoped entry, never silently ignored.
+// checkControllerScoped refuses an Options.ControllerScoped name this
+// program declares other than VAR (a controller tag already): a stale
+// target.logix.controller-scoped entry. A name it does not declare is
+// left alone: the list is the project's (an import writes one for every
+// routine, each its own file), so it is another routine's (#1665).
 func (lw *lowered) checkControllerScoped() {
 	for _, name := range lw.opts.ControllerScoped {
-		v, ok := lw.vars[strings.ToLower(name)]
-		switch {
-		case !ok:
-			lw.diag(ruleVarSection, 0, "", "target.logix.controller-scoped names %s, which program %s does not declare; declare it VAR or remove the entry", name, lw.opts.Program)
-		case !strings.EqualFold(v.Section, "VAR"):
+		if v, ok := lw.vars[strings.ToLower(name)]; ok && !strings.EqualFold(v.Section, "VAR") {
 			lw.diag(ruleVarSection, v.Line, "", "target.logix.controller-scoped names %s, which is %s, not a VAR: only a program variable moves to controller scope; remove the entry", name, v.Section)
 		}
 	}
@@ -247,4 +256,87 @@ func (lw *lowered) controllerScoped(name string) bool {
 		}
 	}
 	return false
+}
+
+// ProgramVars is each variable a program file declares for its PROGRAM, by
+// lower-case name, with its section (VAR, VAR_EXTERNAL, ...): what the
+// project-level check of target.logix.controller-scoped reads, since each
+// routine's writer leaves alone the entries it does not declare (#1665).
+func ProgramVars(path, src string, libs ...string) (map[string]string, error) {
+	out := map[string]string{}
+	switch Language(path) {
+	case "ld":
+		m, err := ld.Graph(src, libs...)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range m.Vars {
+			if v.POU == "" {
+				out[strings.ToLower(v.Name)] = strings.ToUpper(v.Section)
+			}
+		}
+	case "st":
+		prog, err := st.Parse(src)
+		if err != nil {
+			return nil, err
+		}
+		for _, vb := range prog.VarBlocks {
+			for _, v := range vb.Variables {
+				out[strings.ToLower(v.Name)] = strings.ToUpper(vb.Kind)
+			}
+		}
+	case "fbd":
+		m, err := fbd.GraphWithLibs(src, libs)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range m.Vars {
+			out[strings.ToLower(v.Name)] = strings.ToUpper(v.Section)
+		}
+	default:
+		return nil, fmt.Errorf("%s: not a ladder, ST or FBD program", path)
+	}
+	return out, nil
+}
+
+func hasRule(ds []Diag, rule string) bool {
+	for _, d := range ds {
+		if d.Rule == rule {
+			return true
+		}
+	}
+	return false
+}
+
+// ruleSystemTag: a program reads a tag only the nautilus runtime declares.
+const ruleSystemTag = "logix/system-tag"
+
+// refuseSystemTags refuses a read of a runtime system tag (__SubstitutesUnacked
+// and the like) by name: left alone it is written as a controller tag that
+// does not exist, and the Studio 5000 build fails on it (#1808).
+func (lw *lowered) refuseSystemTags(prog *st.Program, line func(int) int) {
+	declared := map[string]bool{}
+	for _, vb := range prog.VarBlocks {
+		for _, v := range vb.Variables {
+			declared[ir.NameKey(v.Name)] = true
+		}
+	}
+	for _, v := range lw.vars {
+		declared[ir.NameKey(v.Name)] = true
+	}
+	seen := map[string]bool{}
+	u := &useWalker{note: func(name string, pos st.Pos) {
+		k := ir.NameKey(name)
+		if declared[k] || seen[k] {
+			return
+		}
+		if _, _, ok := ir.Lookup(lw.opts.Tags, name); ok {
+			return
+		}
+		if why, ok := st.RuntimeSystemTagRefusal(name, "Logix"); ok {
+			seen[k] = true
+			lw.diag(ruleSystemTag, line(pos.Line), "", "%s", why)
+		}
+	}}
+	u.stmts(prog.Statements)
 }

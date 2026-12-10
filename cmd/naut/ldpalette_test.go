@@ -119,24 +119,3 @@ END_PROGRAM
 		t.Fatalf("naut check = %d, want clean:\n%s\n--- pumps.ld\n%s", code, out, src)
 	}
 }
-
-// applyLdEdits applies `naut ld edit`'s 1-based, end-exclusive edits,
-// last first (they never overlap).
-func applyLdEdits(src string, edits []ld.TextEdit) string {
-	lines := strings.Split(src, "\n")
-	for i := len(edits) - 1; i >= 0; i-- {
-		e := edits[i]
-		head := lines[e.Line-1][:e.Col-1]
-		tail := ""
-		if e.EndLine-1 < len(lines) {
-			tail = lines[e.EndLine-1][e.EndCol-1:]
-		}
-		merged := strings.Split(head+e.NewText+tail, "\n")
-		rest := []string{}
-		if e.EndLine < len(lines) {
-			rest = lines[e.EndLine:]
-		}
-		lines = append(append(append([]string{}, lines[:e.Line-1]...), merged...), rest...)
-	}
-	return strings.Join(lines, "\n")
-}

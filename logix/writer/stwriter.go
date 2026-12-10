@@ -2,11 +2,12 @@ package writer
 
 import (
 	"fmt"
-	"github.com/joyautomation/nautilus/lang/ir"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/joyautomation/nautilus/lang/ir"
 	"github.com/joyautomation/nautilus/lang/ld"
 	"github.com/joyautomation/nautilus/lang/st"
 )
@@ -78,6 +79,9 @@ var stRejected = map[string]string{
 // routine. Diagnostics are returned with a nil document when any rule
 // fires.
 func WriteST(src string, opts Options) ([]byte, []Diag, error) {
+	if err := errUploadNotFBD(opts); err != nil {
+		return nil, nil, err
+	}
 	lw, err := lowerST(src, opts)
 	if err != nil {
 		return nil, nil, err
@@ -106,17 +110,22 @@ func lowerST(src string, opts Options) (*lowered, error) {
 		return nil, fmt.Errorf("logix writer: source declares no PROGRAM")
 	}
 	opts = opts.withDefaults(prog.Name)
+	allows, _ := logixAllows(src)
 	m := &ld.Model{Name: prog.Name}
+	var unfolded []Diag
+	libs := parsedLibs(opts.Libs, src)
 	for _, vb := range prog.VarBlocks {
 		for _, v := range vb.Variables {
-			init := ""
-			if v.Initial != nil {
-				init = exprText(v.Initial)
+			init, why := declInit(prog, prog.VarBlocks, v, libs)
+			if why != "" {
+				// Refused below; still declared, so the body's uses of
+				// it say nothing more.
+				unfolded = append(unfolded, Diag{Line: v.Pos.Line, Message: v.Name + ": " + why})
 			}
 			m.Vars = append(m.Vars, ld.VarDecl{Name: v.Name, Type: v.Datatype, Init: init, Section: vb.Kind, Line: v.Pos.Line})
 		}
 	}
-	lw := &lowered{model: m, opts: opts, vars: map[string]ld.VarDecl{},
+	lw := &lowered{model: m, opts: opts, allows: allows, vars: map[string]ld.VarDecl{},
 		presetVars: map[string]bool{}, genNames: map[string]bool{}, st: true, aois: map[string]*aoiDef{}, src: src,
 		clocks: map[string]bool{}, clockUsed: map[string]bool{}}
 	if len(prog.FBDecls) > 0 || len(prog.TypeDecls) > 0 {
@@ -124,7 +133,21 @@ func lowerST(src string, opts Options) (*lowered, error) {
 		// library.
 		lw.opts.Libs = append([]string{src}, lw.opts.Libs...)
 	}
+	for _, d := range unfolded {
+		lw.diag(ruleInit, d.Line, "", "%s", d.Message)
+	}
+	lw.cs = &constScope{file: prog, blocks: prog.VarBlocks, libs: libs}
 	lw.loadTypes()
+	for _, vb := range prog.VarBlocks {
+		for _, v := range vb.Variables {
+			if _, ok := v.Initial.(*st.StructInit); ok && !lw.blockSourceExists(v.Datatype) {
+				// Dropped silently, the tag would start at zero on the
+				// controller where nautilus starts it at the initializer.
+				// An Add-On Instruction instance's is its data (aoidata.go).
+				lw.diag(ruleInit, v.Pos.Line, "", "%s: a structured initial value (Name := ...) has no Logix form yet; set the members in code", v.Name)
+			}
+		}
+	}
 	for _, v := range m.Vars {
 		lw.vars[strings.ToLower(v.Name)] = v
 	}
@@ -134,6 +157,7 @@ func lowerST(src string, opts Options) (*lowered, error) {
 	implicit := lw.implicitFrom(prog, func(n int) int { return n })
 	for _, v := range implicit {
 		lw.vars[strings.ToLower(v.Name)] = v
+		lw.cs.tags = append(lw.cs.tags, v.Name)
 	}
 	for _, fn := range prog.FuncDecls {
 		lw.diag(ruleFunctionBlock, fn.Pos.Line, "", "FUNCTION %s: user functions are not in the Logix v1 subset; inline it", fn.Name)
@@ -149,6 +173,94 @@ func lowerST(src string, opts Options) (*lowered, error) {
 	lw.stLines = w.lines
 	lw.side()
 	return lw, nil
+}
+
+// declInit is the initial value a declaration carries to declare(): the
+// value nautilus folds it to (st.ConstInit), as literal text, so the tag
+// starts where nautilus starts it (#1816; an expression read as text was
+// "", and the tag started at 0) and a literal nautilus refuses (INT :=
+// 40000) is refused here too. A structured initializer keeps its text
+// (aoidata.go reads its fields). why says why an initializer has no value
+// the writer can carry: nautilus refuses it, or it folds to a value no
+// Logix tag holds (a negative TIME, a REAL that is not finite).
+func declInit(file *st.Program, blocks []st.VarBlock, v st.VarDecl, libs []*st.Program) (init, why string) {
+	e := v.Initial
+	if e == nil {
+		return "", ""
+	}
+	if _, ok := e.(*st.StructInit); ok {
+		return exprText(e), ""
+	}
+	val, err := st.ConstInit(file, blocks, v, libs...)
+	if err != nil {
+		if le, ok := st.AsLowerError(err); ok {
+			err = le.Err
+		}
+		why := err.Error()
+		if !strings.HasPrefix(why, "initial value") {
+			why = "initial value: " + why
+		}
+		return "", why
+	}
+	switch val.Kind {
+	case ir.TypeBool:
+		if val.B {
+			return "TRUE", ""
+		}
+		return "FALSE", ""
+	case ir.TypeInt:
+		if val.S != "" {
+			return val.S, "" // an enumeration member (enum.go)
+		}
+		return strconv.FormatInt(val.I, 10), ""
+	case ir.TypeReal:
+		if why := realWhy(val.F, v.Datatype); why != "" {
+			return "", "initial value folds to " + why
+		}
+		return strconv.FormatFloat(val.F, 'g', -1, 64), ""
+	case ir.TypeTime:
+		if val.I < 0 {
+			return "", fmt.Sprintf("initial value folds to %d ms, a negative TIME, which a Logix timer preset cannot be", val.I)
+		}
+		if val.I > math.MaxInt32 {
+			return "", fmt.Sprintf("initial value folds to %d ms, beyond the DINT of milliseconds Logix keeps a TIME in (about 24.8 days)", val.I)
+		}
+		return "T#" + strconv.FormatInt(val.I, 10) + "ms", ""
+	case ir.TypeString:
+		return st.QuoteString(val.S), ""
+	}
+	return "", fmt.Sprintf("initial value folds to a %v, which the Logix writer does not carry (#1816)", val.Kind)
+}
+
+// realWhy says why f is no value a Logix tag of IEC type typ (REAL or
+// LREAL) holds, or "": not a number, infinite, or past a REAL's float32.
+func realWhy(f float64, typ string) string {
+	switch {
+	case math.IsNaN(f):
+		return "NaN, which a Logix " + strings.ToUpper(typ) + " tag does not start at"
+	case math.IsInf(f, 0):
+		return strconv.FormatFloat(f, 'g', -1, 64) + ", which a Logix " + strings.ToUpper(typ) + " tag does not start at"
+	case strings.EqualFold(strings.TrimSpace(typ), "REAL") && math.Abs(f) > math.MaxFloat32:
+		return strconv.FormatFloat(f, 'g', -1, 64) + ", beyond a REAL (about ±3.4e38)"
+	}
+	return ""
+}
+
+// parsedLibs parses the library sources an initializer may name a
+// constant or TYPE of, all but skip (the source being written, when the
+// library list carries it too); one that does not parse is left out
+// (the writer reports it where it reads it).
+func parsedLibs(srcs []string, skip string) []*st.Program {
+	var out []*st.Program
+	for _, src := range srcs {
+		if src == skip {
+			continue
+		}
+		if p, err := st.Parse(src); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // exprText renders an initializer the way the declaration carries it.
@@ -174,6 +286,14 @@ func exprText(e st.Expression) string {
 		return v.Op + exprText(v.Operand)
 	case *st.StringLit:
 		return st.QuoteString(v.Value)
+	case *st.StructInit:
+		// An instance's initializer, read back by ParseInit; a value with
+		// no text here (an expression) is "", which ParseInit refuses.
+		parts := make([]string, len(v.Fields))
+		for i, f := range v.Fields {
+			parts[i] = f.Name + " := " + exprText(f.Value)
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
 	}
 	return ""
 }
@@ -246,6 +366,29 @@ func (w *stWriter) stmt(s st.Statement, depth int) {
 		}
 		if w.boolAssign(lhs, v.Value, depth) {
 			break
+		}
+		if m, ok := target.(*st.MemberExpr); ok {
+			obj := m.Object
+			if ix, ok := obj.(*st.IndexExpr); ok {
+				obj = ix.Array // ts[1].PT: an element of an array of timers
+			}
+			if base, ok := obj.(*st.IdentExpr); ok {
+				if kind := w.lw.presetKind(base.Name + "." + m.Member); kind != "" {
+					text, why := w.lw.presetConst(v.Value, kind)
+					if why != "" {
+						label := base.Name
+						if obj != m.Object {
+							label = w.expr(m.Object) // ts[1], with its index
+						}
+						w.diag(rulePreset, w.line, "%s.%s: %s", label, m.Member, why)
+						break
+					}
+					if text != "" {
+						w.emitf(depth, "%s := %s;", lhs, text)
+						break
+					}
+				}
+			}
 		}
 		w.rhs, w.dest = v.Value, w.typeOf(target)
 		rhs := w.expr(v.Value)
@@ -350,7 +493,19 @@ func (w *stWriter) call(c *st.CallExpr, depth int) {
 	}
 	inputs := map[string]string{}
 	for _, a := range c.NamedArgs {
-		inputs[strings.ToUpper(a.Name)] = w.expr(a.Value)
+		pin := strings.ToUpper(a.Name)
+		if kind := w.lw.presetKind(c.Name + "." + pin); kind != "" {
+			text, why := w.lw.presetConst(a.Value, kind)
+			if why != "" {
+				w.diag(rulePreset, w.line, "%s:%s: %s", c.Name, typ, why)
+				return
+			}
+			if text != "" {
+				inputs[pin] = text // nautilus's value, not Logix's DINT arithmetic
+				continue
+			}
+		}
+		inputs[pin] = w.expr(a.Value)
 	}
 	inst := c.Name
 	switch typ {
@@ -456,6 +611,10 @@ func (w *stWriter) expr(e st.Expression) string {
 		return "0"
 	case *st.TimeLit:
 		ms, ok := parseTime("T#" + v.Raw)
+		if why := timeWhy("T#" + v.Raw); why != "" {
+			w.diag(ruleInit, w.line, "%s", why)
+			return "0"
+		}
 		if !ok {
 			w.diag(ruleInit, w.line, "T#%s is not a TIME literal the writer reads; write T#10S, T#1h30m or T#500ms", v.Raw)
 			return "0"
@@ -528,6 +687,24 @@ func (w *stWriter) expr(e st.Expression) string {
 
 // member renders a dotted path, renaming timer and counter members.
 func (w *stWriter) member(m *st.MemberExpr) string {
+	if ix, ok := m.Object.(*st.IndexExpr); ok {
+		// An element of an array of timers or counters (ts[1].PT): its
+		// members are renamed as a single instance's are (#1819).
+		if base, ok := ix.Array.(*st.IdentExpr); ok {
+			if v, declared := w.lw.vars[strings.ToLower(base.Name)]; declared {
+				typ := strings.ToUpper(strings.TrimSpace(v.Type))
+				if j := strings.LastIndex(typ, " OF "); strings.HasPrefix(typ, "ARRAY") && j >= 0 {
+					if structType := stBlockTypes[strings.TrimSpace(typ[j+4:])]; structType != "" {
+						if to, ok := stMemberRewrite[structType][strings.ToUpper(m.Member)]; ok {
+							return w.expr(m.Object) + "." + to
+						}
+						w.diag(ruleMember, w.line, "%s[…].%s: %s has no %s member the Logix %s carries; the readable members are %s", base.Name, m.Member, strings.TrimSpace(typ[j+4:]), m.Member, structType, stMembersOf(structType))
+						return w.expr(m.Object) + "." + m.Member
+					}
+				}
+			}
+		}
+	}
 	base, ok := m.Object.(*st.IdentExpr)
 	if ok {
 		if v, declared := w.lw.vars[strings.ToLower(base.Name)]; declared {
@@ -564,7 +741,7 @@ func (w *stWriter) callExpr(c *st.CallExpr) string {
 		// takeovers. (A Logix redundancy system's own status is in its
 		// redundancy module, which nautilus does not map.) Logic gated on
 		// it is dead code here: a warning says so.
-		w.lw.pairStateUsed()
+		w.lw.pairStateUsed(w.line)
 		return "0"
 	case stFuncs[name]:
 		return name + "(" + strings.Join(args, ", ") + ")"

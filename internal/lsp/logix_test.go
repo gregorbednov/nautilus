@@ -1,3 +1,5 @@
+//go:build !js
+
 package lsp
 
 import (
@@ -7,15 +9,6 @@ import (
 	"testing"
 	"time"
 )
-
-const logixManifest = `name: tp
-tasks:
-  - program: Main.ld
-    scan: 10ms
-tags:
-  - { name: Go, role: input, init: false }
-  - { name: Out, role: output, init: false }
-`
 
 const logixTargetSection = `target:
   logix:
@@ -38,24 +31,6 @@ LD
 END_LD
 END_PROGRAM
 `
-
-// writeLogixProject lays out a project with the given manifest and files
-// and returns its root.
-func writeLogixProject(t *testing.T, manifest string, files map[string]string) string {
-	t.Helper()
-	root := t.TempDir()
-	files["nautilus.yaml"] = manifest
-	for name, src := range files {
-		p := filepath.Join(root, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return root
-}
 
 func logixOnly(diags []Diagnostic) []Diagnostic {
 	var out []Diagnostic
@@ -121,14 +96,20 @@ func TestLogixRulesSkipLibraries(t *testing.T) {
 	}
 }
 
-// An FBD program is one diagnostic on its PROGRAM line.
-func TestLogixRulesRefuseAnFBDProgram(t *testing.T) {
+// An FBD program is checked by the FBD writer's rules: one in the subset
+// is clean, a block Logix FBD lacks is a diagnostic naming it.
+func TestLogixRulesCheckAnFBDProgram(t *testing.T) {
 	root := writeLogixProject(t, logixManifest+logixTargetSection, map[string]string{
 		"Main.fbd": "PROGRAM Main\nVAR_EXTERNAL\n    Go  : BOOL;\n    Out : BOOL;\nEND_VAR\nFBD\n  Out := Go\nEND_FBD\nEND_PROGRAM\n",
+		"Lim.fbd":  "PROGRAM Lim\nVAR_EXTERNAL\n    L : REAL;\n    Q : REAL;\nEND_VAR\nFBD\n  Q := LIMIT(0.0, L, 10.0)\nEND_FBD\nEND_PROGRAM\n",
 	})
-	_, diags := startSession(t).openAndDiagnose(filepath.Join(root, "Main.fbd"), "nautilus-fbd")
-	if len(diags) != 1 || diags[0].Range.Start.Line != 0 || !strings.Contains(diags[0].Message, "only ladder") {
-		t.Fatalf("got %+v", diags)
+	s := startSession(t)
+	if _, diags := s.openAndDiagnose(filepath.Join(root, "Main.fbd"), "nautilus-fbd"); len(diags) != 0 {
+		t.Errorf("Main.fbd: got %+v, want none", diags)
+	}
+	_, diags := s.openAndDiagnose(filepath.Join(root, "Lim.fbd"), "nautilus-fbd")
+	if len(diags) != 1 || !strings.Contains(diags[0].Message, "no LIMIT block") {
+		t.Fatalf("Lim.fbd: got %+v, want the LIMIT refusal", diags)
 	}
 }
 
@@ -164,5 +145,35 @@ func TestLogixTargetCacheInvalidates(t *testing.T) {
 	}
 	if !logixTarget(prog) {
 		t.Fatal("after adding target: logix, logixTarget is false — cache did not invalidate")
+	}
+}
+
+// An Add-On Instruction instance's initializer in an FBD routine is written
+// as the tag's Data (logix/writer/aoidata.go), so the editor says nothing
+// about it: no warning, no error.
+func TestLogixFBDAOIInitializerIsQuiet(t *testing.T) {
+	lib := "FUNCTION_BLOCK Scaler\nVAR_INPUT\n    Raw : REAL;\n    RawMax : REAL;\nEND_VAR\nVAR_OUTPUT\n    Value : REAL;\nEND_VAR\n    Value := Raw / RawMax;\nEND_FUNCTION_BLOCK\n"
+	src := "PROGRAM Main\nVAR_EXTERNAL\n    L : REAL;\n    R : REAL;\nEND_VAR\nVAR\n    x : Scaler := (RawMax := 5.0);\nEND_VAR\nFBD\n  x(Raw := L)\n  R := x.Value\nEND_FBD\nEND_PROGRAM\n"
+	root := writeLogixProject(t, logixManifest+logixTargetSection, map[string]string{"Main.fbd": src, "lib/scaler.st": lib})
+	_, diags := startSession(t).openAndDiagnose(filepath.Join(root, "Main.fbd"), "nautilus-fbd")
+	if got := logixOnly(diags); len(got) != 0 {
+		t.Fatalf("got %+v, want no logix diagnostic", got)
+	}
+}
+
+// A Logix warning the project switches off (check: disable:) is not
+// squiggled; another rule switched off leaves it on.
+func TestLogixWarningSwitchedOffByTheProject(t *testing.T) {
+	src := "PROGRAM Main\nVAR\n    a : BOOL;\nEND_VAR\na := PEER_READY();\nEND_PROGRAM\n"
+	for _, c := range []struct {
+		check string
+		want  int
+	}{{"", 1}, {"check:\n  disable: [logix/pair-state]\n", 0}, {"check:\n  disable: [logix/restart]\n", 1}} {
+		root := writeLogixProject(t, logixManifest+logixTargetSection+c.check, map[string]string{"Main.st": src})
+		_, diags := startSession(t).openAndDiagnose(filepath.Join(root, "Main.st"), "nautilus-st")
+		got := logixOnly(diags)
+		if len(got) != c.want || (c.want == 1 && (got[0].Severity != SeverityWarning || got[0].Code != "logix/pair-state")) {
+			t.Errorf("%q: got %+v, want %d logix/pair-state warning", c.check, got, c.want)
+		}
 	}
 }

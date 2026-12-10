@@ -335,10 +335,31 @@ not safe, and a port with process data out is **armed explicitly**
   the audit journal like any tag write (who, when, from where), and logged
   by the adapter. A pulse while the device on the port is not the one
   expected is **refused**, naming the state, and changes nothing;
+- only the gate writes a port's process data out. Every writable point of
+  a port whose device takes process data out is the port's (#1550): the
+  pd-out and its valid flag (which a project may have declared as its own
+  tag), and a point that writes the same data under another type (the
+  ice3's `Port{n}_PdoU32`). In tags mode such a tag stays declared, so a
+  project that wrote it still loads, but nothing pushed under it is sent; a
+  value other than its type's zero makes the tag Bad and is logged once
+  with the fix (with the count of ignored writes when it goes back to
+  zero), and `naut check` warns where a program assigns it (an error from
+  the next minor). In members mode it is no command at all;
 - an armed port sends the program's **current** value of every item (the
-  image first and, where there is one, `pd-out-valid` true a push later,
-  so the master holds the new image before it is told it is valid), and
-  follows the program from then on. Nothing a program wrote before or
+  image first and, where there is one, `pd-out-valid` true only once a
+  read of the master's own pd-out point, answered after the image was
+  handed, shows an image the program set since the port was armed
+  (#1545). Never by the order of two writes: an image write the master
+  refused or lost keeps the flag false. In read-mode subscribe a healthy
+  subscription probe counts as such an answer (an unchanged value is never
+  notified again). The master's session going down, a new session however
+  short the outage, the driver's write gate opening again (a takeover, a
+  hold released), or the port ceasing to drive (a wrong or missing device,
+  the wait for a rearm) forgets the images at once and takes the flag down
+  until an image is shown again. Until the newest image is shown, three answers not showing it, or
+  10 s without one, make the port's quality Stale, log once, and send the
+  image again, as after every break), and follows the program from then
+  on. Nothing a program wrote before or
   during a break is replayed, and a program that holds constant values
   stalls nothing: the pulse takes the values it holds;
 - until it is armed the identity reads **`AwaitingRearm`** (4) and
@@ -365,6 +386,38 @@ profile (today the ifm AL1590 and the SICK SIG300). The identity is
 checked when the ids arrive, so for up to one scan of the id points after
 a swap the new device is sent the old image; IO-Link's own validation
 and backup (a port setting on the master) is what closes that window.
+
+### 6.3 Members mode (`device-commands: members`, #1458 slice 16)
+
+A port is an instance of a wiring of its IODD's type beside its master's.
+The decode, the identity check and the gate stay in the master's port adapter;
+the wiring only places what the adapter makes. Names:
+
+| Tags mode | Members mode |
+|---|---|
+| `LEVEL1` (struct tag) | `LEVEL1` (the instance; fields keep their names) |
+| `LEVEL1__Identity`, `LEVEL1__IdentityFault` | `LEVEL1.Identity`, `LEVEL1.IdentityFault` |
+| `LEVEL1_<item>` (process data out item) | `LEVEL1.Cmd.<item>` (a level) |
+| `LEVEL1__Rearm` | `LEVEL1.Cmd.Rearm`, an **event**: a forced TRUE presses once, the release sends FALSE |
+
+The master's own `Cmd` never carries a port's process data out or its valid
+flag, listed in `ports:` or free (one TYPE per profile): a port with a device
+drives them through its gate alone, and `naut check` names the fix where a
+source writes one (`give port N a ports: entry`). Seed rule B: a port's first
+image is seeded only over a master pd-out-valid that reads TRUE in the current
+session (false: the gate starts from zero; no flag point: seeded from the
+read), and a takeover forgets it; #1545 above is the confirmation that an
+image was shown. A twin that writes the same data under another type (the
+ice3's `Port{n}_PdoU32`) is no command at all (#1550). The identity-fault alarm
+is the wiring rule on `<Port>.IdentityFault`, so its id differs from the
+`<Port>__IdentityFault` tag's; quality is reported per member; Sparkplug
+publishes the instance at node level (slice 13b).
+
+`naut devices migrate` renames these names by token, with the command tags of
+the other rows (dry run first; a second run changes nothing), and says in its
+report what changes: the alarm id, Rearm as an event, per-member quality, the
+Sparkplug placement. A raw process data out written under its master's
+command tag is refused before anything is written, with the fix.
 
 ### 6.1 Quality
 

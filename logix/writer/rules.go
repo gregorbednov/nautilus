@@ -19,27 +19,59 @@ const (
 	ruleArrayShape    = "logix/array-shape"    // lower bound, dimensions, BOOL×32
 	ruleArrayInit     = "logix/array-init"     // array initializer
 	ruleInit          = "logix/init"           // unreadable initial value
-	ruleName          = "logix/name"           // Logix tag naming limits
-	ruleFB            = "logix/fb"             // a block the v1 subset lacks
-	ruleFBPin         = "logix/fb-pin"         // a pin binding with no mapping
-	ruleMessage       = "logix/message"        // a READ/WRITE the MSG it is written as cannot say
-	rulePreset        = "logix/preset"         // PT / PV that is not a literal or a variable
-	ruleReset         = "logix/reset"          // CTU R that is not a plain reference
-	ruleTOFPosition   = "logix/block-position" // TOF or CTU inside a branch
-	ruleFn            = "logix/fn"             // a function contact that is not a compare
-	ruleOperand       = "logix/operand"        // a compare operand that is an expression
-	ruleCoilEdge      = "logix/coil-edge"      // ( P X ) / ( N X )
-	ruleMember        = "logix/member"         // an accessor into a type with no Logix shape
-	ruleST            = "logix/st"             // an ST statement or function with no Logix form
-	ruleDataOp        = "logix/data-op"        // an assignment with no Logix data instruction or expression
-	ruleConversion    = "logix/conversion"     // an X_TO_Y Logix would compute differently, or not at all
-	ruleIOModule      = "logix/io-module"      // an alias of a rack point whose module the hardware lacks
-	ruleHardware      = "logix/hardware"       // a hardware configuration for another controller
+	// ruleSystemTag is declared in uses.go.
+)
+
+// The Logix target's warning rules a project or a POU can switch off
+// (warningRules): `check: disable: [logix/local-module]` in nautilus.yaml,
+// or `(* @allow logix/pair-state: reason *)` in a POU header.
+const (
+	// PairStateRule: a program reads a nautilus pair's state, a constant
+	// on this target (PairStateWarning).
+	PairStateRule = "logix/pair-state"
+	// LocalModuleRule: the processor's own Local module is not known
+	// (LocalModuleWarning).
+	LocalModuleRule = "logix/local-module"
+	// RestartRule: members nautilus starts over on a restart keep their
+	// values on Logix (naut check).
+	RestartRule = "logix/restart"
+	// DownloadsNoAgentRule / DownloadsNoSerialRule: downloads: allowed with
+	// no target.logix.agent (--agent or NAUTILUS_LOGIXD_URL then pick the
+	// logixd) or no target.logix.serial (any controller of that name at
+	// that path takes the download), as naut check reports them (#1795).
+	DownloadsNoAgentRule  = "logix/downloads-no-agent"
+	DownloadsNoSerialRule = "logix/downloads-no-serial"
+	// AliasSharedInputRule: two tags alias one rack input point, which
+	// Logix allows and existing controllers have (AliasProblems).
+	AliasSharedInputRule = "logix/alias-shared-input"
+)
+
+const (
+	ruleName           = "logix/name"            // Logix tag naming limits
+	ruleFB             = "logix/fb"              // a block the v1 subset lacks
+	ruleFBPin          = "logix/fb-pin"          // a pin binding with no mapping
+	ruleFBNoOutput     = "logix/fb-no-output"    // a rung that ends on a user block with no VAR_OUTPUT
+	ruleMessage        = "logix/message"         // a READ/WRITE the MSG it is written as cannot say
+	ruleGlobalInstance = "logix/global-instance" // a global READ/WRITE instance (#1661)
+	rulePreset         = "logix/preset"          // PT / PV that is not a literal or a variable
+	ruleReset          = "logix/reset"           // CTU R that is not a plain reference
+	ruleTOFPosition    = "logix/block-position"  // TOF or CTU inside a branch
+	ruleFn             = "logix/fn"              // a function contact that is not a compare
+	ruleOperand        = "logix/operand"         // a compare operand that is an expression
+	ruleCoilEdge       = "logix/coil-edge"       // ( P X ) / ( N X )
+	ruleMember         = "logix/member"          // an accessor into a type with no Logix shape
+	ruleST             = "logix/st"              // an ST statement or function with no Logix form
+	ruleDataOp         = "logix/data-op"         // an assignment with no Logix data instruction or expression
+	ruleConversion     = "logix/conversion"      // an X_TO_Y Logix would compute differently, or not at all
+	ruleIOModule       = "logix/io-module"       // an alias of a rack point whose module the hardware lacks
+	ruleAliasShared    = "logix/alias-shared"    // two tags aliasing one rack output point
+	ruleHardware       = "logix/hardware"        // a hardware configuration for another controller
 )
 
 // Rules lists every rule with a one-line description, for documentation
 // and for the check command's --list-rules.
 var Rules = []struct{ ID, Description string }{
+	{ruleFBD, "an FBD construct a Logix FBD routine has a form for (no output binding or ENO, an instance called once, a block Logix FBD has), and a drawing the writer can give back (@logix-merged, @own-boxes)"},
 	{ruleFunctionBlock, "user FUNCTIONs have no Logix form (inline them); a FUNCTION_BLOCK becomes an Add-On Instruction, which cannot reach a controller tag"},
 	{ruleVarSection, "a program's VAR and VAR_EXTERNAL map to Logix tags; a program takes no parameters"},
 	{ruleType, "the types are BOOL, SINT, INT, DINT, REAL, LREAL, TON, TOF, CTU, library STRUCTs (UDTs), enumerations (DINT, members as their values) and user blocks (AOIs); an AOI takes structures and arrays only as VAR_IN_OUT"},
@@ -47,10 +79,18 @@ var Rules = []struct{ ID, Description string }{
 	{ruleArrayShape, "arrays start at 0, are one-dimensional, and BOOL arrays are a multiple of 32"},
 	{ruleArrayInit, "array initializers are not in the v1 subset"},
 	{ruleInit, "an initial value must be a literal the tag can carry"},
+	{ruleSystemTag, "a program reads a nautilus runtime system tag (__SubstitutesUnacked, __Substitute_Expired, __Substitute_Fault, <input>__Substituted); a controller has none of them yet (#1808)"},
+	{PairStateRule, "a warning: TAKEOVER_SCAN, HOT_TAKEOVER, PEER_READY, TAKEOVERS and TAKEOVER_HOLD read a nautilus pair, and are constants (FALSE, 0) on this target, so logic gated on them never runs there"},
+	{LocalModuleRule, "a warning: the writer does not know the processor's own Local module, so it writes the 1756-L85E's with only the catalog number changed; give target.logix.hardware the processor's"},
+	{RestartRule, "a warning: a memory member nautilus starts from its initial value on every restart keeps its value across a power cycle on Logix, as every Logix tag does"},
+	{DownloadsNoAgentRule, "a warning: target.logix.downloads is allowed but target.logix.agent is not set, so a download confirmed by flags goes to whichever logixd --agent or NAUTILUS_LOGIXD_URL names"},
+	{DownloadsNoSerialRule, "a warning: target.logix.downloads is allowed but target.logix.serial is not set, so any controller with the right name at the path takes the download"},
 	{ruleName, "tag names: at most 40 characters, no consecutive or trailing underscores"},
 	{ruleFB, "TP, CTD, CTUD and R_TRIG/F_TRIG instances are not in the v1 subset; user blocks are, as AOIs"},
 	{ruleMessage, "a READ or WRITE is an MSG on a ladder rung: ID a channel of type cip, VAR_1 a constant tag path, RD_1 / SD_1 a tag, one call per instance"},
+	{ruleGlobalInstance, "a global READ/WRITE instance: a message is a tag of the program that sends it"},
 	{ruleFBPin, "timers bind PT (TONR also Reset), counters PV and R, user blocks their declared parameters, each input of an ST call a tag, a member or element of one, or a literal (an expression fails the Logix build); the rung's power drives IN, or a user block's first unbound BOOL input"},
+	{ruleFBNoOutput, "a rung must not end on a call of a user block that declares no VAR_OUTPUT (the Logix build wants an output instruction at the right rail): give the block a VAR_OUTPUT, which may stay unwired, or put a coil after the call"},
 	{rulePreset, "a preset is a literal or a declared variable"},
 	{ruleReset, "a counter reset is a plain BOOL reference"},
 	{ruleTOFPosition, "a TOF or CTU sits on the rung itself, not inside a branch: its done bit outlives its rung-in"},
@@ -61,6 +101,8 @@ var Rules = []struct{ ID, Description string }{
 	{ruleST, "ST: RETURN, CONTINUE, STRING, MIN/MAX/LIMIT/SEL/MUX, ATAN2 and user calls have no Logix form"},
 	{ruleDataOp, "an assignment is MOVE/ADD/SUB/MUL/DIV/ABS or a CPT expression; no comparisons, booleans, or functions Logix cannot spell"},
 	{ruleIOModule, "an alias of a rack point (Local:1:I.Data.3, Remote1:1:I.Data.0, Drive1:I.Speed) needs that module in the hardware configuration (target.logix.hardware)"},
+	{ruleAliasShared, "two tags alias one rack output point: two tags would drive one output"},
+	{AliasSharedInputRule, "two tags alias one rack input point: Logix allows it, and the program reads one signal under two names (a warning)"},
 	{ruleHardware, "the hardware configuration's Local module is the target's processor, at the target's revision"},
 	{ruleConversion, "ST conversions are written so Logix computes nautilus's result: REAL → integer only as the whole right-hand side of an assignment to a tag of that integer type (the store rounds), TRUNC_<int> only as the whole right-hand side of an integer assignment, no integer / whose quotient meets a REAL, in ST or on a rung (DIV, CPT, CMP), since Logix divides it in REAL, no unsigned, bit-string, LINT, LTIME or STRING conversions, BOOL → number and int → LREAL only as a whole right-hand side, int → REAL of a tag or literal"},
 }

@@ -40,8 +40,13 @@ func newHelloRig(t *testing.T) *helloRig {
 	cluster, token := node.NewClusterID(), testPeerToken
 	wctx, wstop := context.WithCancel(context.Background())
 	wready, wdone := make(chan string, 1), make(chan int, 1)
+	// The witness's state directory is made before its stop is
+	// registered: cleanups run last-in first-out, so it is removed only
+	// once the witness has stopped. Made inside the goroutine, its removal
+	// usually ran first, while the witness could still write (#1120).
+	wdir := t.TempDir()
 	go func() {
-		wdone <- witnessMain(wctx, []string{"--listen", "127.0.0.1:0", "--state", t.TempDir(), "--lease", "500ms"},
+		wdone <- witnessMain(wctx, []string{"--listen", "127.0.0.1:0", "--state", wdir, "--lease", pairLease.String()},
 			pairEnv(map[string]string{"NAUTILUS_PEER_TOKEN": token}), io.Discard, io.Discard, wready)
 	}()
 	t.Cleanup(func() { wstop(); <-wdone })
@@ -116,9 +121,11 @@ func TestPairConfigChangeKeepsTheLeader(t *testing.T) {
 		r.nodes["b"].m.q.Release()
 	}
 	pairWait(t, "a to lead", 15*time.Second, func() bool { return ea.IsLeader() })
-	// Both builds keep a live I/O apply, and say so at the hello.
+	// Both builds keep a live I/O apply and apply live role changes
+	// (#1568), and say so at the hello.
 	pairWait(t, "the peers' capabilities", 10*time.Second, func() bool {
-		return r.nodes["a"].m.peersKeepIO() == "" && r.nodes["b"].m.peersKeepIO() == ""
+		return r.nodes["a"].m.peersKeepIO() == "" && r.nodes["b"].m.peersKeepIO() == "" &&
+			r.nodes["a"].m.peersKeepGrants() == "" && r.nodes["b"].m.peersKeepGrants() == ""
 	})
 
 	r.nodes["b"].crash()
@@ -158,5 +165,23 @@ func TestPairPeersKeepIOUnknownBeforeTheHello(t *testing.T) {
 	defer m.Close()
 	if why := m.peersKeepIO(); !strings.Contains(why, "has not answered") {
 		t.Fatalf("before any hello: %q", why)
+	}
+	if why := m.peersKeepGrants(); !strings.Contains(why, "has not answered") {
+		t.Fatalf("live role changes before any hello: %q", why)
+	}
+}
+
+// A live role change waits for a peer whose build applies it (#1568): an
+// older build, which says only that it keeps a live I/O apply, would keep
+// the entry without applying it, and a takeover onto it would undo it.
+func TestPairLiveGrantsWaitForThePeersBuild(t *testing.T) {
+	if why := grantsGuard([]string{node.KeepsLiveIO}, true); !strings.Contains(why, "does not apply live role changes") {
+		t.Errorf("an older peer: %q", why)
+	}
+	if why := grantsGuard([]string{node.KeepsLiveIO, node.KeepsLiveGrants}, true); why != "" {
+		t.Errorf("a peer that applies them: %q", why)
+	}
+	if why := grantsGuard(nil, false); !strings.Contains(why, "has not answered") {
+		t.Errorf("a peer not heard yet: %q", why)
 	}
 }

@@ -55,6 +55,12 @@ Int64 and Double are the honest datatypes, for an array's elements as for
 a scalar: a Logix `gettime : ARRAY [0..6] OF DINT` publishes as an
 Int64Array of seven.
 
+A UDT that `EXTENDS` another (`Pump : STRUCT EXTENDS Motor`) publishes as one
+Template: `Pump` with `Motor`'s members first, then its own. There is no `Motor`
+definition and no base reference on the wire, since Sparkplug has no
+inheritance. A nested UDT member stays a nested Template as above, and no path
+changes: only the inheritance is flattened.
+
 An array can be a tag of its own or a member of a UDT. In a template
 definition its member's datatype is the array datatype, with no value,
 like every definition member; each instance carries the elements. Arrays
@@ -138,6 +144,57 @@ publishes at node level. Two connections with one id would share a topic,
 so that is a load error naming both; give a driver a `name:` to choose
 its id.
 
+### Wired instances: node level, with member quality
+
+A [wired instance](/guides/struct-wiring/) (`P101`, a `Pump` filled by
+`wirings:`) publishes at **node level**, whatever connection delivers it,
+even an EtherNet/IP fill. Its memory members and commands stay reachable
+when a connection drops, and adding a second source never moves the
+metric. Its connection's `__Online` companion still rides that
+connection's device.
+
+So a dead connection is not a DDEATH for the instance. Instead each member
+the runtime does not call Good carries a **`Quality`** property in its own
+metric, birth and data alike, and a host that reads it (Ignition with
+Cirrus Link's MQTT Engine) shows the member stale, not fresh:
+
+| Member's quality | `Quality` (Int32) | Ignition shows |
+|---|---|---|
+| good | none | Good |
+| stale (its connection is down) | `-2147483132` (`0x80000000` + 516) | Bad_Stale |
+| not connected (never delivered) | `-2147483126` (`0x80000000` + 522), and the value `is_null` | Bad_NotConnected |
+| bad | `-2147483136` (`0x80000000` + 512) | Bad |
+| substituted | `1073742080` (`0x40000000` + 256) | Uncertain |
+
+What we found on Ignition 8.3 with MQTT Engine 5.0.5, and what the edge
+does about it:
+
+- **The level is in the top bits.** A bare `516` reads as Good there.
+- **The property is typed Int32.** Typed Int64, the host refuses the whole
+  metric.
+- **No property means Good.** A message that carries a member without it
+  puts that member back to Good. So every message that carries an instance
+  repeats the `Quality` of each member still not Good, a quality change
+  publishes even when no value moved (past `min-interval` and the
+  deadband), and recovery is the value without the property. A connection
+  that drops is one NDATA, with each instance in it once.
+- **It counts on members only.** The property is never on the instance's
+  Template metric, nor on a nested Template's; each leaf member carries
+  its own. Flattened (`flatten-udts: true`), each member metric carries it,
+  and a member whose quality changed is sent even when its value did not.
+
+**Hosts that ignore metric properties** see the node alive and the
+instance's last values, with no change when a connection drops; only its
+`__Online` companion dies with the device. nautilus's own Sparkplug host
+is one until it reads `Quality` (slice 14 of struct wiring). Plain tags
+keep the device birth and death above.
+
+**A member the source refuses to serve** — a Logix AOI or UDT member with
+External Access None, read through an `eip` driver — is the one exception
+for plain tags: its Template member carries `Quality` Bad (from the
+birth, or from the tick the refusal is found, even with no value moving),
+because the zero the driver puts in its place is no reading.
+
 **A link that blips.** By default a device dies on the first publish tick
 its connection is unhealthy, and is born again on the first healthy one,
 so one failed poll costs every host a DDEATH and a DBIRTH.
@@ -163,6 +220,37 @@ device unhealthy at that moment is left out of it, held or not.
 The node's row on the dashboard (and in `/api/drivers`) shows the delay
 as "DDEATH held", and any device whose death is being held right now
 under "devices held".
+
+### Template version, parameters and member properties
+
+Every Template definition carries a `version`: a short hash (eight hex
+digits) of what defines the type, which is its members' names, types, order
+and kinds and its published param names. A change a host must notice changes
+it, and nobody has to remember to bump it. A wiring may set `version:` to
+keep the version an imported type published; two wirings of one type that
+give different versions are a check error. A type has one definition, so
+the version and the parameters below are one per type, whatever its wirings.
+
+A wired type's params become the definition's Template parameters, typed by
+their values (Boolean, Int64, Double, String). A default is given where every
+wiring that declares the param agrees on it. Each instance carries the same
+names with its own values, the way SCADA UDT parameters map onto them. A
+param marked `publish: false` is left out, and so is one that feeds a source's
+`endpoint` or `host`, unless it is marked `publish: true`: addresses do not
+belong on a broker by default. `set:` and `wire:` values are never published.
+
+Each definition member carries a small property set a host that does not
+read properties ignores; the wire datatypes do not change:
+
+| Property | Says |
+|---|---|
+| `kind` | where the value comes from: `from`, `to`, `both`, `memory` or `expr`. Left off a member that two wirings of the type wire differently, and off a nested struct member (its own type's members carry it). |
+| `iecType` | the IEC type the datatype loses: `INT`, `DINT`, `REAL`, `TIME` or an enumeration's name. Left off where the datatype says it (LINT, LREAL, BOOL, STRING). |
+| `enum` | an enumeration's members, `Idle=0,Run=10,Fault=11`. |
+| `bounds` | an array's bounds, `2..4`. |
+
+With `flatten-udts: true` there are no definitions, so no version, parameters
+or properties.
 
 ## Writes
 

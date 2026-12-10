@@ -33,6 +33,7 @@ type RunConfig struct {
 	Timeout    time.Duration
 	BudgetUSD  float64
 	AgentsMd   []byte // the AGENTS.md under test
+	AgentsDir  string // its agents/ section directory (target sections come from here)
 	ClaudeMd   []byte // the CLAUDE.md written beside it
 	Naut       string // naut binary, used by the agent and the scorer
 	Out        string // results directory for this run
@@ -45,9 +46,9 @@ type RunConfig struct {
 	// (secretsFromEnv by default).
 	Secrets []secret
 
-	// agentBin is the directory put first on the agent's PATH: a copy of
-	// Naut outside the checkout, so `which naut` does not lead the agent
-	// to the repository (and its hidden tests).
+	// agentBin holds a copy of Naut outside the checkout, so `which naut`
+	// does not lead the agent to the repository (and its hidden tests).
+	// Each trial's own PATH dir links to it beside its confined rm and mv.
 	agentBin string
 	// trial runs one trial; runTrial unless a test replaces it.
 	trial func(ctx context.Context, cfg RunConfig, task *Task, cond string, trial int) *Record
@@ -65,6 +66,9 @@ type Meta struct {
 	NautCommit  string    `json:"nautCommit,omitempty"`
 	TimeoutSec  float64   `json:"timeoutSec"`
 	BudgetUSD   float64   `json:"budgetUsd"`
+	// Auth is what the agent billed to (authMode); on a subscription the
+	// costs are list-price estimates.
+	Auth string `json:"auth,omitempty"`
 }
 
 // Record is one trial: the session and its score.
@@ -189,15 +193,40 @@ func runTrial(ctx context.Context, cfg RunConfig, task *Task, cond string, trial
 		return fail(err)
 	}
 	defer os.RemoveAll(parent)
-	project, templateTests, err := scaffold(cfg, parent, cond)
+	project, templateTests, err := scaffold(cfg, parent, cond, task.Target)
 	if err != nil {
 		return fail(err)
+	}
+	if task.Inputs != "" {
+		if err := copyProject(task.Inputs, filepath.Join(project, "docs")); err != nil {
+			return fail(err)
+		}
+	}
+	// The agent's PATH dir for this trial: naut, and rm and mv confined to
+	// this project. Outside the project, so the agent cannot replace them.
+	bin, err := os.MkdirTemp("", "agents-eval-tbin-*")
+	if err != nil {
+		return fail(err)
+	}
+	defer os.RemoveAll(bin)
+	if err := os.Symlink(filepath.Join(cfg.agentBin, "naut"), filepath.Join(bin, "naut")); err != nil {
+		return fail(err)
+	}
+	if err := installConfined(bin, project); err != nil {
+		return fail(err)
+	}
+	timeout, budget := cfg.Timeout, cfg.BudgetUSD
+	if task.Timeout > 0 {
+		timeout = time.Duration(task.Timeout)
+	}
+	if task.BudgetUSD > 0 {
+		budget = task.BudgetUSD
 	}
 	cfg.Log("%-14s %-7s #%d  started", task.ID, cond, trial)
 	rec.Run, err = cfg.Agent.Run(ctx, AgentRequest{
 		Dir: project, Prompt: task.Spec, Model: cfg.Model,
-		Timeout: cfg.Timeout, BudgetUSD: cfg.BudgetUSD,
-		NautDir: cfg.agentBin, Transcript: filepath.Join(dir, "transcript.jsonl"),
+		Timeout: timeout, BudgetUSD: budget,
+		NautDir: bin, Transcript: filepath.Join(dir, "transcript.jsonl"),
 	})
 	if err != nil {
 		return fail(err)
@@ -268,7 +297,7 @@ func reasonsTail(r *Record) string {
 // scaffold makes a fresh `naut new --template minimal` project under parent
 // and sets up the condition's guidance files. It returns the project
 // directory and the test files the template wrote.
-func scaffold(cfg RunConfig, parent, cond string) (string, map[string]bool, error) {
+func scaffold(cfg RunConfig, parent, cond, target string) (string, map[string]bool, error) {
 	cmd := exec.Command(cfg.Naut, "new", "--template", "minimal", "--no-input", "plant")
 	cmd.Dir = parent
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -283,7 +312,7 @@ func scaffold(cfg RunConfig, parent, cond string) (string, map[string]bool, erro
 		}
 	}
 	if cond == condWith {
-		if err := os.WriteFile(filepath.Join(project, "AGENTS.md"), cfg.AgentsMd, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(project, "AGENTS.md"), withTarget(cfg.AgentsMd, cfg.AgentsDir, target), 0o644); err != nil {
 			return "", nil, err
 		}
 		if err := os.WriteFile(filepath.Join(project, "CLAUDE.md"), cfg.ClaudeMd, 0o644); err != nil {

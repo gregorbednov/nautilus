@@ -26,13 +26,6 @@ type OPCUADevice struct {
 	IndexOnly []int
 }
 
-// opcuaTypes is the OPC UA built-in type an IEC point type is written as.
-var opcuaTypes = map[string]string{
-	"BOOL": "Boolean", "BYTE": "Byte", "INT": "Int16", "UINT": "UInt16", "WORD": "UInt16",
-	"DINT": "Int32", "UDINT": "UInt32", "DWORD": "UInt32", "LINT": "Int64", "ULINT": "UInt64",
-	"REAL": "Float", "LREAL": "Double", "STRING": "String",
-}
-
 // OPCUADevices are the set's OPC UA devices, in declaration order.
 func (s *Set) OPCUADevices() []OPCUADevice {
 	var out []OPCUADevice
@@ -95,8 +88,34 @@ func (s *Set) WrapOPCUA(name string, d *opcua.Driver, policy, mode string) (*OPC
 		w := &OPCUADriver{Driver: d, st: newStructs([]*device{dev}, d.InputNames())}
 		if len(dev.ports) > 0 {
 			w.ports = newPorts(dev.ports)
+			w.ports.twins = dev.twinStates() // kept declared, never sent (#1550)
+			// The confirmation of a port's image reads the session's own
+			// count, forget and companion (#1545).
+			w.ports.reads, w.ports.forget, w.ports.online = d.Reads, d.ForgetWritten, d.OnlineTagName()
+			// A new session or a gate that opened again (a takeover, a hold
+			// released): what the master holds is unknown, so its ports are
+			// unconfirmed (#1545).
+			epoch := func() uint64 { return d.Sessions() + d.Reopens() }
+			w.ports.session, w.ports.sessionAt = epoch, epoch()
+			w.ports.reopens, w.ports.reopensAt = d.Reopens, d.Reopens()
 			w.st.inputs = append(w.st.inputs, w.ports.names()...)
 			w.warnings = append(w.warnings, portWarnings(dev.ports)...)
+		}
+		w.warnings = append(w.warnings, s.OPCUAWarnings(name, policy, mode)...)
+		return w, nil
+	}
+	return nil, fmt.Errorf("device %s is not an OPC UA device of the set", name)
+}
+
+// OPCUAWarnings are what naut check says about an OPC UA device's connection:
+// a session with security None, and a node bound by namespace index alone
+// because the profile's URI for it is a placeholder. policy and mode are the
+// security the device's driver was built with.
+func (s *Set) OPCUAWarnings(name, policy, mode string) []string {
+	var out []string
+	for _, dev := range s.protocol(devprofile.ProtoOPCUA) {
+		if dev.Name != name {
+			continue
 		}
 		for _, od := range s.OPCUADevices() {
 			if od.Name != name {
@@ -104,21 +123,20 @@ func (s *Set) WrapOPCUA(name string, d *opcua.Driver, policy, mode string) (*OPC
 			}
 			switch {
 			case od.Driver == "":
-				w.warnings = append(w.warnings, fmt.Sprintf(
+				out = append(out, fmt.Sprintf(
 					"device %s connects with security None, anonymous: its row names no driver: section with its own security, so the session is neither signed nor encrypted even if the device offers more",
 					name))
 			case strings.EqualFold(policy, "None") || strings.EqualFold(mode, "None"):
-				w.warnings = append(w.warnings, fmt.Sprintf("device %s connects with security None, as its driver: section %s sets", name, od.Driver))
+				out = append(out, fmt.Sprintf("device %s connects with security None, as its driver: section %s sets", name, od.Driver))
 			}
 			for _, ns := range od.IndexOnly {
-				w.warnings = append(w.warnings, fmt.Sprintf(
+				out = append(out, fmt.Sprintf(
 					"device %s binds by namespace index %d: profile %s's URI for it is a placeholder (%s), so a server that renumbers its namespaces would be misread",
 					name, ns, dev.prof.ID, dev.prof.Namespace(ns)))
 			}
 		}
-		return w, nil
 	}
-	return nil, fmt.Errorf("device %s is not an OPC UA device of the set", name)
+	return out
 }
 
 // NewAssembly is a fresh copy of the adapter's input side (see
@@ -129,7 +147,7 @@ func (w *OPCUADriver) NewAssembly() func(nio.Values) {
 		return f
 	}
 	g := w.ports.newAssembly()
-	return func(vals nio.Values) { g(vals); f(vals) }
+	return func(vals nio.Values) { g(vals); w.ports.seed(vals, nil); f(vals) }
 }
 
 // Unwrap is the OPC UA driver underneath.
@@ -143,6 +161,7 @@ func (w *OPCUADriver) ReadInputs() (nio.Values, error) {
 	}
 	if w.ports != nil {
 		w.ports.take(vals) // before the master's own struct takes its members
+		w.ports.seed(vals, w.Driver.Quality())
 	}
 	w.st.assemble(vals)
 	return vals, nil
@@ -159,6 +178,7 @@ func (w *OPCUADriver) ReadInputsInto(dst nio.Values) error {
 	}
 	if w.ports != nil {
 		w.ports.take(dst)
+		w.ports.seed(dst, w.Driver.Quality())
 	}
 	w.st.assemble(dst)
 	return nil
@@ -190,16 +210,17 @@ func (w *OPCUADriver) Quality() map[string]nio.Quality {
 	return out
 }
 
-// PortWrites is what the driver is handed for a push, as WriteOutputs
-// makes it: virtdev's in-process face (naut test) answers the master's
-// command bindings itself, and must get the ports' gated output through
-// the same gate, not a silent drop of the ports' command tags. A master
-// with no ports gets the push as it is.
+// PortWrites is what the driver is handed for a push, and the error a
+// refusal makes (a PartialWriteError, as WriteOutputs returns it when the
+// master takes the push), as WriteOutputs makes them: virtdev's in-process
+// face (naut test) answers the master's command bindings itself, and must
+// get the ports' gated output through the same gate, not a silent drop of
+// the ports' command tags. A master with no ports gets the push as it is.
 func (w *OPCUADriver) PortWrites(vals nio.Values) (nio.Values, error) {
 	if w.ports == nil {
 		return vals, nil
 	}
-	return w.ports.transform(vals)
+	return w.ports.writes(vals)
 }
 
 // WriteOutputs hands the driver what the runtime pushed. A master with
@@ -212,8 +233,101 @@ func (w *OPCUADriver) WriteOutputs(vals nio.Values) error {
 	return w.ports.write(w.Driver, vals)
 }
 
+// OutputNames are the driver's writable bindings as the runtime pushes
+// them: in members mode a master's ports take <Port>.Cmd.<item> and
+// <Port>.Cmd.Rearm, and the hidden bindings their gate writes
+// (<Master>.Cmd.<point>) are no output of the runtime's.
+func (w *OPCUADriver) OutputNames() []string {
+	own := w.Driver.OutputNames()
+	if w.ports == nil {
+		return own
+	}
+	return w.ports.outputNames(own)
+}
+
+// OutputsWanted is the driver's own ask (io.OutputsRequester), and also
+// true while a port has something only a push carries (ports.wantsPush):
+// its valid flag one push behind its image, or an image its identity check
+// armed it with between pushes.
+func (w *OPCUADriver) OutputsWanted() bool {
+	own := w.Driver.OutputsWanted()
+	if w.ports == nil {
+		return own
+	}
+	return w.ports.wantsPush() || own
+}
+
 // Warnings are the driver's own, plus each namespace the device is bound
 // to by index alone.
 func (w *OPCUADriver) Warnings() []string {
 	return append(w.Driver.Warnings(), w.warnings...)
+}
+
+// The wrapper embeds the driver, so its InputsReady (#786) is the driver's.
+var _ nio.InputsReadier = (*OPCUADriver)(nil)
+
+// WrapWiredOPCUA wraps a members-mode master's own session (the driver the
+// wiring makes for the master's instance, named after it: conn) with its
+// port devices (#1458 slice 16): the ports' members are delivered and their
+// process data out gated exactly as in tags mode, under members mode's
+// names. A session that is no master with ports is returned as it is.
+func (s *Set) WrapWiredOPCUA(conn string, d *opcua.Driver) nio.Driver {
+	if !s.Members() {
+		return d
+	}
+	for _, dev := range s.protocol(devprofile.ProtoOPCUA) {
+		if dev.Name != conn || len(dev.ports) == 0 {
+			continue
+		}
+		// The master's own members are the wiring's to deliver: no struct
+		// assembly here, only the ports.
+		w := &OPCUADriver{Driver: d, st: newStructs(nil, d.InputNames()), ports: newPorts(dev.ports)}
+		// The confirmation of a port's image (#1545), as WrapOPCUA gives it.
+		w.ports.reads, w.ports.forget, w.ports.online = d.Reads, d.ForgetWritten, d.OnlineTagName()
+		epoch := func() uint64 { return d.Sessions() + d.Reopens() }
+		w.ports.session, w.ports.sessionAt = epoch, epoch()
+		w.ports.reopens, w.ports.reopensAt = d.Reopens, d.Reopens()
+		w.st.inputs = append(w.st.inputs, w.ports.names()...)
+		w.warnings = append(w.warnings, portWarnings(dev.ports)...)
+		return w
+	}
+	return d
+}
+
+// PortOutBindings are the bindings a members-mode master's own session
+// adds for its ports' process data out (and valid flag): writable, never
+// polled, under <Master>.Cmd.<point> (portOutKey), a path the master's TYPE
+// does not have, so only the ports' gate writes them. nil for a session
+// that is no master with ports.
+func (s *Set) PortOutBindings(conn string) []opcua.TagBinding {
+	if !s.Members() {
+		return nil
+	}
+	var out []opcua.TagBinding
+	for _, od := range s.OPCUADevices() {
+		if od.Name != conn {
+			continue
+		}
+		var dev *device
+		for _, d := range s.devices {
+			if d.Name == conn {
+				dev = d
+			}
+		}
+		if dev == nil || len(dev.ports) == 0 {
+			return nil
+		}
+		for _, b := range od.Manifest.Tags {
+			if !b.Writable {
+				continue
+			}
+			for _, pt := range dev.points {
+				if pt.Writable && dev.owned(pt.Name) && b.Name == CommandTag(dev.Name, pt.Name) {
+					b.Name = portOutKey(dev.Name, pt.Name)
+					out = append(out, b)
+				}
+			}
+		}
+	}
+	return out
 }

@@ -39,11 +39,14 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/joyautomation/nautilus/devbind"
+	"github.com/joyautomation/nautilus/internal/iolist"
 	nio "github.com/joyautomation/nautilus/io"
+	"github.com/joyautomation/nautilus/iobind"
 	"github.com/joyautomation/nautilus/modbus"
 	"github.com/joyautomation/nautilus/opcua"
 	"github.com/joyautomation/nautilus/retain"
 	"github.com/joyautomation/nautilus/runtime"
+	"github.com/joyautomation/nautilus/wirebind"
 )
 
 // IORuntime is what an apply needs of the running runtime.
@@ -64,6 +67,12 @@ type IOConfig struct {
 	bootYAML string
 	bootRows []devbind.Device // the boot manifest's devices:
 	bootST   string           // and their composed types
+	// bootWiring is the boot manifest's struct wiring, resolved, as a
+	// digest (wiringDigest).
+	bootWiring string
+	// bootIOList is the boot manifest's I/O list, resolved, as a digest
+	// (ioListDigest).
+	bootIOList string
 
 	applying sync.Mutex // one apply at a time
 	mu       sync.Mutex // guards boot and running
@@ -221,7 +230,7 @@ func NewIOConfig(p *Project, rt IORuntime, fsys fs.FS, manifest string) (*IOConf
 	}
 	io := &IOConfig{
 		p: p, rt: rt, manifest: manifest, hold: p.Runtime.HoldOutputsOnSwap,
-		bootYAML: nonIOYAML(m), bootRows: m.Devices, bootST: types, boot: units, running: running,
+		bootYAML: nonIOYAML(m), bootRows: m.Devices, bootST: types, bootWiring: wiringDigest(m.wired), bootIOList: ioListDigest(m.ioList), boot: units, running: running,
 		replaceSource: func(mb *modbus.Driver, src modbus.Source, tags []modbus.TagBinding, opts modbus.ReplaceOptions) error {
 			return mb.ReplaceSource(src, tags, opts)
 		},
@@ -282,18 +291,9 @@ func hashOf(v any) string {
 // driverConfigs resolves a manifest's driver:/drivers: (and devices:) into
 // the named entries Load builds. It mirrors buildDrivers, which a test pins.
 func driverConfigs(m *Manifest) ([]DriverConfig, error) {
-	configs := m.Drivers
-	if !reflect.DeepEqual(m.Driver, DriverConfig{}) {
-		if len(configs) > 0 {
-			return nil, fmt.Errorf("%s: driver: and drivers: are both set — drivers: is the plural of the same section, so move the single driver into the list", ManifestName)
-		}
-		configs = []DriverConfig{m.Driver}
-	}
-	if m.devices.Len() > 0 {
-		var err error
-		if configs, err = withDevices(configs, m.devices); err != nil {
-			return nil, err
-		}
+	configs, err := composeDriverConfigs(m)
+	if err != nil {
+		return nil, err
 	}
 	names := driverNames(configs)
 	out := make([]DriverConfig, len(configs))
@@ -409,6 +409,105 @@ type IOCommand struct {
 	Value any    `json:"value"`
 }
 
+// restartChecks are the checks whose failure only means a restart would be
+// needed: what is fixed while the runtime runs.
+var restartChecks = map[string]bool{"topology": true, "tags": true, "device-type": true, "fields": true, "wiring": true}
+
+// needsRestart reports whether every check that failed is a restart one, and
+// the candidate loaded (schema passed): a configuration a restart would apply.
+func needsRestart(checks []IOCheck) bool {
+	failed := false
+	for _, ck := range checks {
+		if ck.OK {
+			continue
+		}
+		if !restartChecks[ck.Name] {
+			return false
+		}
+		failed = true
+	}
+	return failed
+}
+
+// restartLoads is what makes a candidate fit to be saved for a restart: it
+// loads as a whole project (programs, tags, every section, not only the I/O
+// ones this validation looked at), and it changes nothing outside the I/O
+// sections (a save writes the whole manifest, which a live apply never does).
+// Either failing takes NeedsRestart back and says why.
+func (io *IOConfig) restartLoads(c *IOCandidate, v *IOValidation) {
+	var problems []string
+	if p, err := Load(c.fsys, io.manifest); err != nil {
+		problems = append(problems, err.Error())
+	} else if _, err := runtime.New(p.Runtime); err != nil {
+		problems = append(problems, err.Error())
+	}
+	v.Checks = append(v.Checks, IOCheck{Name: "load", OK: len(problems) == 0, Detail: strings.Join(problems, "; ")})
+	if len(problems) > 0 {
+		v.NeedsRestart = false
+		return
+	}
+	// Loading read files the candidate's staging did not (alarm files, tag
+	// files, programs): if any differs from boot, a save would commit a
+	// project other than the one just loaded.
+	if rec, ok := c.fsys.(*recordFS); ok {
+		var extra []string
+		for n := range io.differingFiles(rec) {
+			if _, staged := c.files[n]; !staged {
+				extra = append(extra, n)
+			}
+		}
+		if len(extra) > 0 {
+			slices.Sort(extra)
+			v.NeedsRestart = false
+			v.Notes = append(v.Notes, "the candidate also changes files outside the I/O configuration ("+strings.Join(extra, ", ")+"): make that change in the repository and restart; it is not saved from this screen")
+			return
+		}
+	}
+	if io.changesBeyondIO(c) {
+		v.NeedsRestart = false
+		v.Notes = append(v.Notes, "the candidate also changes sections outside the I/O configuration (drivers: and devices:): make that change in the repository, so it is reviewed there, and restart; it is not saved from this screen")
+	}
+}
+
+// changesBeyondIO says whether the candidate's manifest text differs from the
+// booted one anywhere but the I/O sections (driver:, drivers:, devices:). It
+// compares the documents themselves, not the parsed manifests: a parsed
+// manifest carries what its devices derive (tags, types), which differs
+// whenever a device does. Unreadable text counts as different.
+func (io *IOConfig) changesBeyondIO(c *IOCandidate) bool {
+	name := io.manifest
+	if name == "" {
+		name = ManifestName
+	}
+	rest := func(fsys fs.FS) (map[string]any, bool) {
+		b, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			return nil, false
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal(b, &doc); err != nil {
+			return nil, false
+		}
+		delete(doc, "driver")
+		delete(doc, "drivers")
+		delete(doc, "devices")
+		return doc, true
+	}
+	was, ok1 := rest(io.bootFS)
+	now, ok2 := rest(c.fsys)
+	return !ok1 || !ok2 || !reflect.DeepEqual(was, now)
+}
+
+// ChangedFiles is what the candidate reads that differs from the files the
+// controller booted from: path to content.
+func (c *IOCandidate) ChangedFiles() map[string]string {
+	out := make(map[string]string, len(c.files))
+	for k, v := range c.files {
+		out[k] = v
+	}
+	return out
+}
+
 // IOValidation is a candidate's checks, what it changes and what the apply
 // will command.
 type IOValidation struct {
@@ -421,7 +520,12 @@ type IOValidation struct {
 	// holds back; the rest are sent once they change.
 	WillCommand []IOCommand `json:"willCommand"`
 	Held        bool        `json:"held,omitempty"`
-	Notes       []string    `json:"notes,omitempty"`
+	// NeedsRestart says the candidate is not applicable live only because it
+	// changes what is fixed while the runtime runs (a device or driver added
+	// or removed, the tag set, a device's struct): it loads, and a restart
+	// would apply it. It can be saved (committed) for that restart (#711).
+	NeedsRestart bool     `json:"needsRestart,omitempty"`
+	Notes        []string `json:"notes,omitempty"`
 	// Probes are the live checks of each changed device (live or static,
 	// and why), run once every static check has passed.
 	Probes []IOProbe `json:"probes,omitempty"`
@@ -548,6 +652,10 @@ func (io *IOConfig) validate(c *IOCandidate, probes bool) *IOValidation {
 		for _, ck := range v.Checks {
 			v.Valid = v.Valid && ck.OK
 		}
+		v.NeedsRestart = needsRestart(v.Checks)
+		if v.NeedsRestart {
+			io.restartLoads(c, v)
+		}
 		base := map[string]string{}
 		for k, u := range running {
 			base[k] = u.hash
@@ -583,6 +691,9 @@ func (io *IOConfig) validate(c *IOCandidate, probes bool) *IOValidation {
 	}
 	if len(topo) > 0 {
 		check("topology", append(topo, "the drivers and devices are fixed while the runtime runs: restart to apply this"))
+		// What needs no running baseline still runs: two tags commanding one
+		// point is as wrong at the next restart as now.
+		check("outputs", newOutputConflicts(running, c.units))
 		return finish()
 	}
 	check("topology", nil)
@@ -651,6 +762,26 @@ func (io *IOConfig) validate(c *IOCandidate, probes bool) *IOValidation {
 	check("tags", tagp)
 
 	check("device-type", io.deviceTypeProblems(c))
+	// Struct wiring (#1458) is applied by a restart in this build: an
+	// instance's bindings, kinds and push rules are built with the runtime,
+	// so an edit is never half-applied through the Modbus source it derives.
+	var wp []string
+	if wiringDigest(c.m.wired) != io.bootWiring {
+		what := "the struct wiring (wirings:, instances:, wiring-files:) changes"
+		if c.m.devices.Members() {
+			what = "the struct wiring (wirings:, instances:, wiring-files:, and the devices: rows, which device-commands: members makes wiring) changes"
+		}
+		wp = append(wp, what+"; this build applies a wiring edit by a restart, not live")
+	}
+	check("wiring", wp)
+	// The I/O list (#1706) likewise: its rows are the outputs' addresses, so
+	// an edit is applied by a restart, never by moving a running source's
+	// bindings (an output to another coil) under a live program.
+	var lp []string
+	if ioListDigest(c.m.ioList) != io.bootIOList {
+		lp = append(lp, "the I/O list (io-list: and its file) changes; this build applies an I/O list edit by a restart, not live")
+	}
+	check("io-list", lp)
 	check("fields", io.fieldProblems(c, running))
 	check("outputs", newOutputConflicts(running, c.units))
 
@@ -739,6 +870,66 @@ func sortedNames(s []string) []string {
 // deviceTypeProblems refuses a devices: row whose profile or points change:
 // that changes the device's struct, which the runtime fixed at start. A
 // vendored profile's addresses may change; its members may not.
+// wiringDigest is a resolved wiring as a comparable digest: every instance,
+// member (path, kind, source, address) and connection; "" for none.
+// ioListDigest is an I/O list as it resolved: its rows, modules, tags and
+// whether it binds. "" without one.
+func ioListDigest(set *iobind.Set) string {
+	if set == nil {
+		return ""
+	}
+	return hashOf(struct {
+		Bind bool
+		File *iolist.File
+		Tags []iobind.Tag
+	}{set.Bind, set.File, set.Tags})
+}
+
+func wiringDigest(set *wirebind.Set) string {
+	if set == nil {
+		return ""
+	}
+	type member struct {
+		Path, Kind, Mode, Source, Readback string
+		Event                              bool
+		Addr                               map[string]any
+	}
+	type conn struct {
+		Source, Driver, ID string
+		Keys               map[string]any
+	}
+	type inst struct {
+		Name, Type, Wiring string
+		Members            []member
+		Conns              []conn
+	}
+	var all []inst
+	for _, in := range set.Instances {
+		x := inst{Name: in.Name, Type: in.Type, Wiring: in.Wiring}
+		// A devices: row in members mode is an instance whose connection keys
+		// (its endpoint and unit id) and addresses are the row's and its
+		// profile's addressing: a live apply changes them, per device and
+		// per binding, as it does in tags mode (liveRow, liveSource,
+		// liveModbus, liveOPCUA, which refuse every other field). What is
+		// left of the instance is the wiring's, and a restart's.
+		fromRow := in.FromRow()
+		for _, c := range in.Conns {
+			if fromRow {
+				c.Keys = nil
+			}
+			x.Conns = append(x.Conns, conn{c.Source, c.Driver, c.ID, c.Keys})
+		}
+		for _, m := range in.Members {
+			if fromRow {
+				m.Addr = nil
+			}
+			x.Members = append(x.Members, member{m.Path, string(m.Kind), m.MemoryMode, m.Source, m.Readback, m.Event, m.Addr})
+		}
+		all = append(all, x)
+	}
+	return hashOf(all)
+}
+
 func (io *IOConfig) deviceTypeProblems(c *IOCandidate) []string {
 	rows := map[string]devbind.Device{}
 	for _, r := range io.bootRows {
@@ -930,11 +1121,17 @@ func newOutputConflicts(running, cand map[string]ioUnit) []string {
 }
 
 func endpointOf(src modbus.Source) string {
+	return fmt.Sprintf("%s unit %d", hostPortOf(src), src.UnitID)
+}
+
+// hostPortOf is the connection a source uses: units behind one gateway
+// share it, as the driver's own link does (modbus linkKey).
+func hostPortOf(src modbus.Source) string {
 	port := src.Port
 	if port == 0 {
 		port = 502
 	}
-	return fmt.Sprintf("%s:%d unit %d", strings.ToLower(src.Host), port, src.UnitID)
+	return fmt.Sprintf("%s:%d", strings.ToLower(src.Host), port)
 }
 
 func outputConflicts(units map[string]ioUnit) []string {
@@ -970,7 +1167,7 @@ func outputConflicts(units map[string]ioUnit) []string {
 				at := fmt.Sprintf("%s@%d on %s", t.Table, int(t.Address)+w, ep)
 				for _, c := range words[at] {
 					if c.mask&mask != 0 && c.tag != t.Name {
-						out = append(out, fmt.Sprintf("outputs %s (device %s) and %s (device %s) both write %s", c.tag, c.device, t.Name, u.device, at))
+						out = append(out, fmt.Sprintf("one device wired twice: outputs %s (device %s) and %s (device %s) both write %s", c.tag, c.device, t.Name, u.device, at))
 					}
 				}
 				words[at] = append(words[at], claim{t.Name, u.device, mask})

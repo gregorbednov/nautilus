@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/joyautomation/nautilus/internal/assetpages"
 	"github.com/joyautomation/nautilus/internal/hmibuild"
 	"github.com/joyautomation/nautilus/internal/hmicheck"
 	"github.com/joyautomation/nautilus/internal/nbhmi"
@@ -48,8 +49,8 @@ func buildHMI(proj *project.Project, dir string) (*hmibuild.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	opts := hmibuild.Options{Project: abs, Title: proj.Name, Minify: true, Checkout: proj.Checkout != nil, Assets: append(plantAssets(proj), deviceAssets(proj)...)}
-	opts.Areas = plantAreas(proj, opts.Assets)
+	opts := hmibuild.Options{Project: abs, Title: proj.Name, Minify: true, Checkout: proj.Checkout != nil}
+	opts.Assets, opts.Areas = assetpages.For(proj.Plant, proj.Devices().DevicePoints(), proj.AssetSignals())
 	if proj.PWA != nil || proj.PWAIcon != nil {
 		opts.PWA = &hmibuild.PWA{Icon: proj.PWAIcon}
 		if c := proj.PWA; c != nil {
@@ -168,6 +169,10 @@ func runHMI(args []string) int {
 	if len(args) > 0 && args[0] == "scheme" {
 		return runHMIScheme(args[1:])
 	}
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		fmt.Print(hmiUsage)
+		return 0
+	}
 	if len(args) > 0 && args[0] == "import-nb" {
 		return runHMIImportNB(args[1:])
 	}
@@ -225,6 +230,16 @@ func runHMI(args []string) int {
 	for _, w := range res.Warnings {
 		fmt.Fprintln(os.Stderr, "warning: "+w)
 	}
+	// What naut check says about the screens' bindings, controls and pipes,
+	// at the same level (#1568: check named a binding to an undeclared tag,
+	// this said 0 warnings).
+	_, merrs, mwarns := proj.CheckMimics(os.DirFS(dir), true)
+	for _, m := range merrs {
+		fmt.Fprintln(os.Stderr, "error: "+m)
+	}
+	for _, m := range mwarns {
+		fmt.Fprintln(os.Stderr, "warning: "+m)
+	}
 	if *out != "" {
 		if err := writeBuiltFiles(*out, res.Files); err != nil {
 			fmt.Fprintln(os.Stderr, "naut hmi build:", err)
@@ -232,7 +247,10 @@ func runHMI(args []string) int {
 		}
 	}
 	fmt.Printf("built %s: %s (%s), %s, %d Svelte files compiled, in %s\n", src, plural(len(res.Pages), "page"),
-		strings.Join(res.Pages, " "), plural(len(res.Warnings), "warning"), res.Compiled, res.Took.Round(100*time.Millisecond))
+		strings.Join(res.Pages, " "), plural(len(merrs), "error")+", "+plural(len(res.Warnings)+len(mwarns), "warning"), res.Compiled, res.Took.Round(100*time.Millisecond))
+	if len(merrs) > 0 {
+		return 1
+	}
 	return 0
 }
 
@@ -279,6 +297,18 @@ func writeBuiltFiles(dir string, files map[string][]byte) error {
 // renderScreens is naut check -render (on unless -render=false).
 var renderScreens = true
 
+// generatedScreen reports a screen naut generates whole: the plant model's
+// asset and area pages in the default shell, with no app and no mimic of
+// the project's. naut check builds it (a label that breaks the build is
+// caught) but does not render it: the pages that carry the project's
+// readings, units and ranges (/assets/[id]) are never rendered anyway (a
+// route with a parameter), and the rest is the kit's own layout, which
+// the project cannot change, so a render would cost the agent loop ~40 s a
+// check to report what nobody can fix.
+func generatedScreen(proj *project.Project) bool {
+	return proj.HMIApp == "" && !proj.HMIScreens && proj.HMIPlant
+}
+
 // renderHMI serves the built screen from naut's own server over a runtime
 // that never scans (no driver, no write reaches anything; every tag at
 // its initial value) and looks at each page in the machine's browser, at
@@ -286,7 +316,7 @@ var renderScreens = true
 func renderHMI(file string, proj *project.Project, res *hmibuild.Result) (errs, warns int) {
 	path := hmicheck.FindBrowser()
 	if path == "" {
-		fmt.Printf("%s: hmi: not rendered: no Chrome, Chromium or Edge on this machine (NAUT_BROWSER names one)\n", file)
+		emit(Diag{File: file, Sev: sevInfo, Implicit: true, ID: "hmi/not-rendered", Msg: "hmi: not rendered: no Chrome, Chromium or Edge on this machine (NAUT_BROWSER names one)"})
 		return 0, 0
 	}
 	rt, err := runtime.New(proj.Runtime)
@@ -299,7 +329,7 @@ func renderHMI(file string, proj *project.Project, res *hmibuild.Result) (errs, 
 	go srv.Run(ctx)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		fmt.Printf("%s: hmi: not rendered: %v\n", file, err)
+		emit(Diag{File: file, Sev: sevInfo, Implicit: true, ID: "hmi/not-rendered", Msg: fmt.Sprintf("hmi: not rendered: %v", err)})
 		return 0, 0
 	}
 	hs := &http.Server{Handler: srv.Handler()}
@@ -310,17 +340,17 @@ func renderHMI(file string, proj *project.Project, res *hmibuild.Result) (errs, 
 	for _, f := range found {
 		if f.Error {
 			errs++
-			fmt.Printf("%s: error: hmi: %s\n", file, f)
+			emit(hmiDiag(file, "hmi/render-error", sevError, f.String()))
 		} else {
 			warns++
-			fmt.Printf("%s: warning: hmi: %s\n", file, f)
+			emit(hmiDiag(file, "hmi/render-warning", sevWarning, f.String()))
 		}
 	}
 	if err != nil {
-		fmt.Printf("%s: hmi: not rendered: %s: %v\n", file, filepath.Base(path), err)
+		emit(Diag{File: file, Sev: sevInfo, Implicit: true, ID: "hmi/not-rendered", Msg: fmt.Sprintf("hmi: not rendered: %s: %v", filepath.Base(path), err)})
 		return errs, warns
 	}
-	fmt.Printf("%s: hmi: rendered %s at desktop and phone size in %s: %s\n", file, plural(len(res.Pages), "page"),
+	say("%s: hmi: rendered %s at desktop and phone size in %s: %s\n", file, plural(len(res.Pages), "page"),
 		time.Since(t0).Round(100*time.Millisecond), plural(errs, "error")+", "+plural(warns, "warning"))
 	return errs, warns
 }

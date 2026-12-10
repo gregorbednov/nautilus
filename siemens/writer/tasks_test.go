@@ -123,7 +123,7 @@ func TestTasksShareAsNautilusCommits(t *testing.T) {
 	// whole Pump, so a Speed the scan did not assign is left alone.
 	has("naut_Main.scl", "\"naut_Scan_main\".assigned.Pump.Run := TRUE;\n")
 	// An output binding (a timer's, a latch's) is a write too.
-	has("naut_Main.scl", "Q => \"naut_Scan_main\".tags.Done);\n\t\"naut_Scan_main\".assigned.Done := TRUE;\n")
+	has("naut_Main.scl", "Q => #naut_dwell_last.Q, ET => #naut_dwell_last.ET);\n\t\"naut_Scan_main\".tags.Done := #naut_dwell_last.Q;\n\t\"naut_Scan_main\".assigned.Done := TRUE;\n")
 	has("naut_Main.scl", "\t\"naut_Scan_main\".tags.Alarm := #latch.Q1;\n\t\"naut_Scan_main\".assigned.Alarm := TRUE;\n")
 	// A bit write flags its bit; a whole write every bit; the commit
 	// lands the word only when every bit is flagged, else bit by bit.
@@ -181,11 +181,11 @@ func TestManyTasksNumberTheirOBs(t *testing.T) {
 // the writer does not translate; the copy does not say it again.
 func TestSharedTagOfARefusedTypeIsReportedOnce(t *testing.T) {
 	prog := func(name string) Program {
-		return Program{Path: name + ".st", Source: "PROGRAM " + name + "\nVAR_EXTERNAL Msg : STRING; END_VAR\nMsg := 'x';\nEND_PROGRAM\n"}
+		return Program{Path: name + ".st", Source: "PROGRAM " + name + "\nVAR_EXTERNAL Msg : WSTRING; END_VAR\nMsg := \"x\";\nEND_PROGRAM\n"}
 	}
 	_, diags, err := Write(Input{
 		Programs: []Program{prog("A"), prog("B")},
-		Globals:  []Global{{Name: "Msg", Type: "STRING"}},
+		Globals:  []Global{{Name: "Msg", Type: "WSTRING"}},
 		Tasks:    []Task{{Name: "main", Program: "A", Interval: time.Second}, {Name: "b", Program: "B", Interval: time.Second}},
 	})
 	if err != nil {
@@ -193,7 +193,7 @@ func TestSharedTagOfARefusedTypeIsReportedOnce(t *testing.T) {
 	}
 	n := 0
 	for _, d := range diags {
-		if strings.Contains(d.Message, "STRING") {
+		if strings.Contains(d.Message, "WSTRING") {
 			n++
 		}
 	}

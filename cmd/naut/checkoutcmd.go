@@ -12,11 +12,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/joyautomation/nautilus/audit"
 	"github.com/joyautomation/nautilus/checkout"
 	"github.com/joyautomation/nautilus/internal/project"
+	"github.com/joyautomation/nautilus/iobind"
+	"github.com/joyautomation/nautilus/lang/ir"
 )
 
 const checkoutUsage = `naut checkout — the I/O checkout and commissioning sign-off (#719)
@@ -29,7 +33,12 @@ init writes checkout.yaml: one row for each scalar input and output tag the
 project declares, with the device, address, equipment and area the project
 knows (an alias's hardware address; the equipment of an alarm on the tag;
 the first auth area whose tag patterns match), the kind (DI, DO, AI, AO) and
-the method (observe an input; force an output). Edit the rows (the device
+the method (observe an input; force an output). With an I/O list (io-list:),
+its rows come first, one point per signal: the row's kind, module and at:
+(and alias), the signal's plant area, an analog's range at low, mid and
+high, and a fail: nautilus records but does not enforce (IO020); an output
+whose force is never sent (both:, event:) is observed; the input
+and output tags the list does not declare follow. Edit the rows (the device
 and equipment the project cannot know, what a pass looks like) and commit
 the file. Struct and array tags are not listed: add their member rows by
 hand ("P101.Speed").
@@ -42,8 +51,9 @@ own chain, that the seal is in it where the record says, and that the export
 holds exactly the results the file holds for the run. With --fingerprint (the
 key's fingerprint, written down from the controller's Checkout page or
 GET /api/checkout earlier) it checks the key is that one. With --audit (the
-controller's audit journal, or a copy kept off the box) it finds the
-checkout.seal entry that carries this record's hash: the audit journal is a
+controller's audit journal, or a copy kept off the box) it checks that
+journal's own hash chain and finds the checkout.seal entry that carries this
+record's hash in it: the audit journal is a
 second, independently kept place the seal is written, so a record that matches
 a copy of the journal made elsewhere was sealed when it says. It exits 1 on any
 failure. The record is tamper-evident and signed by the controller's key: it
@@ -165,8 +175,13 @@ func deriveSheet(m *project.Manifest) (*checkout.Sheet, []string) {
 		return ""
 	}
 	sh := &checkout.Sheet{Title: m.Name + " I/O checkout"}
-	var skipped []string
+	// With an I/O list, its rows come first (design §11), and a tag a row
+	// declares is not listed again from its role.
+	onList, skipped := listPoints(m, sh, areaOf, func(tag string) string { return equip[strings.ToLower(tag)] })
 	for _, t := range m.Tags {
+		if onList[ir.NameKey(t.Name)] {
+			continue
+		}
 		role := strings.ToLower(t.Role)
 		if role != "input" && role != "output" {
 			continue
@@ -202,6 +217,122 @@ func deriveSheet(m *project.Manifest) (*checkout.Sheet, []string) {
 			Area: areaOf(t.Name), Kind: kind, Method: method, Desc: t.Desc})
 	}
 	return sh, skipped
+}
+
+// listPoints adds a point for each of the I/O list's non-spare rows (design
+// §11) and returns the tags they cover, by ir.NameKey; nil without a list.
+// The point is the row's tag: what a program reads for an input, and for an
+// output what it writes, so a force drives the row's own point (for a row
+// bound elsewhere, the command of the device point or wiring to: member,
+// never its read-back). A both: member's output is observed: a force of it
+// is never sent (Manifest.ForceSendsOut).
+func listPoints(m *project.Manifest, sh *checkout.Sheet, areaOf, equipOf func(string) string) (map[string]bool, []string) {
+	set := m.IOListSet()
+	if set == nil {
+		return nil, nil
+	}
+	plantArea := map[string]string{}
+	if pl := m.PlantModel(); pl != nil {
+		for _, e := range pl.Equipment {
+			plantArea[strings.ToLower(e.ID)] = e.Area
+		}
+	}
+	alias := map[string]string{}
+	for _, t := range m.Tags {
+		if t.Alias != "" {
+			alias[ir.NameKey(t.Name)] = t.Alias
+		}
+	}
+	on := map[string]bool{}
+	var skipped []string
+	f := set.File
+	for i := range f.Signals {
+		sig := &f.Signals[i]
+		tag := set.TagOf(i)
+		if sig.Spare || tag == "" {
+			continue
+		}
+		on[ir.NameKey(tag)] = true
+		b := set.BoundBy(i)
+		if b != nil && b.Type == "" {
+			// a whole struct or array (a row that gave kind:): not one
+			// I/O point (§11), as a struct tag is not
+			skipped = append(skipped, tag)
+			continue
+		}
+		kind := set.Kind(i)
+		method := checkout.Observe
+		expect := listExpect(set, i)
+		switch {
+		case !checkout.Output(kind):
+		case b == nil || m.ForceSendsOut(tag):
+			method = checkout.Force
+		default:
+			// written by the controller, but a force of it is never sent:
+			// a checkout would record a force that did not happen
+			why := m.NotSent(tag)
+			if why == "" {
+				why = "not an output the controller drives"
+			}
+			expect = strings.TrimPrefix(expect+"; "+tag+" is "+why+": a force of it is never sent to the field, so check it by what the program or the peer does", "; ")
+		}
+		device := ""
+		if set.BoundBy(i) != nil {
+			device, _, _ = strings.Cut(sig.At, ".")
+		} else if sig.Module >= 0 {
+			device = f.Modules[sig.Module].ID
+		}
+		addr := sig.At
+		if a := alias[ir.NameKey(tag)]; a != "" {
+			addr += " · " + a
+		}
+		// equipment keeps its meaning without a list (the equipment of an
+		// alarm on the tag): the force interlock takes it out of service,
+		// and a plant id that holds no alarm cannot be. The list's
+		// equipment shows in plant-area and desc.
+		desc := sig.Signal
+		if sig.Desc != "" {
+			desc += ": " + sig.Desc
+		}
+		sh.Points = append(sh.Points, checkout.Point{ID: tag, Tag: tag, Device: device, Address: addr,
+			Equipment: equipOf(tag), Area: areaOf(tag), PlantArea: plantArea[strings.ToLower(sig.Equipment())],
+			Kind: kind, Method: method, Desc: desc, Expect: expect})
+	}
+	return on, skipped
+}
+
+// listExpect is what a pass looks like, as far as the row says: an
+// analog's range at low, mid and high, and a fail: nautilus does not
+// enforce (IO020), so the person checking it knows to test it in the
+// device's or card's own configuration.
+func listExpect(set *iobind.Set, i int) string {
+	sig := &set.File.Signals[i]
+	var parts []string
+	if r := sig.Range; r != nil && (set.Kind(i) == checkout.AI || set.Kind(i) == checkout.AO) {
+		unit := ""
+		if sig.Unit != "" {
+			unit = " " + sig.Unit
+		}
+		e := fmt.Sprintf("low %g, mid %g, high %g%s", r.Lo, (r.Lo+r.Hi)/2, r.Hi, unit)
+		raw := sig.Raw
+		if g := set.File.ChannelGroup(sig); raw == nil && g != nil {
+			raw = g.Raw
+		}
+		if raw != nil {
+			e += fmt.Sprintf(" (raw %g, %g, %g)", raw.Lo, (raw.Lo+raw.Hi)/2, raw.Hi)
+		}
+		parts = append(parts, e)
+	}
+	if sig.Fail != nil {
+		if v, _ := iobind.FailVerdict(set.FailCase(i)); v == iobind.Recorded {
+			e := fmt.Sprintf("on loss of I/O: %v, recorded, not enforced by nautilus", sig.Fail)
+			if where := sig.Allow["IO020"]; where != "" {
+				e += " (enforced: " + where + ")"
+			}
+			parts = append(parts, e)
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // checkoutVerify is naut checkout verify.
@@ -268,12 +399,48 @@ func checkoutVerify(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "naut checkout verify: FAILED:", err)
 			return 1
 		}
-		hit, err := findSealAudit(*auditPath, sha)
+		files, err := sealAuditFiles(*auditPath)
 		if err != nil {
 			fmt.Fprintln(stderr, "naut checkout verify: FAILED:", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "audit: matches the controller's audit entry %s (seq %d, %s, %s)\n", hit.ID, hit.Seq, hit.User, hit.TS)
+		// The seal's entry is looked for only among the entries the chain
+		// check walked (never a torn last line it set aside), and trusted
+		// only when that chain holds: an entry in a journal whose lines were
+		// edited, removed or tacked on proves nothing (#1258).
+		var hit *audit.Entry
+		chain, err := audit.VerifyCopy(files, func(e audit.Entry) {
+			if hit == nil && isSealEntry(e, sha) {
+				hit = &e
+			}
+		})
+		if err != nil {
+			fmt.Fprintln(stderr, "naut checkout verify: FAILED:", err)
+			return 1
+		}
+		if !chain.OK() {
+			fmt.Fprintf(stderr, "naut checkout verify: FAILED: the audit journal's own chain is broken at %v; this copy cannot anchor the seal (naut audit verify on the controller's journal says more)\n", chain.Break)
+			return 1
+		}
+		if chain.Entries == 0 {
+			fmt.Fprintln(stderr, "naut checkout verify: FAILED: the audit journal holds no complete entry")
+			return 1
+		}
+		if hit == nil {
+			fmt.Fprintln(stderr, "naut checkout verify: FAILED: the audit journal has no accepted checkout.seal entry for this record: it is another controller's journal, an older copy that ends before the seal, or the seal was never recorded there")
+			return 1
+		}
+		fmt.Fprintf(stdout, "audit: the seal's entry is in this copy of the journal: %s (seq %d, %s, %s)\n", hit.ID, hit.Seq, hit.User, hit.TS.UTC().Format(time.RFC3339))
+		if chain.Start == "" {
+			fmt.Fprintf(stdout, "audit: the copy's chain holds from the journal's first entry to seq %d, head %s\n", chain.HeadSeq, chain.Head)
+		} else {
+			fmt.Fprintf(stdout, "audit: the copy's chain holds from seq %d to seq %d, head %s\n", chain.FirstSeq, chain.HeadSeq, chain.Head)
+			fmt.Fprintf(stdout, "not checked: what came before seq %d: this copy starts there\n", chain.FirstSeq)
+		}
+		if chain.Torn {
+			fmt.Fprintln(stdout, "note: the copy ends in a partial line, which was not checked and not searched")
+		}
+		fmt.Fprintln(stdout, "not checked: that this copy is the controller's journal (anyone can write a chained file): compare the head above with an anchor kept elsewhere (naut audit verify --anchor postgres) or with the controller's own journal")
 	}
 	if *fp == "" {
 		fmt.Fprintln(stdout, "not checked: that this key is the controller's: compare the fingerprint with one you recorded from the controller (--fingerprint)")
@@ -292,48 +459,27 @@ func sealedPayloadSha(record []byte) (string, error) {
 	return checkout.PayloadSha256(sr.Payload), nil
 }
 
-// sealAuditHit is the audit entry that anchors a seal.
-type sealAuditHit struct {
-	ID   string `json:"id"`
-	Seq  uint64 `json:"seq"`
-	TS   string `json:"ts"`
-	User string `json:"user"`
+// sealAuditFiles is the journal files --audit names: a directory's
+// journal files (audit-YYYYMMDD[-N].jsonl), oldest first, or the one file.
+func sealAuditFiles(where string) ([]string, error) {
+	fi, err := os.Stat(where)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return []string{where}, nil
+	}
+	files, err := audit.JournalFiles(where)
+	if err == nil && len(files) == 0 {
+		err = fmt.Errorf("%s holds no audit journal files (audit-YYYYMMDD.jsonl): give the journal's directory, or one of its files", where)
+	}
+	return files, err
 }
 
-// findSealAudit reads an audit journal (a .jsonl file, or a directory of them)
-// for the accepted checkout.seal entry whose after.sealSha256 is sha.
-func findSealAudit(where, sha string) (sealAuditHit, error) {
-	var files []string
-	if fi, err := os.Stat(where); err != nil {
-		return sealAuditHit{}, err
-	} else if fi.IsDir() {
-		m, _ := filepath.Glob(filepath.Join(where, "*.jsonl"))
-		sort.Strings(m)
-		files = m
-	} else {
-		files = []string{where}
-	}
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			return sealAuditHit{}, err
-		}
-		for _, line := range bytes.Split(b, []byte("\n")) {
-			var e struct {
-				sealAuditHit
-				Action string `json:"action"`
-				Result string `json:"result"`
-				After  struct {
-					SealSha string `json:"sealSha256"`
-				} `json:"after"`
-			}
-			if len(line) == 0 || json.Unmarshal(line, &e) != nil {
-				continue
-			}
-			if e.Action == "checkout.seal" && e.Result == "ok" && e.After.SealSha == sha {
-				return e.sealAuditHit, nil
-			}
-		}
-	}
-	return sealAuditHit{}, errors.New("the audit journal has no accepted checkout.seal entry for this record: it is another controller's journal, an older copy that ends before the seal, or the seal was never recorded there")
+// isSealEntry reports whether e is the accepted checkout.seal entry whose
+// after.sealSha256 is sha.
+func isSealEntry(e audit.Entry, sha string) bool {
+	after, _ := e.After.(map[string]any)
+	got, _ := after["sealSha256"].(string)
+	return e.Action == "checkout.seal" && e.Result == audit.ResultOK && got == sha
 }

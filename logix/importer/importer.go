@@ -6,8 +6,9 @@
 // text becomes a nautilus rung; a TIMER tag driven by TON becomes a TON
 // instance with its preset from the tag's value; the one-shot and reset
 // idioms the writer emits fold back into the +Name / R := forms they came
-// from; an Add-On Instruction becomes a FUNCTION_BLOCK in lib/. What has
-// no nautilus form yet — a MOVE, an ADD, a CMP expression, a JSR — is NOT
+// from; an Add-On Instruction becomes a FUNCTION_BLOCK in lib/; the data
+// operations (MOVE, ADD, CMP, CPT, COP …) become assignments and
+// comparisons. What has no nautilus form yet — a JSR, a BSL — is NOT
 // guessed at: the rung is left out of the program, its text kept in a
 // comment where it stood, and the report says so. A program with a rung
 // left out is not deployable as it is, and the file's header says that
@@ -23,6 +24,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/joyautomation/nautilus/internal/tagfile"
 	"github.com/joyautomation/nautilus/lang/l5x"
@@ -83,6 +85,41 @@ type Project struct {
 	// with every rung carried; Rungs and Imported count rungs.
 	Routines, Complete int
 	Rungs, Imported    int
+	// RoutineResults is one entry per program routine, in import order:
+	// what an online edit of it may do (logix/deploy).
+	RoutineResults []RoutineResult
+}
+
+// RoutineResult is one Logix program routine's import. Complete means
+// every rung or element was carried, so writing the file back gives the
+// routine's logic: a ladder routine goes back rung by rung, any other
+// complete one as a whole routine, an incomplete one not at all.
+type RoutineResult struct {
+	Program, Routine string
+	// File is the nautilus file it became, "" for a dispatcher (a main
+	// routine of JSRs alone, which became the task order instead).
+	File string
+	// Language is "ld", "st" or "fbd".
+	Language string
+	Complete bool
+	// Reasons says why a routine is incomplete, one line per gap.
+	Reasons []string
+	// LatchReads counts an FBD routine's reads of a tag it writes earlier
+	// in the routine: Logix reads those at the routine's start, a nautilus
+	// simulation at the point of use.
+	LatchReads int
+	// LayoutMerged counts an FBD routine's wires the file draws on another
+	// element than Studio did and cannot keep: two ORefs of one tag are
+	// one coil, an IRef read by nothing has no box, a read whose place the
+	// import cannot find. (A second IRef of a tag, or a read drawn on the
+	// coil's wire, keeps its box in the file's @own-boxes block and is not
+	// counted.) The logic is the same, the drawing is not: writing the
+	// file back would give one element where Studio had two, so an online
+	// edit of an unedited routine must refuse when this is not 0. The
+	// report names each (reason "layout-merged").
+	LayoutMerged int
+	// kinds is Reasons by kind, naming nothing (the corpus check's).
+	kinds []string
 }
 
 // Import converts the export.
@@ -93,7 +130,7 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 	c := f.Controller
 	p := &Project{Files: map[string][]byte{}}
 	im := &importer{file: f, opts: opts, proj: p, aois: map[string]*l5x.AddOnInstruction{}, ctrl: map[string]*l5x.Tag{},
-		moved: map[string]bool{}, external: map[string]bool{},
+		moved: map[string]bool{}, external: map[string]bool{}, aoiDeclared: map[string]bool{},
 		msgs: map[*l5x.Tag]*msgInfo{}, chanByKey: map[string]string{}, msgExtras: map[string]msgExtra{},
 		extraOwner: map[string]*l5x.Tag{}, timerRun: timersRun(f)}
 	for _, a := range c.AOIs {
@@ -144,8 +181,10 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 		if task == nil {
 			p.note(prog.Name, -1, "unscheduled", "the program is in no task; imported with the default scan")
 		}
-		for _, pf := range im.importProgram(prog) {
-			tasks = append(tasks, manifestTask{progFile: pf, Task: task})
+		for _, pf := range im.importProgram(prog, task) {
+			if !pf.Unscheduled {
+				tasks = append(tasks, manifestTask{progFile: pf, Task: task})
+			}
 		}
 	}
 
@@ -160,6 +199,7 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 		byIdent[l5x.Ident(t.Name)] = t
 	}
 	kept := tags[:0]
+	var unstarted []string // alias inputs the logic reads (#1579)
 	for _, t := range tags {
 		k := strings.ToLower(t.Name)
 		if im.moved[k] && !im.external[k] {
@@ -179,6 +219,20 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 			// init: it would never be seeded (a typed input no driver
 			// delivers is not), so the first rung reading it would fault
 			// the scan "undefined tag" on every scan (#774).
+			if a := im.aois[strings.ToLower(src.DataType)]; a != nil && t.Type == l5x.Ident(a.Name) {
+				// The instance's configuration: what differs from the
+				// parameters' defaults, as the writer's init: reads it.
+				// A tag holds a block instance only as role: state.
+				t.Role = "state"
+				_, _, vals := aoiCarried(a, src.Value, im, false)
+				if len(vals) > 0 {
+					init := map[string]any{}
+					for k, v := range vals {
+						init[k] = v
+					}
+					t.Init = init
+				}
+			}
 			if t.Init == nil && strings.HasPrefix(t.Type, "ARRAY") {
 				var lost bool
 				t.Init, lost = arrayInit(src.Value, src.DataType)
@@ -186,11 +240,39 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 					p.note("", -1, "init", t.Name+": starts at zero in nautilus; the export's values for it ("+logixTypeOf(src)+") are not carried")
 				}
 			}
+			// A STRING's export value is SINTs. A byte above $7F cannot go
+			// through the tag file as it is (YAML is Unicode: it would come
+			// back as U+FFFD), so that tag starts empty and the note says
+			// so, rather than starting at other bytes than the export's.
+			if s, isStr := t.Init.(string); isStr && !utf8.ValidString(s) {
+				t.Init = ""
+				p.note("", -1, "init", t.Name+": starts empty in nautilus; the export's value has bytes above $7F, which a tag file cannot carry byte for byte")
+			}
 			// A structure starts at the export's values, member arrays
 			// included; one the export gives no values for still starts,
 			// at zero, so a read of it never faults "undefined tag".
 			if t.Init == nil && t.Type != "" && !strings.HasPrefix(t.Type, "ARRAY") && im.types[t.Type] {
 				t.Init = map[string]any{}
+			}
+			// An elementary input the export gives no value for starts at
+			// its type's zero, as the export's value would have started
+			// it (#1579). The runtime leaves an input no driver delivers
+			// unseeded, so that a missing local I/O driver faults loudly,
+			// and the imported project has no driver: without a start the
+			// first rung reading it faulted "undefined tag" on every
+			// scan, and a force on it was refused. Only the import does
+			// this, never the runtime. An output keeps #698's typed zero,
+			// held from the driver until written (an init: would push it
+			// on the first scan), and an alias stays unseeded: it is the
+			// physical point, and a start there would mask a missing I/O
+			// driver.
+			if t.Init == nil && t.Role == "input" && t.Alias == "" {
+				if z, ok := elementaryZero(t.Type); ok {
+					t.Init = z
+				}
+			}
+			if t.Init == nil && t.Role == "input" && t.Alias != "" && im.external[k] {
+				unstarted = append(unstarted, t.Name)
 			}
 			if why := im.notWritten(src, t); why != "" && !im.external[k] {
 				p.note("", -1, "tag", t.Name+" ("+logixTypeOf(src)+"): "+why)
@@ -212,7 +294,15 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 			role = "output"
 		}
 		tags = append(tags, tagfile.Tag{Name: n, Role: role, Alias: im.ioAliases[n], Desc: "I/O point " + im.ioAliases[n] + ", aliased by the import"})
+		if role == "input" {
+			unstarted = append(unstarted, n)
+		}
 	}
+	if note := unstartedNote(unstarted); note != "" {
+		p.note("", -1, "init", note)
+	}
+	im.unstarted = append([]string(nil), unstarted...)
+	sort.Strings(im.unstarted)
 	header := []string{
 		"Generated by `naut logix import` from the " + c.Name + " export.",
 		"Do not edit; re-run the import.",
@@ -220,7 +310,9 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 		"role: is output for a tag the imported logic writes, input for the",
 		"rest. desc: is the offline project's own tag documentation. alias:",
 		"is the Logix binding — an alias tag's target, or a rack point the",
-		"logic named directly, given a tag by the import.",
+		"logic named directly, given a tag by the import. init: is the",
+		"export's value; an input the export gives none starts at its type's",
+		"zero (no driver delivers it here), an alias never does.",
 	}
 	raw, err := tagfile.Render(header, tags)
 	if err != nil {
@@ -293,8 +385,16 @@ func (im *importer) tagType(t *l5x.Tag, init any) string {
 			return ""
 		}
 	}
-	if im.aois[strings.ToLower(dtype)] != nil {
-		return "" // a block instance, never a tag
+	if a := im.aois[strings.ToLower(dtype)]; a != nil {
+		// A controller-scoped Add-On Instruction instance no program
+		// declares: a global instance. The tag file types it, and its
+		// init: (importTags) gives its configuration. One a program
+		// declares (a rung calls it) stays as it was: the program's
+		// declaration is the instance.
+		if t.Dimensions != "" || t.AliasFor != "" || im.aoiDeclared[strings.ToLower(t.Name)] {
+			return ""
+		}
+		return l5x.Ident(a.Name)
 	}
 	typ, ok := im.typeText(dtype, dims)
 	if !ok {
@@ -357,6 +457,39 @@ func elemValue(e any, dtype string) (any, bool) {
 		if x, ok := e.(int64); ok {
 			return x, true
 		}
+	}
+	return nil, false
+}
+
+// unstartedNote says which alias inputs the logic reads have no start,
+// or "" for none: an alias is the physical point, so it gets no init:
+// (#1579), and until an I/O driver delivers it a read faults the scan.
+// One note for all of them, the first few by name.
+func unstartedNote(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	const shown = 5
+	list := strings.Join(names[:min(len(names), shown)], ", ")
+	if len(names) > shown {
+		list += fmt.Sprintf(" and %d more", len(names)-shown)
+	}
+	return fmt.Sprintf("%d alias input(s) the logic reads have no start value (%s): an alias is the I/O point, so `naut run` faults \"undefined tag\" reading one until an I/O driver delivers it", len(names), list)
+}
+
+// elementaryZero is the init: that starts a tag of an elementary type at
+// its zero, in the kind l5x.Tags gives the export's own values: false
+// for a BOOL, 0.0 for a REAL or LREAL, 0 for an integer. ok is false for
+// any other type (a structure, an array, an untyped tag).
+func elementaryZero(typ string) (z any, ok bool) {
+	switch up := strings.ToUpper(typ); {
+	case up == "BOOL":
+		return false, true
+	case up == "REAL" || up == "LREAL":
+		return 0.0, true
+	case elementary[up]:
+		return int64(0), true
 	}
 	return nil, false
 }
@@ -457,6 +590,10 @@ func (p *Project) Reasons() []string {
 }
 
 type importer struct {
+	// unstarted: the alias inputs the logic reads, for the manifest's driver stub (#1754).
+	unstarted []string
+	// texts caches each routine's lower-cased logic text (textOf).
+	texts map[*l5x.Routine]string
 	// realNoted: the REAL-to-integer store note is given (once).
 	realNoted bool
 	// timerRun names every timer a TON, TOF or RTO runs anywhere in the
@@ -467,11 +604,16 @@ type importer struct {
 	opts     Options
 	proj     *Project
 	aois     map[string]*l5x.AddOnInstruction
+	snaps    map[*l5x.AddOnInstruction]map[string]bool // snapshotOutputs, by AOI
 	ctrl     map[string]*l5x.Tag
 	types    map[string]bool
 	// written collects controller tags the imported logic drives, for
 	// the tag file's roles.
 	written map[string]bool
+	// aoiDeclared are the controller-scoped Add-On Instruction instances
+	// some program declares (a rung calls it, or reads its members): the
+	// program owns the instance, so the tag file does not type it too.
+	aoiDeclared map[string]bool
 	// moved are controller tags declared as block instances in a program
 	// (program-scoped in nautilus); external are controller tags some
 	// program declares VAR_EXTERNAL. A moved tag nothing names as a tag
@@ -554,6 +696,7 @@ func (im *importer) manifest(tasks []manifestTask) []byte {
 		b.WriteString("\n")
 	}
 	b.WriteString("tag-files: [tags/logix.yaml]\n")
+	b.WriteString(driverStub(im.unstarted))
 	if len(im.channels) > 0 {
 		// The peers the export's MSG instructions reach: what each READ
 		// and WRITE block's ID names (msg.go).
@@ -670,4 +813,26 @@ func (im *importer) fileName(base, ext string) string {
 	}
 	im.used[strings.ToLower(name)] = true
 	return name
+}
+
+// driverStub is the commented driver: block the manifest carries when the
+// logic reads alias inputs (#1754): the points an I/O driver must deliver,
+// since an alias gets no start value and `naut check` warns until one does.
+// Empty when there are none. It is all comment: the project's behaviour is
+// the import's, the stub only says where the driver goes.
+func driverStub(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("# The logic reads these alias points, which are the physical I/O and have no\n")
+	b.WriteString("# start value here. Until an I/O driver delivers them `naut run` faults\n")
+	b.WriteString("# \"undefined tag\" reading one, and `naut check` warns. Add the driver for\n")
+	b.WriteString("# the controller's I/O (or a simulated one for a first run) under driver:\n")
+	b.WriteString("# or drivers:, delivering:\n")
+	for _, n := range names {
+		fmt.Fprintf(&b, "#   %s\n", n)
+	}
+	b.WriteString("# driver:\n#   type: <your I/O driver>\n")
+	return b.String()
 }

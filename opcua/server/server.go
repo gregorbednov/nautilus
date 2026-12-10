@@ -48,6 +48,7 @@ import (
 	"github.com/joyautomation/nautilus/internal/writable"
 	nio "github.com/joyautomation/nautilus/io"
 	"github.com/joyautomation/nautilus/lang/ir"
+	"github.com/joyautomation/nautilus/opcua/internal/uasc"
 	opcserver "github.com/joyautomation/nautilus/opcua/internal/uaserver"
 	"github.com/joyautomation/nautilus/runtime"
 )
@@ -365,7 +366,9 @@ func (s *Server) startOn(ctx context.Context, port int) error {
 	// A map's namespaces take the indices the device uses, ahead of ours.
 	if m := s.opts.Mapped; m != nil {
 		for _, uri := range m.Namespaces {
-			srv.AddNamespace(&mappedSpace{uri: uri, ns: ns})
+			ms := &mappedSpace{uri: uri, ns: ns}
+			ns.mappedIDs = append(ns.mappedIDs, ms)
+			srv.AddNamespace(ms)
 		}
 	}
 	srv.AddNamespace(ns)
@@ -786,6 +789,24 @@ func (s *Server) sweep(ctx context.Context, done chan struct{}) {
 	lastQual := map[string]nio.Quality{} // each monitored root's quality as last seen
 	liveRoots := map[string]struct{}{}   // the roots monitored this tick, to prune lastQual
 	requal := map[string]struct{}{}      // roots whose quality moved this tick
+	// Whether each subscription's owner may read, judged again every tick
+	// (a user removed, a certificate revoked, a role changed stops the
+	// delivery at the next sweep): the owner once per subscription per
+	// tick, its secure channel (the client certificate, read against
+	// trusted/) once per channel per tick.
+	readOf := map[*opcserver.Subscription]bool{}
+	chanOf := map[*uasc.SecureChannel]client{}
+	reads := func(item *opcserver.MonitoredItem) bool {
+		if s.w == nil || s.w.id == nil {
+			return true
+		}
+		ok, seen := readOf[item.Sub]
+		if !seen {
+			ok = s.subscriberMayRead(item.Sub, chanOf)
+			readOf[item.Sub] = ok
+		}
+		return ok
+	}
 	t := time.NewTicker(s.opts.Sweep)
 	defer t.Stop()
 	for {
@@ -808,6 +829,8 @@ func (s *Server) sweep(ctx context.Context, done chan struct{}) {
 		clear(liveItems)
 		clear(liveRoots)
 		clear(requal)
+		clear(readOf)
+		clear(chanOf)
 		mons := s.monitored()
 		// A quality change writes nothing to the store, so no generation
 		// moves with it; the default DataChangeFilter trigger is
@@ -816,19 +839,27 @@ func (s *Server) sweep(ctx context.Context, done chan struct{}) {
 		// one seen last tick. Quality reports only what is not Good, so a
 		// healthy plant costs one empty map here.
 		clear(qual)
+		var refused []string
 		if len(mons) > 0 {
 			for name, q := range s.rt.Quality() {
 				qual[ir.NameKey(name)] = q
 			}
-		}
-		for _, mon := range mons {
-			root, _ := ir.SplitAddress(s.ns.addrOf(mon.nid))
-			rk := ir.NameKey(root)
-			liveRoots[rk] = struct{}{}
-			if prev, seen := lastQual[rk]; seen && prev != qual[rk] {
-				requal[rk] = struct{}{}
+			if s.rt.RefusedRevision() != 0 {
+				refused = s.rt.RefusedMembers()
 			}
-			lastQual[rk] = qual[rk]
+		}
+		// Keyed by the monitored ADDRESS, not its root: a member the
+		// controller refuses has its own quality (#1629), and a change
+		// of it is the member item's to report.
+		for _, mon := range mons {
+			addr := s.ns.addrOf(mon.nid)
+			ak := ir.NameKey(addr)
+			liveRoots[ak] = struct{}{}
+			q := qualityAt(qual, refused, addr)
+			if prev, seen := lastQual[ak]; seen && prev != q {
+				requal[ak] = struct{}{}
+			}
+			lastQual[ak] = q
 		}
 		for k := range lastQual {
 			if _, ok := liveRoots[k]; !ok {
@@ -840,19 +871,19 @@ func (s *Server) sweep(ctx context.Context, done chan struct{}) {
 			owed := false // an item new under monitoring, back to Reporting or asked to resend is owed the current value
 			for _, w := range mon.items {
 				liveItems[w.item] = struct{}{}
-				if st := items[w.item]; w.watching() && (st == nil || st.mode != w.mode || st.resend != w.resend || st.req != w.req) {
-					owed = true
+				if st := items[w.item]; w.watching() && (st == nil || st.mode != w.mode || st.resend != w.resend || st.req != w.req || st.denied == reads(w.item)) {
+					owed = true // (a read lost or regained since the item was last told is owed too)
 				}
 			}
 			root, _ := ir.SplitAddress(s.ns.addrOf(mon.nid))
 			rk := ir.NameKey(root)
 			_, moved := changed[rk]
-			_, requalified := requal[rk]
+			_, requalified := requal[ir.NameKey(s.ns.addrOf(mon.nid))]
 			_, retry := pending[mon.key]
 			if !moved && !requalified && !retry && !owed {
 				continue
 			}
-			if s.notify(mon, last, retry, items, now) {
+			if s.notify(mon, last, retry, items, now, reads) {
 				delete(pending, mon.key)
 			} else {
 				pending[mon.key] = struct{}{}
@@ -958,6 +989,7 @@ type itemState struct {
 	req    *ua.MonitoredItemCreateRequest // the interval is req's
 	resend uint32
 	last   reading // what the item was last told, for one with an IndexRange
+	denied bool    // the item was told Bad_UserAccessDenied and nothing since (#1131)
 }
 
 // notify reads the node once and offers the reading to every item watching
@@ -971,7 +1003,7 @@ type itemState struct {
 // elsewhere in the array is nothing to it. It reports false when any item
 // is still owed a value — a full channel, or an interval not yet up — so
 // the caller comes back to this node next tick.
-func (s *Server) notify(mon monitoredNode, last map[string]reading, retry bool, items map[*opcserver.MonitoredItem]*itemState, now time.Time) bool {
+func (s *Server) notify(mon monitoredNode, last map[string]reading, retry bool, items map[*opcserver.MonitoredItem]*itemState, now time.Time, reads func(*opcserver.MonitoredItem) bool) bool {
 	dv, cur, ok := s.current(mon)
 	if !ok {
 		return true
@@ -1009,6 +1041,30 @@ func (s *Server) notify(mon monitoredNode, last map[string]reading, retry bool, 
 			// Owed the current value, changed or not (a transfer with
 			// sendInitialValues, ResendData, a new client handle).
 			st.dirty, resumed, st.resend = true, true, w.resend
+		}
+		if !reads(item) {
+			// The auth: block gives the owner no read now (#1131): an item
+			// that reports is told so once, then nothing, until the read is
+			// back. (The mode, request and resend marks above are kept
+			// current, so a resend or a Modify of a denied item is not owed
+			// again every tick.)
+			if !st.denied {
+				if st.mode != ua.MonitoringModeReporting {
+					st.denied = true // nothing is sent to it anyway
+				} else {
+					n := &ua.MonitoredItemNotification{ClientHandle: w.req.RequestedParameters.ClientHandle, Value: status(ua.StatusBadUserAccessDenied)}
+					select {
+					case item.Sub.NotifyChannel <- n:
+						st.denied, st.dirty = true, false
+					default:
+						done = false
+					}
+				}
+			}
+			continue
+		}
+		if st.denied {
+			st.denied, st.dirty, resumed = false, true, true // read is back: owed the current value
 		}
 		if !st.dirty || st.mode != ua.MonitoringModeReporting {
 			continue
@@ -1098,4 +1154,38 @@ func freePort(host string) (int, error) {
 	}
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// subscriberMayRead reports whether the session that owns sub may read, as
+// the auth: block stands now: the sweep has no request, so it asks the
+// subscription for its owner and the owner's channel. chans holds this
+// tick's judgement of each channel (its certificate checked against
+// trusted/), so a channel is judged once per tick, not per subscription.
+func (s *Server) subscriberMayRead(sub *opcserver.Subscription, chans map[*uasc.SecureChannel]client) bool {
+	sess, sc := sub.Owner()
+	if sess == nil {
+		return false
+	}
+	c, seen := chans[sc]
+	if !seen {
+		c = s.w.channel(sc)
+		if sc != nil {
+			chans[sc] = c
+		}
+	}
+	ident, cred := sess.Identity()
+	return s.w.mayRead(s.w.standing(c, sess.ID, ident, cred))
+}
+
+// qualityAt is the quality of a monitored address: its root's in qual
+// (NameKey'd, as the runtime reports it), or Bad when a refused member
+// covers it (#1629) — the same rule a read applies (memberQuality).
+func qualityAt(qual map[string]nio.Quality, refused []string, addr string) nio.Quality {
+	root, _ := ir.SplitAddress(addr)
+	if addr != root {
+		if _, ok := runtime.CoveringRefusal(refused, addr); ok {
+			return nio.Bad
+		}
+	}
+	return qual[ir.NameKey(root)]
 }

@@ -162,6 +162,9 @@ func (t *Tags) substituteLocked(addr string, v any, e subEntry) (Substitution, *
 	if tv.v.Kind == ir.TypeFB {
 		return Substitution{}, nil, fmt.Errorf("tag %s is a function-block instance: it has no value to substitute", root)
 	}
+	if tv.computed {
+		return Substitution{}, nil, fmt.Errorf("tag %s is computed by the runtime, the AND of its instance's connection companions: substitute a connection's companion instead", root)
+	}
 	ss := t.subs[root]
 	base := t.liveLocked(root, tv)
 	rootT := t.types[ir.NameKey(root)]
@@ -261,7 +264,7 @@ func (t *Tags) liveLocked(root string, tv *tagVal) ir.Value {
 	if tv.forced {
 		return t.forces[root].actual
 	}
-	return tv.v
+	return tv.value()
 }
 
 // reportLocked is an entry as the API reports it, with its live value.
@@ -379,8 +382,8 @@ func (r *Runtime) substitute(addr string, req SubstituteRequest) (Substitution, 
 	if _, _, whole := r.tags.lookupName(addr); whole {
 		root = addr
 	}
-	if !r.isInput(root) {
-		return Substitution{}, nil, fmt.Errorf("substitute %s: only a driver-bound input can be substituted", addr)
+	if !r.substitutableAt(addr, root) {
+		return Substitution{}, nil, fmt.Errorf("substitute %s: only a driver-bound input, or a member an instance reads from a device, can be substituted", addr)
 	}
 	if !r.substitutable(root) {
 		return Substitution{}, nil, fmt.Errorf("substitute %s: %s is not substitutable (no substitutes: rule names it), so it has no %s flag for the logic to interlock on", addr, root, SubstitutedSuffix)
@@ -414,7 +417,12 @@ func (r *Runtime) substitute(addr string, req SubstituteRequest) (Substitution, 
 	var replaced *subEntry
 	var err error
 	if req.ID == 0 {
-		err = r.tags.switchingLocked() // under the store's lock, as BeginSwitch sets it (Fable S5)
+		// A start before this leadership's takeover (a lease lost and
+		// regained between two scans leaves fresh set) would be replaced
+		// by the table the takeover loads (#1788).
+		if err = r.tags.notTakenOverLocked(); err == nil {
+			err = r.tags.switchingLocked() // under the store's lock, as BeginSwitch sets it (Fable S5)
+		}
 	}
 	if err == nil {
 		s, replaced, err = r.tags.substituteLocked(addr, req.Value, e)
@@ -451,9 +459,9 @@ func (r *Runtime) Restore(id uint64, by string) (Substitution, bool) {
 	r.subMu.Lock()
 	defer r.subMu.Unlock()
 	r.tags.mu.Lock()
-	if r.tags.switchingLocked() != nil {
+	if r.tags.switchingLocked() != nil || r.tags.notTakenOverLocked() != nil {
 		r.tags.mu.Unlock()
-		return Substitution{}, false // a planned switchover is under way (ErrSwitching)
+		return Substitution{}, false // a planned switchover (ErrSwitching), or the takeover still to run (#1788)
 	}
 	s, ok := r.tags.unsubstituteLocked(id)
 	r.tags.mu.Unlock()

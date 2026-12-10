@@ -27,8 +27,25 @@ Usage:
                                  copy a profile (and its simulator) into the
                                  project's profiles/ folder: the project's pinned
                                  copy, which devices: rows refer to
-  naut devices render [dir]      print what nautilus.yaml's devices: derive at load:
-                                 the struct types, the tags, the driver bindings
+  naut devices update [profile] [project-dir] [--from dir] [--yes] [--discard-edits]
+                                 compare the project's vendored profiles with their
+                                 source (the built-in library, or --from): what the
+                                 project would derive differently, a hand-edited
+                                 copy, a shared simulator. --yes replaces the copies
+                                 that differ, but never a hand-edited one unless
+                                 --discard-edits too, and not while the project's
+                                 check would fail with the new copy
+  naut devices render [-wiring] [dir]
+                                 print what nautilus.yaml's devices: derive at load:
+                                 the struct types, the tags, the driver bindings.
+                                 With device-commands: members, or -wiring, the
+                                 types and the struct wiring (YAML to paste into
+                                 nautilus.yaml to leave the profile) instead
+  naut devices migrate [-dry-run] [dir]
+                                 switch the rows from command tags (PUMP_ControlWord)
+                                 to Cmd members (PUMP.Cmd.ControlWord): sets
+                                 device-commands: members and rewrites every use, by
+                                 token; refuses a dirty git tree; -dry-run shows it
   naut devices up [dir]          start every virtual device (below) on its wire
                                  face and run the simulators and process model
                                  until ctrl-c
@@ -37,6 +54,10 @@ Usage:
   naut devices profiles          list the built-in device profiles
   naut devices show <profile>    print a profile's points (a built-in id, or a
                                  path to a project's own .yaml)
+  naut devices lint <profile>    check a profile you wrote: addresses that overlap,
+                                 citations that name no page, documents nothing
+                                 cites, unverified rows, a simulator that does not
+                                 compile. Exits 1 on an error; warnings do not fail
 
 A project declares its devices in nautilus.yaml:
 
@@ -84,8 +105,14 @@ func runDevices(args []string) int {
 		return runDevicesCheck(args[1:])
 	case "profiles":
 		return runDevicesProfiles(args[1:], os.Stdout)
+	case "update":
+		return runDevicesUpdate(args[1:], os.Stdout)
 	case "show":
 		return runDevicesShow(args[1:], os.Stdout)
+	case "lint":
+		return runDevicesLint(args[1:], os.Stdout)
+	case "migrate":
+		return runDevicesMigrate(args[1:], os.Stdout)
 	case "help", "-h", "--help":
 		fmt.Print(devicesUsage)
 		return 0

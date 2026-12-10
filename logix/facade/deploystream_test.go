@@ -5,13 +5,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/joyautomation/nautilus/logix/deploy"
+	"github.com/joyautomation/nautilus/server"
 )
 
 // postDeploy sends POST /api/logix/deploy and returns the status and every
@@ -87,25 +90,29 @@ func TestDeployStreamOnlineEdit(t *testing.T) {
 	}
 }
 
-// A download stops the controller: refused without "yes", refused where
-// the server has no download, and otherwise run with the Program-mode
-// choice the editor sent.
+// A download stops the controller: refused without the plan and the typed
+// name (an older extension's "yes" included), refused where the server has
+// no download, and otherwise run with the choices the editor sent.
 func TestDeployStreamDownload(t *testing.T) {
 	var calls int
 	var gotMode, gotReset bool
+	var gotConfirm, gotPlan, gotCaller, gotFrom string
 	plane := &ProgramPlane{
 		Source: ladderA, CommPath: `AB_ETH-1\10.0.0.5\Backplane\0`,
 		Deploy: func(context.Context, string, func(string)) (*deploy.Report, error) {
 			t.Error("a download ran the online-edit path")
 			return &deploy.Report{}, nil
 		},
+		Plan: testPlan,
 		Download: func(_ context.Context, src string, o DownloadOptions, progress func(string)) (*deploy.Report, error) {
 			calls++
 			gotMode, gotReset = o.ProgramMode, o.ResetValues
+			gotConfirm, gotPlan = o.Confirm, o.Plan
+			gotCaller, gotFrom = o.Caller, o.From
 			progress("imported and built")
 			rep := &deploy.Report{Applied: deploy.Download, Verified: true, ModeBefore: "Run", ModeAfter: "Program"}
 			if !o.ResetValues {
-				rep.Values = &deploy.ValuePlan{Kept: []string{"HiLevelSP", "SpareSP"}, Reset: []string{"Spare2: DINT → REAL"}}
+				rep.Values = &deploy.ValuePlan{Kept: []string{"HiLevelSP", "SpareSP"}, Reset: []string{"Spare2: DINT → REAL"}, Fresh: []string{"dly: parameters kept, locals start at the new definition"}}
 			}
 			return rep, nil
 		},
@@ -115,14 +122,27 @@ func TestDeployStreamDownload(t *testing.T) {
 		t.Fatal("canDownload is false with a Download configured")
 	}
 
-	code, lines := postDeploy(t, url, map[string]any{"mode": "download", "source": ladderB})
-	if code != 400 || !strings.Contains(lines[0]["error"].(string), "STOPS the controller") || calls != 0 {
-		t.Fatalf("no yes: %d %v (calls %d)", code, lines, calls)
+	// An older extension's yes, and a body without the plan or the name:
+	// refused before the stream, saying to update the extension.
+	for _, body := range []map[string]any{
+		{"mode": "download", "source": ladderB, "yes": true, "programMode": true},
+		{"mode": "download", "source": ladderB, "confirm": "DemoLine"},
+		{"mode": "download", "source": ladderB, "plan": "0123456789abcdef", "confirm": "  "},
+	} {
+		code, lines := postDeploy(t, url, body)
+		if code != 400 || !strings.Contains(lines[0]["error"].(string), "Update the Nautilus extension: downloads now need a typed confirm") || calls != 0 {
+			t.Fatalf("%v: %d %v (calls %d)", body, code, lines, calls)
+		}
 	}
 
-	code, lines = postDeploy(t, url, map[string]any{"mode": "download", "source": ladderB, "yes": true, "programMode": true})
-	if code != 200 || calls != 1 || !gotMode {
+	code, lines := postDeploy(t, url, map[string]any{"mode": "download", "source": ladderB, "confirm": "DemoLine", "plan": "0123456789abcdef", "programMode": true})
+	if code != 200 || calls != 1 || !gotMode || gotConfirm != "DemoLine" || gotPlan != "0123456789abcdef" {
 		t.Fatalf("download: %d %v (calls %d, programMode %v)", code, lines, calls, gotMode)
+	}
+	// Who asked, for the download's audit entry (#1795): the server's
+	// principal (no credential: anonymous) and the remote address.
+	if gotCaller != "anonymous" || !strings.HasPrefix(gotFrom, "127.0.0.1:") {
+		t.Errorf("caller %q from %q, want anonymous from 127.0.0.1", gotCaller, gotFrom)
 	}
 	if p := events(lines, "progress"); len(p) < 2 || !strings.Contains(p[0]["message"].(string), "download to AB_ETH-1\\10.0.0.5") {
 		t.Errorf("progress = %v", p)
@@ -131,19 +151,19 @@ func TestDeployStreamDownload(t *testing.T) {
 	if len(done) != 1 || done[0]["applied"] != "download" || done[0]["mode"] != "Program" || done[0]["modeBefore"] != "Run" {
 		t.Fatalf("done = %v", lines)
 	}
-	if done[0]["valuesKept"] != float64(2) || fmt.Sprint(done[0]["resets"]) != "[Spare2: DINT → REAL]" || gotReset {
+	if done[0]["valuesKept"] != float64(2) || fmt.Sprint(done[0]["resets"]) != "[Spare2: DINT → REAL dly: parameters kept, locals start at the new definition]" || gotReset {
 		t.Errorf("values: done = %v, resetValues %v", done[0], gotReset)
 	}
 	if getProgram(t, url)["source"] != ladderB {
 		t.Error("a download did not become the served source")
 	}
-	_, lines = postDeploy(t, url, map[string]any{"mode": "download", "source": ladderA, "yes": true, "resetValues": true})
+	_, lines = postDeploy(t, url, map[string]any{"mode": "download", "source": ladderA, "confirm": "DemoLine", "plan": "0123456789abcdef", "resetValues": true})
 	if done := events(lines, "done"); !gotReset || len(done) != 1 || done[0]["valuesKept"] != float64(-1) {
 		t.Errorf("resetValues: %v (passed %v)", lines, gotReset)
 	}
 
 	noDL := startPlaneWith(t, &ProgramPlane{Source: ladderA, Deploy: plane.Deploy})
-	if code, lines := postDeploy(t, noDL, map[string]any{"mode": "download", "source": ladderB, "yes": true}); code != 501 {
+	if code, lines := postDeploy(t, noDL, map[string]any{"mode": "download", "source": ladderB, "confirm": "DemoLine", "plan": "0123456789abcdef"}); code != 501 {
 		t.Errorf("no Download configured: %d %v", code, lines)
 	}
 }
@@ -272,6 +292,7 @@ func TestDeployStreamReportsADownloadBeforeItsWarmUp(t *testing.T) {
 			progress("edit while the session warms")
 			return &deploy.Report{Applied: deploy.Online, Verified: true}, nil
 		},
+		Plan: testPlan,
 		Download: func(_ context.Context, _ string, _ DownloadOptions, progress func(string)) (*deploy.Report, error) {
 			progress("verified")
 			return &deploy.Report{Applied: deploy.Download, Verified: true, ModeAfter: "Program"}, nil
@@ -282,7 +303,7 @@ func TestDeployStreamReportsADownloadBeforeItsWarmUp(t *testing.T) {
 			progress("session open and online")
 		},
 	})
-	s := openDeploy(t, url, map[string]any{"mode": "download", "source": ladderB, "yes": true, "programMode": true})
+	s := openDeploy(t, url, map[string]any{"mode": "download", "source": ladderB, "confirm": "DemoLine", "plan": "0123456789abcdef", "programMode": true})
 	var done map[string]any
 	for done == nil {
 		l := s.next()
@@ -326,6 +347,7 @@ func TestDeployStreamWarmsOnlyAfterADownload(t *testing.T) {
 		Deploy: func(context.Context, string, func(string)) (*deploy.Report, error) {
 			return &deploy.Report{Applied: deploy.Online, Verified: true}, nil
 		},
+		Plan: testPlan,
 		Download: func(context.Context, string, DownloadOptions, func(string)) (*deploy.Report, error) {
 			return &deploy.Report{}, &deploy.VerifyError{Diffs: []string{"rung 0"}}
 		},
@@ -333,7 +355,7 @@ func TestDeployStreamWarmsOnlyAfterADownload(t *testing.T) {
 	}
 	url := startPlaneWith(t, plane)
 	postDeploy(t, url, map[string]any{"mode": "online", "source": ladderB})
-	postDeploy(t, url, map[string]any{"mode": "download", "source": ladderB, "yes": true}) // failed
+	postDeploy(t, url, map[string]any{"mode": "download", "source": ladderB, "confirm": "DemoLine", "plan": "0123456789abcdef"}) // failed
 	if warms != 0 {
 		t.Errorf("warmed %d time(s) without a download that went through", warms)
 	}
@@ -391,10 +413,11 @@ func TestDeployStreamStartStateRefusal(t *testing.T) {
 	raw := fmt.Errorf("download: %w\n  status [Download]: Preparing the download", fmt.Errorf("logixd: operation_failed (OperationFailedException): RxE_INVALID_START_STATE - Invalid start state.  Internal error."))
 	url := startPlaneWith(t, &ProgramPlane{Source: ladderA,
 		Deploy: func(context.Context, string, func(string)) (*deploy.Report, error) { return &deploy.Report{}, nil },
+		Plan:   testPlan,
 		Download: func(context.Context, string, DownloadOptions, func(string)) (*deploy.Report, error) {
 			return &deploy.Report{}, &deploy.StartStateError{Mode: "Run", Raw: raw}
 		}})
-	_, lines := postDeploy(t, url, map[string]any{"mode": "download", "source": ladderB, "yes": true})
+	_, lines := postDeploy(t, url, map[string]any{"mode": "download", "source": ladderB, "confirm": "DemoLine", "plan": "0123456789abcdef"})
 	errs := events(lines, "error")
 	if len(errs) != 1 {
 		t.Fatalf("lines = %v", lines)
@@ -403,7 +426,7 @@ func TestDeployStreamStartStateRefusal(t *testing.T) {
 	if e["status"] != float64(409) || e["needsProgramMode"] != true {
 		t.Errorf("error = %v", e)
 	}
-	if msg := e["error"].(string); !strings.Contains(msg, "in Run mode") || !strings.Contains(msg, "Switch to Program Mode and Download") || strings.Contains(msg, "RxE_") {
+	if msg := e["error"].(string); !strings.Contains(msg, "in Run mode") || !strings.Contains(msg, "Show a New Plan…") || strings.Contains(msg, "RxE_") {
 		t.Errorf("message = %q", msg)
 	}
 	if d, _ := e["detail"].(string); !strings.Contains(d, "RxE_INVALID_START_STATE") || !strings.Contains(d, "Preparing the download") {
@@ -411,5 +434,264 @@ func TestDeployStreamStartStateRefusal(t *testing.T) {
 	}
 	if code, msg := deployError(&deploy.NeedsDownloadError{}); code != 422 || strings.Contains(msg, "Program Mode") {
 		t.Errorf("other refusals changed: %d %q", code, msg)
+	}
+}
+
+// An FBD program's online edit that needs a download sends the user to
+// one, as a ladder program's does: FBD has a download (fbddownload.go).
+// An FBD refusal a download would not clear does not.
+func TestDeployErrorFBDNeedsDownloadOffersADownload(t *testing.T) {
+	code, msg := deployError(&deploy.NeedsDownloadError{FBD: true, RoutineMissing: true})
+	if code != 422 || !strings.Contains(msg, "Download Project to Logix Controller") || strings.Contains(msg, "not in the Logix subset") {
+		t.Errorf("FBD: %d %q", code, msg)
+	}
+	if code, msg := deployError(&deploy.FBDRefusedError{Reasons: []string{"x"}}); code != 422 || strings.Contains(msg, "download") {
+		t.Errorf("FBD refusal: %d %q", code, msg)
+	}
+}
+
+// testPlan is a build's plan for a test plane.
+func testPlan(_ context.Context, _ string, o DownloadOptions, progress func(string)) (*deploy.Report, error) {
+	progress("imported and built")
+	return &deploy.Report{Applied: deploy.BuildOnly, Plan: &deploy.DownloadPlan{
+		CommPath: `AB_ETH-1\10.0.0.5\Backplane\0`, Controller: "DemoLine", ProjectController: "DemoLine", Mode: "Run",
+		Processor: "1756-L85E", ProjectProcessor: "1756-L85E", ResetValues: o.ResetValues,
+		Modules: []string{"Out1 (1756-OB16E, slot 1)"}, Token: "0123456789abcdef",
+	}}, nil
+}
+
+// The plan step: the build's plan in words, its token and what to type;
+// nothing is downloaded and the served source does not change.
+func TestDeployStreamPlan(t *testing.T) {
+	downloads := 0
+	url := startPlaneWith(t, &ProgramPlane{Source: ladderA, Controller: "DemoLine",
+		Deploy: func(context.Context, string, func(string)) (*deploy.Report, error) {
+			t.Error("a plan ran the online edit")
+			return &deploy.Report{}, nil
+		},
+		Plan: testPlan,
+		Download: func(context.Context, string, DownloadOptions, func(string)) (*deploy.Report, error) {
+			downloads++
+			return &deploy.Report{}, nil
+		},
+	})
+	info := getProgram(t, url)
+	if info["canPlan"] != true || info["canDownload"] != true {
+		t.Fatalf("info = %v", info)
+	}
+	code, lines := postDeploy(t, url, map[string]any{"mode": "plan", "source": ladderB, "programMode": true})
+	done := events(lines, "done")
+	if code != 200 || len(done) != 1 || done[0]["applied"] != "plan" || done[0]["confirm"] != "DemoLine" || downloads != 0 {
+		t.Fatalf("%d %v (downloads %d)", code, lines, downloads)
+	}
+	plan, _ := done[0]["plan"].(map[string]any)
+	if plan["token"] != "0123456789abcdef" || plan["mode"] != "Run" {
+		t.Errorf("plan = %v", plan)
+	}
+	text := fmt.Sprint(done[0]["lines"])
+	for _, want := range []string{"THE CONTROLLER STOPS", "Out1 (1756-OB16E, slot 1)", "plan 0123456789abcdef"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("lines lack %q: %s", want, text)
+		}
+	}
+	if getProgram(t, url)["source"] != ladderA {
+		t.Error("a plan changed the served source")
+	}
+	// No Plan configured: no download either (a download needs its plan).
+	noPlan := startPlaneWith(t, &ProgramPlane{Source: ladderA,
+		Download: func(context.Context, string, DownloadOptions, func(string)) (*deploy.Report, error) {
+			return &deploy.Report{}, nil
+		}})
+	if info := getProgram(t, noPlan); info["canDownload"] != false {
+		t.Errorf("canDownload without a Plan: %v", info)
+	}
+	if code, _ := postDeploy(t, noPlan, map[string]any{"mode": "plan", "source": ladderB}); code != 501 {
+		t.Errorf("plan with no Plan: %d", code)
+	}
+}
+
+// Back to Run: only right after a verified download that found the
+// controller running, once; never after an online edit, a download from
+// Program mode, or a failed one.
+func TestRunAfterAVerifiedDownload(t *testing.T) {
+	runs := 0
+	var gotWho Requester
+	modeBefore, verified := "Run", true
+	var inDoubt bool
+	plane := &ProgramPlane{Source: ladderA,
+		Deploy: func(context.Context, string, func(string)) (*deploy.Report, error) {
+			return &deploy.Report{Applied: deploy.Online, Verified: true, ModeBefore: "Run", ModeAfter: "Run"}, nil
+		},
+		Plan: testPlan,
+		Download: func(context.Context, string, DownloadOptions, func(string)) (*deploy.Report, error) {
+			rep := &deploy.Report{Applied: deploy.Download, Verified: verified, ModeBefore: modeBefore, ModeAfter: "Program"}
+			if inDoubt {
+				// What deploy.Run gives back when the verify after the
+				// download cannot settle it: the report and an in-doubt error.
+				return rep, &deploy.OutcomeUnknownError{Step: "verify", Err: errors.New("upload timed out")}
+			}
+			return rep, nil
+		},
+		RunAfter: func(_ context.Context, who Requester) (string, error) {
+			runs++
+			gotWho = who
+			return "Run", nil
+		},
+	}
+	url := startPlaneWith(t, plane)
+	run := func() (int, map[string]any) {
+		res, err := http.Post(url+"/api/logix/run", "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var body map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&body)
+		return res.StatusCode, body
+	}
+	dl := map[string]any{"mode": "download", "source": ladderB, "confirm": "DemoLine", "plan": "0123456789abcdef", "programMode": true}
+	if code, _ := run(); code != 409 || runs != 0 {
+		t.Errorf("before any download: %d (runs %d)", code, runs)
+	}
+	postDeploy(t, url, dl)
+	if code, body := run(); code != 200 || body["mode"] != "Run" || runs != 1 {
+		t.Errorf("after a verified download from Run: %d %v", code, body)
+	}
+	// Who asked, for its audit entry (#1837).
+	if gotWho.Caller != "anonymous" || !strings.HasPrefix(gotWho.From, "127.0.0.1:") {
+		t.Errorf("run-after requester = %+v, want anonymous from 127.0.0.1", gotWho)
+	}
+	if code, _ := run(); code != 409 || runs != 1 {
+		t.Errorf("a second time: %d (runs %d)", code, runs)
+	}
+	modeBefore = "Program"
+	postDeploy(t, url, dl)
+	if code, _ := run(); code != 409 || runs != 1 {
+		t.Errorf("after a download from Program: %d", code)
+	}
+	modeBefore, verified = "Run", false
+	postDeploy(t, url, dl)
+	if code, _ := run(); code != 409 || runs != 1 {
+		t.Errorf("after an unverified download: %d", code)
+	}
+	verified = true
+	postDeploy(t, url, dl)
+	postDeploy(t, url, map[string]any{"mode": "online", "source": ladderA})
+	if code, _ := run(); code != 409 || runs != 1 {
+		t.Errorf("after an online edit that followed the download: %d", code)
+	}
+	// A verified download whose offer was declined, then a download that
+	// ends in doubt: the first one's offer is gone.
+	postDeploy(t, url, dl)
+	inDoubt = true
+	postDeploy(t, url, dl)
+	if code, _ := run(); code != 409 || runs != 1 {
+		t.Errorf("after a download in doubt that followed a verified one: %d", code)
+	}
+	// The offer lasts runAfterWindow.
+	inDoubt = false
+	defer func(w time.Duration) { runAfterWindow = w }(runAfterWindow)
+	runAfterWindow = -time.Second
+	postDeploy(t, url, dl)
+	if code, _ := run(); code != 409 || runs != 1 {
+		t.Errorf("after the window: %d", code)
+	}
+}
+
+// #1755: GET /api/program answers the program's own language, so the
+// editor opens an ST or FBD program as one; ladder when none is set. A
+// download is offered for each, FBD included.
+func TestProgramInfoLanguage(t *testing.T) {
+	for _, c := range []struct{ lang, want string }{{"", "ld"}, {"st", "st"}, {"FBD", "fbd"}} {
+		p := &programPlane{cfg: ProgramPlane{Source: "PROGRAM P\nEND_PROGRAM\n", Language: c.lang, Download: func(context.Context, string, DownloadOptions, func(string)) (*deploy.Report, error) { return nil, nil }, Plan: testPlan}}
+		w := httptest.NewRecorder()
+		p.get(w, httptest.NewRequest("GET", "/api/program", nil))
+		var info programInfo
+		if err := json.NewDecoder(w.Body).Decode(&info); err != nil {
+			t.Fatal(err)
+		}
+		if info.Language != c.want || !info.CanDownload {
+			t.Errorf("language %q: answered %q, canDownload %v; want %q and true", c.lang, info.Language, info.CanDownload, c.want)
+		}
+	}
+}
+
+// A download refused before anything was sent, for a controller changed
+// since its upload or a built copy that is not the plan, is a conflict;
+// an FBD download refused by name is not the person's to retry.
+func TestDeployErrorFBDDownloadRefusals(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		code int
+	}{
+		{&deploy.ControllerChangedError{Before: deploy.Signal{Counters: "a"}, Now: deploy.Signal{Counters: "b"}}, 409},
+		{&deploy.ControllerChangedError{Unchecked: "the change counters could not be read (timeout)"}, 409},
+		{&deploy.ReadBackError{Diffs: []string{"tag X: gone"}}, 409},
+		{&deploy.FBDDownloadRefusedError{Reasons: []string{"x"}}, 422},
+		// An online edit refused unsent because the controller changed
+		// since the session read it (#1757): a conflict, and one whose new
+		// plan needs a download says so with the download's hint.
+		{&deploy.SessionChangedError{Again: true}, 409},
+		{&deploy.SessionChangedError{Read: errors.New("timeout")}, 409},
+		{&deploy.SessionChangedError{Err: &deploy.NeedsDownloadError{Diffs: []string{"tag X (BOOL): only on the second side"}}}, 422},
+	} {
+		if code, msg := deployError(c.err); code != c.code || msg == "" {
+			t.Errorf("%T: %d %q, want %d", c.err, code, msg, c.code)
+		}
+	}
+}
+
+// The caller a download names for its audit entry is the server's
+// principal for the credential presented, not a fixed word (#1795).
+func TestDeployStreamDownloadNamesTheCaller(t *testing.T) {
+	var gotCaller string
+	plane := &ProgramPlane{
+		Source: ladderA, CommPath: `AB_ETH-1\10.0.0.5\Backplane\0`, Plan: testPlan,
+		Deploy: func(context.Context, string, func(string)) (*deploy.Report, error) { return &deploy.Report{}, nil },
+		Download: func(_ context.Context, _ string, o DownloadOptions, _ func(string)) (*deploy.Report, error) {
+			gotCaller = o.Caller
+			return &deploy.Report{Applied: deploy.Download, Verified: true}, nil
+		},
+	}
+	port, _ := startController(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	f, err := New(ctx, Options{Host: "127.0.0.1", Port: port, Poll: 30 * time.Millisecond, Program: plane, Server: server.Options{AuthToken: "s3cret-1795-token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go f.Run(ctx)
+	api := httptest.NewServer(f.Handler())
+	t.Cleanup(api.Close)
+	raw, _ := json.Marshal(map[string]any{"mode": "download", "source": ladderB, "confirm": "DemoLine", "plan": "0123456789abcdef"})
+	req, _ := http.NewRequest(http.MethodPost, api.URL+"/api/logix/deploy", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer s3cret-1795-token")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := new(bytes.Buffer)
+	_, _ = body.ReadFrom(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || gotCaller != "token" {
+		t.Fatalf("status %d, caller %q, want token:\n%s", res.StatusCode, gotCaller, body)
+	}
+	// The same server, a request with a token it does not know: named
+	// anonymous (and refused), never the word a valid one got.
+	gotCaller = ""
+	req, _ = http.NewRequest(http.MethodPost, api.URL+"/api/logix/deploy", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer not-the-token")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if gotCaller == "token" {
+		t.Errorf("a request with an unknown token was named %q", gotCaller)
+	}
+	if f.prog.requester(req).Caller != "anonymous" {
+		t.Errorf("an unknown token is named %q, want anonymous", f.prog.requester(req).Caller)
 	}
 }

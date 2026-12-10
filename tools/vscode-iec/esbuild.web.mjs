@@ -30,7 +30,7 @@ const swaps = {
   "vscode-languageclient/node": web("languageclient.ts"),
   "path": require.resolve("path-browserify"),
 };
-const stubbed = ["fs", "fs/promises", "os", "net", "zlib", "crypto", "module", "esbuild", "svelte/compiler", "util", "stream", "events", "url"];
+const stubbed = ["fs", "fs/promises", "os", "net", "zlib", "crypto", "module", "esbuild", "svelte/compiler", "util", "stream", "events", "url", "readline"];
 
 /** @type {esbuild.Plugin} */
 const browserSwaps = {
