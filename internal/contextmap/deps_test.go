@@ -438,6 +438,7 @@ var (
 		module + "/oplog",           // the replicated operator log (notes, shift log, alarm intent); the playground keeps those local: server/oplog_js.go
 		module + "/checkout",        // the I/O checkout (#719): controller-only, mounted by cmd/naut
 		module + "/internal/report", // naut report (#1600): the CLI's, never the playground's
+		module + "/internal/nbfins", // FINS/UDP for native NB operator screens
 		module + "/siemens/live",    // the siemens field driver (#1500); the playground simulates it (project_js.go)
 		module + "/siemens/webapi",  // ... and its Web API client
 		"html/template",

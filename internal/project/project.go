@@ -39,7 +39,6 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/joyautomation/nautilus/internal/nbfins"
 	"github.com/joyautomation/nautilus/internal/stproject"
 	"github.com/joyautomation/nautilus/internal/writable"
 	nio "github.com/joyautomation/nautilus/io"
@@ -154,7 +153,7 @@ type Manifest struct {
 	// (wiredAlarmsOf); nil without instances.
 	wiredAlarms *wiredAlarmSet   `yaml:"-"`
 	plant       *plant.Plant     `yaml:"-"`
-	NBFINS      *nbfins.Config   `yaml:"nb-fins"`
+	NBFINS      *nbFINSConfig    `yaml:"nb-fins"`
 	Sparkplug   *SparkplugConfig `yaml:"sparkplug"`
 	OPCUA       *OPCUAConfig     `yaml:"opcua"`
 	// Channels are the communication channels the programs' READ and
@@ -2366,27 +2365,33 @@ func (p *Project) TLSFiles() (cert, key string) {
 	return p.tls.Cert, p.tls.Key
 }
 
-func buildNBFINS(m *Manifest) (*nbfins.Driver, error) {
-	if m.NBFINS == nil {
-		return nil, nil
-	}
+type nbFINSConfig struct {
+	Endpoint    string   `yaml:"endpoint"`
+	Source      []byte   `yaml:"source"`
+	Destination []byte   `yaml:"destination"`
+	WriteAllow  []string `yaml:"write-allow"`
+}
+
+// nbFINSTags validates the manifest composition and marks the imported
+// panel tags as inputs on both the controller and the playground.
+func nbFINSTags(m *Manifest) ([]*TagConfig, error) {
 	if !reflect.DeepEqual(m.Driver, DriverConfig{}) || len(m.Drivers) != 0 {
 		return nil, fmt.Errorf("nb-fins cannot be combined with driver or drivers")
 	}
 	if m.devices.Len() > 0 {
 		return nil, fmt.Errorf("nb-fins cannot be combined with devices")
 	}
-	var bindings []nbfins.Binding
+	var tags []*TagConfig
 	for i := range m.Tags {
 		tag := &m.Tags[i]
 		name := strings.ToUpper(tag.Name)
 		if strings.HasPrefix(name, "NB_CIO_") || strings.HasPrefix(name, "NB_FINS_") {
 			tag.Role = "input"
 			tag.Init = false
-			bindings = append(bindings, nbfins.Binding{Tag: name, Alias: tag.Alias})
+			tags = append(tags, tag)
 		}
 	}
-	return nbfins.New(*m.NBFINS, bindings)
+	return tags, nil
 }
 
 // BuiltHMIDir is where `naut build` puts the HMI it built into a

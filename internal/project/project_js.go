@@ -75,6 +75,16 @@ func buildDriver(_ fs.FS, d DriverConfig) (nio.Driver, error) {
 	return s, nil
 }
 
+func buildNBFINS(m *Manifest) (nio.Driver, error) {
+	if m.NBFINS == nil {
+		return nil, nil
+	}
+	if _, err := nbFINSTags(m); err != nil {
+		return nil, err
+	}
+	return buildDriver(nil, DriverConfig{Type: "nb-fins"})
+}
+
 func driverHealth(nio.Driver) func() bool { return nil }
 
 func commsDriver(d nio.Driver) bool {
@@ -121,6 +131,9 @@ func simulateDrivers(defs []runtime.TagDef, d nio.Driver) {
 
 func platformNotices(m Manifest) []string {
 	var out []string
+	if m.NBFINS != nil {
+		out = append(out, "nb-fins: the panel inputs are simulated in the browser. Install naut to connect to Omron equipment.")
+	}
 	configs := m.Drivers
 	if m.Driver.Type != "" {
 		configs = append([]DriverConfig{m.Driver}, configs...)

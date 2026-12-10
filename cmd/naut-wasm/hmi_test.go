@@ -8,6 +8,7 @@ import (
 	"testing/fstest"
 
 	"github.com/joyautomation/nautilus/internal/project"
+	nio "github.com/joyautomation/nautilus/io"
 )
 
 func hmiTestProject(t *testing.T, plantLine string, files fstest.MapFS) *project.Project {
@@ -61,5 +62,35 @@ readings:
 func TestThePlaygroundBuildsNoScreensForABareProject(t *testing.T) {
 	if b := startHMI(hmiTestProject(t, "", fstest.MapFS{}), "/project"); b != nil {
 		t.Errorf("a bare project builds %q", b.src)
+	}
+}
+
+func TestThePlaygroundSimulatesNBFINS(t *testing.T) {
+	files := fstest.MapFS{
+		"nautilus.yaml": {Data: []byte(`name: nb
+tasks: [{program: main.st, scan: 100ms}]
+nb-fins:
+  endpoint: 192.0.2.20:9600
+  source: [0, 1, 0]
+  destination: [0, 2, 0]
+tags:
+  - {name: NB_CIO_0002_03, type: BOOL, role: state, alias: CIO2.03}
+`)},
+		"main.st": {Data: []byte("PROGRAM main\nEND_PROGRAM\n")},
+	}
+	p, err := project.Load(files, project.ManifestName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(p.Notices, " "), "nb-fins: the panel inputs are simulated") {
+		t.Fatalf("missing NB-FINS playground notice: %v", p.Notices)
+	}
+	const tag = "NB_CIO_0002_03"
+	if err := p.Runtime.Driver.WriteOutputs(nio.Values{tag: true}); err != nil {
+		t.Fatal(err)
+	}
+	inputs, err := p.Runtime.Driver.ReadInputs()
+	if err != nil || inputs[tag] != true {
+		t.Fatalf("simulated NB-FINS input = %v, %v; want true", inputs[tag], err)
 	}
 }

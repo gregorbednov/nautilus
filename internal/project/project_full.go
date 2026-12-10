@@ -28,6 +28,7 @@ import (
 	"github.com/joyautomation/nautilus/eip"
 	"github.com/joyautomation/nautilus/hw"
 	"github.com/joyautomation/nautilus/internal/iolist"
+	"github.com/joyautomation/nautilus/internal/nbfins"
 	nio "github.com/joyautomation/nautilus/io"
 	"github.com/joyautomation/nautilus/modbus"
 	"github.com/joyautomation/nautilus/opcua"
@@ -1148,6 +1149,21 @@ func (p *Project) OPCUAMemberURIs() []string {
 		out[i] = p.OPCUAApplicationURI(n)
 	}
 	return out
+}
+
+func buildNBFINS(m *Manifest) (nio.Driver, error) {
+	if m.NBFINS == nil {
+		return nil, nil
+	}
+	tags, err := nbFINSTags(m)
+	if err != nil {
+		return nil, err
+	}
+	bindings := make([]nbfins.Binding, 0, len(tags))
+	for _, tag := range tags {
+		bindings = append(bindings, nbfins.Binding{Tag: strings.ToUpper(tag.Name), Alias: tag.Alias})
+	}
+	return nbfins.New(nbfins.Config(*m.NBFINS), bindings)
 }
 
 // simulateDrivers and platformNotices are the browser playground's
