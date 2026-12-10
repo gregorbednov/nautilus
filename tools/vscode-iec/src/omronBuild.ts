@@ -7,7 +7,11 @@ import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { cliCommand, cliExecOptions } from "./cli";
 
-const execCLI = promisify(execFile);
+// The web extension loads this module too. Create the native process
+// runner only when an Omron command is invoked.
+function execCLI(file: string, args: string[], options: ReturnType<typeof cliExecOptions>) {
+  return promisify(execFile)(file, args, options);
+}
 
 async function saveProjectInputs(root: vscode.Uri, names: string[]): Promise<void> {
   for (const doc of vscode.workspace.textDocuments) {
@@ -310,7 +314,7 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
       } else if (manifest.sourceFormat === undefined) {
         await saveProjectInputs(root.uri, ["program.cxt", "settings.json"]);
       }
-      const {stdout} = await promisify(execFile)(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
+      const {stdout} = await execCLI(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
       output.appendLine(stdout.trim());
       const report = JSON.parse(stdout);
       void vscode.window.showInformationMessage(`Built ${report.model}: ${report.output}`);
@@ -347,7 +351,7 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
     if (!endpoint) return;
     output.show(true);
     try {
-      const {stdout} = await promisify(execFile)(cliCommand(), ["omron", "status", "-diagnostic", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
+      const {stdout} = await execCLI(cliCommand(), ["omron", "status", "-diagnostic", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
       const report = JSON.parse(stdout);
       const mode = modeName(report.status.mode) ?? `Unknown mode ${report.status.mode}`;
       const hex = (value: number) => value.toString(16).toUpperCase().padStart(4, "0");

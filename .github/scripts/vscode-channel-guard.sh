@@ -102,6 +102,17 @@ case "$mode" in
     ;;
 
   sync)
+    if [ -z "$tagver" ]; then
+      # Both registries belong to joyautomation. Forks may carry the
+      # source without mirroring the tags that published those releases.
+      tag_remote=origin
+      if [ "${GITHUB_REPOSITORY:-joyautomation/nautilus}" != joyautomation/nautilus ]; then
+        tag_remote=https://github.com/joyautomation/nautilus.git
+      fi
+      tagver=$(git ls-remote --tags --refs "$tag_remote" 'vscode-v*' \
+               | sed -n 's#.*refs/tags/vscode-v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' \
+               | sort -V | tail -1)
+    fi
     tagver=${tagver:-0.0.0}
     [[ "$tagver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$tagver' is not X.Y.Z"; exit 1; }
     if [ "$skip_pre" = 0 ]; then
