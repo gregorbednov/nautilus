@@ -1168,10 +1168,9 @@ jobs:
           # A PR into anything but main (a stable hotfix branch cut from a
           # vscode-v* tag) does not carry the pre-release line: skip that half.
           if [ -n "$BASE" ] && [ "$BASE" != main ]; then repo=-; fi
-          tag=$(git ls-remote --tags --refs origin 'vscode-v*' \
-                | sed -n 's#.*refs/tags/vscode-v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' \
-                | sort -V | tail -1)
-          .github/scripts/vscode-channel-guard.sh sync "$repo" "${tag:-0.0.0}"
+          .github/scripts/vscode-channel-guard.sh sync "$repo"
+      - name: Stable release tags come from the publisher
+        run: bash .github/scripts/vscode-channel-guard.test.sh
       # "Behind a registry" catches an out-of-band publish. It does NOT catch
       # shipping a feature and forgetting the bump: the repo and the registry
       # then agree, the guard passes, and publish.yml -- which only fires when
