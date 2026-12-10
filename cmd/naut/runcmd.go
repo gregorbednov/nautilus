@@ -348,6 +348,15 @@ func runProject(fsys fs.FS, manifest, label, dir string) int {
 		fmt.Fprintln(os.Stderr, "naut run:", err)
 		return 1
 	}
+	if sopts.FieldTagWriter != nil && proj.Runtime.Coordinator != nil {
+		if driver, ok := proj.Runtime.Driver.(interface{ SetWriteGate(func() bool) }); ok {
+			// The field writer can wait for the driver's I/O lock. Check the
+			// current term again there before sending an operator write.
+			driver.SetWriteGate(func() bool {
+				return rt.Switching() == 0 && rt.TakenOver() == nil
+			})
+		}
+	}
 	if pair != nil {
 		// The takeover hold (#710 (b2)): set before the first scan.
 		if err := pair.setupHold(rt, proj.Redundancy); err != nil {

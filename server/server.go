@@ -2218,6 +2218,13 @@ func (s *Server) handleWriteTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.fieldTagWriter != nil {
+		if s.rt.Switching() != 0 {
+			refuseSwitching(w, runtime.ErrSwitching)
+			return
+		}
+		if refuseSwitching(w, s.rt.TakenOver()) {
+			return
+		}
 		if owned, err := s.fieldTagWriter(r.Context(), req.Name, req.Value); owned {
 			respondTagWrite(w, err)
 			return
