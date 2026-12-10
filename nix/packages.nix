@@ -15,10 +15,10 @@ let
     platforms = lib.platforms.unix;
   };
   npmHashes = {
-    hmi = "sha256-23eGyBwoZhr6tmBtZwxoBsl5gyys11Oe1TdiUg5eXZo=";
-    hmi-3d = "sha256-zSv8gJEBXQ0pQk9EPQwu7INInHXA3nqbvzoCWJSbogg=";
+    hmi = "sha256-i0kOix34M9XVqQjrVx7j8XwNzOiPe0JuNDicbSeiyGc=";
+    hmi-3d = "sha256-o23eSjOk3oZZ2nOMsX1iz/EN0eS4PsgyOXj7fVe28FI=";
     webview = "sha256-QdyvvKA+ORtSu7YHsWmSuwFMOaUxiP0gkjPpPlyutCg=";
-    extension = "sha256-SxkLW9hyecyKkmHCRJplXU+LWX8qG4QLiWUMBiICQ9E=";
+    extension = "sha256-8IXzsBFPZ1Q170xZNWFhfmznCrYqreYypz3+XBr+cKA=";
   };
   npmDepsFor = name: directory: pkgs.fetchNpmDeps {
     name = "nautilus-${name}-npm-deps";
@@ -97,6 +97,10 @@ in rec {
     pname = "joyauto-vscode-iec";
     version = manifest.version;
     src = "${vscode-iec-vsix}/share/vscode-iec.vsix";
+    # Extract our VSIX explicitly; keep the builder's source root and install layout.
+    unpackCmd = ''
+      LANG=en_US.UTF-8 ${pkgs.buildPackages.unzip}/bin/unzip -qq "$curSrc"
+    '';
     vscodeExtPublisher = manifest.publisher;
     vscodeExtName = manifest.name;
     vscodeExtUniqueId = "${manifest.publisher}.${manifest.name}";
