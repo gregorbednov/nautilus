@@ -98,7 +98,7 @@ func TestOmronLadderEditStarter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(graph.Rungs) != 1 || graph.CXT[graph.Rungs[0].Line].Path != rung {
+	if len(graph.Rungs) != 1 || !graph.Rungs[0].Terminal || graph.CXT[graph.Rungs[0].Line].Path != rung {
 		t.Fatalf("starter END rung has no editing target: %+v", graph.CXT)
 	}
 
@@ -120,7 +120,7 @@ func TestOmronLadderEditStarter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(graph.Rungs) != 2 || graph.Rungs[1].Elements[0].Fn != "END" {
+	if len(graph.Rungs) != 2 || graph.Rungs[0].Terminal || !graph.Rungs[1].Terminal || graph.Rungs[1].Elements[0].Fn != "END" {
 		t.Fatalf("expected logic followed by the terminal instruction: %+v", graph.Rungs)
 	}
 	form := graph.CXT[graph.Rungs[0].Line]

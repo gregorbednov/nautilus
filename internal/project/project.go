@@ -64,7 +64,7 @@ type Manifest struct {
 	// (internal/dialect): "logix" adds TONR and friends, written in
 	// nautilus so the runtime, the Logix writer and the L5X importer share
 	// one definition. Empty or "nautilus" adds nothing; "siemens" and
-	// "codesys" are reserved.
+	// "codesys" are reserved. "omron" selects the offline CJ1 compiler.
 	Dialect string       `yaml:"dialect"`
 	Server  ServerConfig `yaml:"server"`
 	// PWA names and themes the installed HMI (#722); every field is
@@ -303,8 +303,9 @@ func (c *CheckConfig) Structure() (lint.Config, error) {
 
 // TargetConfig is the deploy target. One kind at a time.
 type TargetConfig struct {
-	Logix   *LogixTarget   `yaml:"logix"`
-	Siemens *SiemensTarget `yaml:"siemens"` // siemens.go
+	Logix   *LogixTarget   `yaml:"logix,omitempty"`
+	Siemens *SiemensTarget `yaml:"siemens,omitempty"`
+	Omron   *OmronTarget   `yaml:"omron,omitempty"`
 }
 
 // LogixTarget is an Allen-Bradley Logix controller as a deploy target:

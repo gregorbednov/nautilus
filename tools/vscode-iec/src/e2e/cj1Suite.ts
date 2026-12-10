@@ -56,11 +56,46 @@ async function testSTILBuild(root: string): Promise<void> {
   await unused.save();
 }
 
+async function testNativeCompletion(root: string, mode: string): Promise<void> {
+  const doc = await vscode.workspace.openTextDocument(path.join(root, "main.st"));
+  const editor = await vscode.window.showTextDocument(doc);
+  const line = doc.getText().split("\n").findIndex(text => text === "END_PROGRAM");
+  assert.ok(line > 0);
+  const position = new vscode.Position(line, 0);
+  const items = await vscode.commands.executeCommand<vscode.CompletionList>(
+    "vscode.executeCompletionItemProvider", doc.uri, position
+  );
+  const name = mode === "binary" ? "TIMX" : "TIM";
+  const wrong = mode === "binary" ? "TIM" : "TIMX";
+  const completion = items?.items.find(item => item.label === name && item.detail?.startsWith("Omron CJ1"));
+  assert.ok(completion?.insertText instanceof vscode.SnippetString, `${name} completion is missing`);
+  assert.ok(completion.filterText?.includes("TON"));
+  assert.ok(!items?.items.some(item => item.label === wrong && item.detail?.startsWith("Omron CJ1")));
+  assert.ok(await editor.insertSnippet(completion.insertText, position));
+  const source = doc.getText();
+  const call = `CJ1_${name}(Execution_condition, 0, 10);END_PROGRAM`;
+  const start = source.indexOf(call);
+  assert.ok(start >= 0, source);
+  assert.ok(await editor.edit(edit => edit.replace(new vscode.Range(doc.positionAt(start), doc.positionAt(start + call.length)),
+    `CJ1_${name}(InputBit, 0, 10);\nEND_PROGRAM`)));
+  await vscode.commands.executeCommand("nautilus.omron.buildProject");
+  assert.ok(!doc.isDirty);
+  const output = fs.readdirSync(path.join(root, "build")).find(file => file.endsWith(".n1"));
+  assert.ok(output);
+  const image = fs.readFileSync(path.join(root, "build", output));
+  const encodedTimer = mode === "binary" ? "bb4000c05000e0006544000a" : "bb4000c05000e00065400010";
+  assert.ok(image.includes(Buffer.from(encodedTimer, "hex")), `${name} exact native words missing from N1`);
+}
+
 export async function run(): Promise<void> {
   const folder = vscode.workspace.workspaceFolders?.[0];
   const root = folder?.uri.fsPath;
   const cli = process.env.NAUTILUS_E2E_BIN;
   assert.ok(folder && root && cli);
+  if (process.env.CJ1_NATIVE_TIMER_MODE) {
+    await testNativeCompletion(root, process.env.CJ1_NATIVE_TIMER_MODE);
+    return;
+  }
   if (process.env.CJ1_DOWNLOAD_REPO) {
     await testCJ1Download(folder, process.env.CJ1_DOWNLOAD_REPO);
     return;

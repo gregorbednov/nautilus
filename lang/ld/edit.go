@@ -258,6 +258,17 @@ func ApplyRungOp(m *Model, r *Rung, op EditOp, validRef func(string) bool) error
 		if err != nil {
 			return err
 		}
+		if nativeInstructions && op.Kind == "native" {
+			if el.Kind != "native" || !strings.EqualFold(el.Fn, op.Fn) {
+				return fmt.Errorf("ld edit: the CJ1 instruction changed, refresh the rung")
+			}
+			_, args, ok := nativeBox(el.Fn + "(" + op.Args + ")")
+			if !ok {
+				return fmt.Errorf("ld edit: malformed CJ1 operands")
+			}
+			el.Args = args
+			break
+		}
 		if el.Kind == "assign" {
 			as, err := ParseAssignments(op.Args)
 			if err != nil {
@@ -667,6 +678,12 @@ func newElement(op EditOp, res *resolver) (Element, error) {
 		}
 		in, out := res.powerPins(op.FbType, op.Args)
 		return Element{Kind: "fb", Inst: op.Inst, Type: op.FbType, Args: op.Args, PowerIn: in, PowerOut: out}, nil
+	case "native":
+		call, args, ok := nativeBox(op.Fn + "(" + op.Args + ")")
+		if !ok {
+			return Element{}, fmt.Errorf("ld edit: malformed CJ1 instruction")
+		}
+		return Element{Kind: "native", Fn: call, Args: args}, nil
 	case "assign":
 		text := op.Args
 		if text == "" {
@@ -713,6 +730,12 @@ func sanitizeElement(e *Element) error {
 		if !identOnly.MatchString(e.Inst) || !identOnly.MatchString(e.Type) {
 			return fmt.Errorf("ld edit: a block needs an instance name and a type")
 		}
+	case "native":
+		call, args, ok := nativeBox(e.Fn + "(" + e.Args + ")")
+		if !ok {
+			return fmt.Errorf("ld edit: malformed CJ1 instruction")
+		}
+		e.Fn, e.Args = call, args
 	case "assign":
 		as, err := ParseAssignments(e.Text)
 		if err != nil {
@@ -1424,6 +1447,10 @@ func printElement(e *Element) string {
 			return "( " + e.Mode + " " + e.Ref + " )"
 		}
 		return "( " + e.Ref + " )"
+	case "native":
+		if nativeInstructions {
+			return "{ " + e.Fn + "(" + e.Args + ") }"
+		}
 	case "assign":
 		return "{ " + e.Text + " }"
 	}

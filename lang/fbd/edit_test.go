@@ -505,3 +505,25 @@ func TestOpArityConversionsFromRegistry(t *testing.T) {
 		t.Errorf("an unknown function is unrestricted: got %d, %d", lo, hi)
 	}
 }
+
+func TestEditPinLiteral(t *testing.T) {
+	for _, call := range []string{"t1 : TON(IN := Gate)", "t1 : TON()", "t1 : TON(IN := Gate, PT := T#2s)"} {
+		src := "PROGRAM Main\nVAR\nGate : BOOL;\nLamp : BOOL;\nEND_VAR\nFBD\n" + call + "\nLamp := t1.Q\nEND_FBD\nEND_PROGRAM\n"
+		op := EditOp{Type: "setPinLiteral", To: "f:t1", ToPin: "PT", Value: "T#1s"}
+		edits, err := ApplyEdit(src, op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := apply(t, src, edits)
+		if strings.Count(got, "PT := T#1s") != 1 || strings.Contains(got, "T#2s") || !strings.Contains(got, "Lamp := t1.Q") {
+			t.Fatalf("unexpected result for %s:\n%s", call, got)
+		}
+		if _, err := Graph(got); err != nil {
+			t.Fatalf("cannot reopen edited graph: %v", err)
+		}
+		op.Value = "T#1s; Lamp := TRUE"
+		if edits, err := ApplyEdit(src, op); err == nil || len(edits) != 0 {
+			t.Fatalf("expected the expression to be rejected: %v, %v", edits, err)
+		}
+	}
+}

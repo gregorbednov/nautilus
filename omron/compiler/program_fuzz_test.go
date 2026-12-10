@@ -53,6 +53,7 @@ $?St$Bk?_#[1]
 		f.Fatal("invalid mutation seed", err)
 	}
 	f.Add(text)
+	f.Add([]byte(strings.Replace(string(text), "END(001)\n", "", 1)))
 	sectionStart := strings.Index(string(text), "Sec[0]:=")
 	parents := strings.Repeat("END;\n", 4)
 	section := strings.TrimSuffix(string(text)[sectionStart:], parents)
@@ -85,7 +86,7 @@ $?St$Bk?_#[1]
 				}
 				continue
 			}
-			if !body.HasEnd || len(body.Spans) == 0 || len(body.Spans) > compiler.MaxInstructions {
+			if !body.HasEnd || len(body.Words) == 0 || len(body.Spans) > compiler.MaxInstructions {
 				t.Fatal("incomplete program accepted")
 			}
 			covered := make([]bool, len(body.Words))
@@ -101,7 +102,16 @@ $?St$Bk?_#[1]
 				}
 			}
 			for _, span := range body.Generated {
-				if span.Kind != "section-separator" || span.LengthWords != 3 {
+				switch span.Kind {
+				case "section-separator":
+					if span.LengthWords != 3 {
+						t.Fatal("invalid generated section separator")
+					}
+				case "program-end":
+					if span.LengthWords != 1 || span.OffsetWords != len(body.Words)-1 || body.Words[span.OffsetWords] != 0xbb800001 {
+						t.Fatal("invalid generated END")
+					}
+				default:
 					t.Fatal("unknown generated form")
 				}
 				mark(span.OffsetWords, span.LengthWords)

@@ -37,6 +37,10 @@ func CompileCXPFBInstanceSection(profile codec.Profile, doc *cxp.Document, resou
 	if err != nil {
 		return nil, err
 	}
+	return makeFBInstanceSection(instances, nextEnable)
+}
+
+func makeFBInstanceSection(instances *FBInstances, nextEnable [7]uint32) (*FBInstanceSection, error) {
 	if len(instances.Instances) == 0 {
 		return nil, fmt.Errorf("%w: empty instance section must be omitted by the image linker", fbcode.ErrInstance)
 	}

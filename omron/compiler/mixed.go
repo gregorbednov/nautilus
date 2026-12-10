@@ -10,8 +10,8 @@ import (
 // seven-cell FB call layout. Two calls to one scalar definition can be adjacent
 // or separated by one LD/OUT rung in the same section, or straddle one
 // section boundary. Interlocks must close
-// before FB calls and section boundaries. It requires terminal END and explicit
-// BCD for FB calls; binary is supported for textual-only programs. It emits no task
+// before FB calls and section boundaries. It supplies a terminal END if omitted.
+// FB calls require BCD; binary is supported for textual-only programs. It emits no task
 // envelope, definitions/instances, initialization or complete N1 image.
 // Existing textual-only entry points deliberately keep rejecting graphics.
 func CompileCXPMixedProgramBody(profile codec.Profile, doc *cxp.Document, program string, sectionMarkers bool) (*Body, error) {
@@ -154,8 +154,8 @@ func CompileCXPMixedProgramBody(profile codec.Profile, doc *cxp.Document, progra
 			return nil, err
 		}
 	}
-	if !result.HasEnd {
-		return nil, failure(Diagnostic{Rung: program}, "missing-end", "program source requires explicit terminal END", ErrStructure)
+	if err := result.finishProgram(profile, program); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

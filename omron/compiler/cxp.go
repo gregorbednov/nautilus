@@ -9,7 +9,7 @@ import (
 )
 
 // CompileCXPProgramBody compiles all declared source rungs in section order.
-// Empty source rungs remain boundaries. It requires an explicit terminal END
+// Empty source rungs remain boundaries. It supplies a terminal END if omitted
 // and does not generate native section markers, task wrappers or an N1 image.
 func CompileCXPProgramBody(profile codec.Profile, doc *cxp.Document, program string) (*Body, error) {
 	source, err := doc.SourceForProgram(program)
@@ -26,14 +26,7 @@ func CompileCXPProgramBody(profile codec.Profile, doc *cxp.Document, program str
 	for _, section := range source.Sections {
 		rungs = append(rungs, section.Rungs...)
 	}
-	body, err := CompileCXPProgramRungs(profile, doc, program, rungs)
-	if err != nil {
-		return nil, err
-	}
-	if !body.HasEnd {
-		return nil, failure(Diagnostic{Rung: program}, "missing-end", "program source requires explicit terminal END", ErrStructure)
-	}
-	return body, nil
+	return compileCXPProgramRungs(profile, doc, program, rungs, program)
 }
 
 // CompileCXPRungs compiles explicitly selected textual rungs with native source
@@ -50,6 +43,10 @@ func CompileCXPRungs(profile codec.Profile, rungs []cxp.Rung) (*Body, error) {
 // CompileCXPProgramRungs resolves exact names from this program's own locals and
 // resource globals. Callers select the source rungs; no other scope is searched.
 func CompileCXPProgramRungs(profile codec.Profile, doc *cxp.Document, program string, rungs []cxp.Rung) (*Body, error) {
+	return compileCXPProgramRungs(profile, doc, program, rungs, "")
+}
+
+func compileCXPProgramRungs(profile codec.Profile, doc *cxp.Document, program string, rungs []cxp.Rung, endOfProgram string) (*Body, error) {
 	tables, err := doc.SymbolsForProgram(program)
 	if err != nil {
 		where := Diagnostic{Rung: program}
@@ -73,7 +70,7 @@ func CompileCXPProgramRungs(profile codec.Profile, doc *cxp.Document, program st
 	if err != nil {
 		return nil, err
 	}
-	return compileRungs(profile, selected, resolver.resolve)
+	return compileRungs(profile, selected, resolver.resolve, endOfProgram)
 }
 
 func sourceCXPRungs(rungs []cxp.Rung) ([]Rung, error) {

@@ -16,6 +16,14 @@ func CompileCXPFBCallBody(profile codec.Profile, doc *cxp.Document, program, run
 	if err != nil {
 		return nil, failure(Diagnostic{Rung: rung}, "fb-call-source", err.Error(), err)
 	}
+	return compileFBCall(profile, plan, func() error {
+		_, err := compileInOutBOOLBody(doc, plan.DefinitionPath)
+		return err
+	})
+}
+
+func compileFBCall(profile codec.Profile, plan *cxp.FBCallPlan, verifyInOut func() error) (*Body, error) {
+	rung := plan.Rung
 	where := Diagnostic{Rung: rung, Line: plan.Enable.Line}
 	if plan.Enable.Symbol != nil {
 		if _, err := boundOperand(*plan.Enable.Symbol, "bit"); err != nil {
@@ -31,7 +39,10 @@ func CompileCXPFBCallBody(profile codec.Profile, doc *cxp.Document, program, run
 		if !profile.SupportsInOutBOOL() {
 			return nil, codec.ErrUnqualifiedProfile
 		}
-		if _, err := compileInOutBOOLBody(doc, plan.DefinitionPath); err != nil {
+		if verifyInOut == nil {
+			return nil, codec.ErrUnqualifiedProfile
+		}
+		if err := verifyInOut(); err != nil {
 			return nil, err
 		}
 		// Reuse the ordinary W-area contact encoding for this measured call.

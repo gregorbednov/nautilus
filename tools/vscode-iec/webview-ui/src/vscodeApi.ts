@@ -37,11 +37,13 @@ export const vscode: VsCodeApi = window.acquireVsCodeApi
 export type FbdEditOp = {
 	type:
 		| 'setLiteral'
+		| 'setPinLiteral'
 		| 'toggleNot'
 		| 'rewire'
 		| 'rename'
 		| 'deleteNode'
 		| 'insertStatement'
+		| 'insertCJ1'
 		| 'setLayout'
 		| 'clearLayout'
 		| 'disconnect'
@@ -66,6 +68,8 @@ export type FbdEditOp = {
 	source?: string;
 	sourcePin?: string;
 	text?: string;
+	mnemonic?: string;
+	args?: string;
 	x?: number;
 	y?: number;
 	entries?: { node: string; x: number; y: number }[];

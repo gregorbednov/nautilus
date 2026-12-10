@@ -66,8 +66,15 @@ func CompileCXPFBInstances(profile codec.Profile, doc *cxp.Document, resource st
 			result.Regions = append(result.Regions, FBInstanceRegion{Instance: source.Path, BaseRegister: bank, Area: base.Address[:1], StartWord: start, EndWord: start + base.Size})
 		}
 	}
+	if err := checkFBRegions(result.Regions); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func checkFBRegions(placed []FBInstanceRegion) error {
 	// Sort a copy so the report retains source and base-register order.
-	regions := append([]FBInstanceRegion(nil), result.Regions...)
+	regions := append([]FBInstanceRegion(nil), placed...)
 	sort.Slice(regions, func(i, j int) bool {
 		if regions[i].Area != regions[j].Area {
 			return regions[i].Area < regions[j].Area
@@ -77,8 +84,8 @@ func CompileCXPFBInstances(profile codec.Profile, doc *cxp.Document, resource st
 	for i := 1; i < len(regions); i++ {
 		a, b := regions[i-1], regions[i]
 		if a.Area == b.Area && b.StartWord < a.EndWord {
-			return nil, fmt.Errorf("%w: %s [%d,%d) overlaps %s [%d,%d) in %s", fbcode.ErrInstance, a.Instance, a.StartWord, a.EndWord, b.Instance, b.StartWord, b.EndWord, a.Area)
+			return fmt.Errorf("%w: %s [%d,%d) overlaps %s [%d,%d) in %s", fbcode.ErrInstance, a.Instance, a.StartWord, a.EndWord, b.Instance, b.StartWord, b.EndWord, a.Area)
 		}
 	}
-	return result, nil
+	return nil
 }

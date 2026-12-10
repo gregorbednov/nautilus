@@ -88,7 +88,7 @@ const omronUsage = `naut omron — independent CJ1 source tools, rung compilatio
       Resolve exact local/global names and audit their typed address bindings.
       Partial code body only; not a complete project, N1 image or PLC payload.
   naut omron compile-program-body -model MODEL [-timer-mode bcd|binary] -program PATH FILE
-      Compile every source rung in the named program, requiring terminal END.
+      Compile every source rung in the named program, adding END if omitted.
       Validate section/rung counts and order; reject graphical or unknown code.
       Default output contains source instructions only.
       Add -section-markers for qualified separators, with generated-word spans.
@@ -101,20 +101,27 @@ const omronUsage = `naut omron — independent CJ1 source tools, rung compilatio
   naut omron compile-task-block -model MODEL -resource PATH -timer-mode bcd FILE
       Generate the task directory and records sorted by TaskID.
       No task configuration, global header or complete N1 image.
-  naut omron new-project -model MODEL -timer-mode bcd|binary [-check-unit-version 3.0|4.0] [-source FILE -settings SETTINGS.json] NEW_DIRECTORY
+  naut omron new-project -model MODEL -timer-mode bcd|binary [-check-unit-version 3.0|4.0] [-iec st|ld|fbd | -source FILE -settings SETTINGS.json] NEW_DIRECTORY
       Create an editable CJ1 project from a starter or an existing CXP/CXT.
   naut omron build-project DIRECTORY
+  naut omron import-iec -model MODEL -timer-mode bcd|binary -settings SETTINGS.json FILE NEW_DIRECTORY
+  naut omron catalog [-model MODEL] [-timer-mode bcd|binary] [DIRECTORY]
       Compile the saved CJ1 project into build/<SHA256>.n1 and print its build report.
   naut omron compile-image -model MODEL -resource PATH -timer-mode bcd|binary -settings SETTINGS.json -o NEW.n1 FILE
       Link the qualified FB/task scope into a complete offline N1 file. Binary requires no FB.
       Explicit options/memory/IDs; saved placement; no storage initialization or hardware qualification.
   naut omron build-fbl [-modified "D M YYYY H M S"] [-programs-only] [-encoding auto] -o NEW.FBL FILE
       Build the offline SRCPRGRM.FBL archive for the captured allocated ladder layout.
+  naut omron resolve-project FILE_OR_DIRECTORY
+      Resolve the selected editor resource to an Omron project directory.
+  naut omron prepare-download DIRECTORY
+      Compile an IEC candidate offline and report the SHA-256 for download confirmation.
   naut omron download -model MODEL -timer-mode bcd|binary -settings JSON -target STATUS.json
       -endpoint IP:PORT -journal NEW_DIR -execute [-node NODE] [-resident-reference UM]
       [-run [-check-task-flags COUNT]] [-expected-original UM [-return-original]] FILE
       Build and verify a controlled program transfer over direct FINS/TCP from PROGRAM.
       Use -project and DIRECTORY in place of standalone source/model/timer/settings.
+      IEC projects require -expected-image-sha256 from prepare-download.
   naut omron compile-resource-body -model MODEL -resource PATH -number NAME=N -timer-mode bcd -next-enable 0,0,0,0,0,0,0 FILE
       Compose both FB sections, task directory and task records; check FB call links.
       Also report the separate task configuration table; no global header or full N1.
@@ -131,6 +138,7 @@ const omronUsage = `naut omron — independent CJ1 source tools, rung compilatio
   naut omron serve CONNECTION-FLAGS -tags BINDINGS.json [-addr localhost:8080]
       Live read-only dashboard/SSE; BOOL, WORD, INT, DWORD, DINT and REAL.
       Bindings: [{"name":"Start","address":"W0.00","type":"BOOL"}]
+  naut omron watch-bindings NAUTILUS.yaml
   naut omron watch CONNECTION-FLAGS -tags BINDINGS.json|-
       Stream read-only memory samples and CPU status as line-delimited JSON.
   naut omron upload CONNECTION-FLAGS -o NEW-FILE [-limit BYTES]
@@ -176,6 +184,8 @@ func runOmron(args []string) int {
 	switch args[0] {
 	case "inspect", "unpack", "import", "rewrite":
 		err = omronSource(args[0], args[1:])
+	case "watch-bindings":
+		err = omronIECWatchBindings(args[1:])
 	case "graph":
 		err = omronGraph(args[1:])
 	case "edit-ladder":
@@ -228,12 +238,20 @@ func runOmron(args []string) int {
 		err = omronCompileImage(args[1:])
 	case "build-fbl":
 		err = omronBuildFBL(args[1:])
+	case "resolve-project":
+		err = omronResolveProject(args[1:])
+	case "prepare-download":
+		err = omronPrepareDownload(args[1:])
 	case "download":
 		err = omronDownload(args[1:])
 	case "set-mode":
 		err = omronSetMode(args[1:])
 	case "new-project":
 		err = omronNewProject(args[1:])
+	case "catalog":
+		err = omronCatalog(args[1:])
+	case "import-iec":
+		err = omronImportIEC(args[1:])
 	case "build-project":
 		err = omronBuildProject(args[1:])
 	case "compile-task-configuration":

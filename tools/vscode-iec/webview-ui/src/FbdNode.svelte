@@ -10,6 +10,7 @@
 	import { live, liveValue, liveMissing, liveForced, liveEnum, liveTypeNote, member, formatLive } from './liveState.svelte';
 	import { withDesc } from './xref.svelte';
 	import { tagContext } from './liveTag';
+	import { nativeTimerFlag } from './ladder';
 
 	let {
 		data
@@ -33,6 +34,7 @@
 				value: string;
 				declareType?: string;
 			}) => void;
+			onPinLiteral?: (pin: string, value: string) => void;
 			onInspect?: (inst: { name: string; type: string; ins: string[]; outs: string[] }) => void;
 			/** The EN/ENO pin gesture: show (or hide) a block's EN and ENO. */
 			onToggleEno?: (id: string) => void;
@@ -54,7 +56,7 @@
 	// EN/ENO (execution control): every block and FB has them, IEC-style,
 	// but they draw only when bound — or after this toggle, as open pins to
 	// drop a wire on (EN) or drag one from (ENO).
-	const enoToggle = $derived(data.editable && (n.kind === 'block' || n.kind === 'fb') && !!data.onToggleEno);
+	const enoToggle = $derived(data.editable && !n.call && (n.kind === 'block' || n.kind === 'fb') && !!data.onToggleEno);
 	const openPin = (pin: string, side: 'in' | 'out') =>
 		(side === 'in' && pin === 'EN' && !!n.openEn) || (side === 'out' && pin === 'ENO' && !!n.openEno);
 
@@ -65,7 +67,11 @@
 			ev.stopPropagation();
 			const rect = el.getBoundingClientRect();
 			const at = { x: rect.left, y: rect.top, w: rect.width };
-			if (note) {
+			const input = (ev.target as HTMLElement).closest?.<HTMLElement>('[data-fbd-input]');
+			if (data.editable && input && data.onPinLiteral) {
+				const pin = input.dataset.fbdInput ?? '';
+				data.requestInput('', at, value => data.onPinLiteral?.(pin, value));
+			} else if (note) {
 				// Comments edit in a multiline textarea with real newlines.
 				data.requestInput(
 					n.label,
@@ -130,6 +136,7 @@
 		showLive && chip && !n.src ? liveValue(n.label, data.scope) : undefined
 	);
 	const fbStruct = $derived(showLive && n.kind === 'fb' ? liveValue(n.label, data.scope) : undefined);
+	const completion = $derived(n.timerSlot === undefined ? member(fbStruct, 'Q') : showLive ? liveValue(nativeTimerFlag(n.timerSlot)) : undefined);
 	// A read of a declared VAR_EXTERNAL that the live controller has no tag
 	// for: this READ will fault the scan (writes create tags, reads don't) —
 	// warn at design time instead. Coils skip it: a write self-creates.
@@ -179,7 +186,7 @@
 		data-id={n.id}
 		data-kind="chip"
 		data-xref={xref} data-xref-line={n.line}
-		data-vscode-context={tagContext(data.liveTag)}
+		data-vscode-context={live.readOnly ? undefined : tagContext(data.liveTag)}
 		class:ghost={n.ghost}
 		class:editable={editableConst || retargetable}
 		class:missing={missingTag}
@@ -207,6 +214,7 @@
 		data-xref={xref} data-xref-line={n.line}
 		class:editable={renameable}
 		class:problem={problems.length > 0}
+		class:live-true={live.fresh && completion === true}
 		style="width: {n.w}px; height: {n.h}px"
 		title={withDesc(title, xref)}
 		use:dblEdit
@@ -216,19 +224,22 @@
 			{#if n.kind === 'fb'}<span class="type">{n.type ?? '?'}</span>{/if}
 		</div>
 		{#each n.ins as pin (pin)}
-			<Handle type="target" class={openPin(pin, 'in') ? 'open-pin' : ''} position={Position.Left} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'in')}px" isConnectable={data.editable} />
-			<span class="pin in" class:ctl={pin === 'EN'} class:open={openPin(pin, 'in')} style="top: {pinOffset(n, pin, 'in') - 7}px">{pin}</span>
+			<Handle type="target" class={openPin(pin, 'in') ? 'open-pin' : ''} position={Position.Left} id={pin} data-kind="pin" data-pin={pin} data-fbd-input={pin} title={data.editable ? 'Double-click to enter a constant' : undefined} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'in')}px" isConnectable={data.editable} />
+			<span class="pin in" class:pin-edit={data.editable} data-fbd-input={pin} title={data.editable ? 'Double-click to enter a constant' : undefined} class:ctl={pin === 'EN'} class:open={openPin(pin, 'in')} style="top: {pinOffset(n, pin, 'in') - 7}px">{n.operandLabels?.[Number(pin) - 1] ?? pin}</span>
 		{/each}
 		{#each n.outs as pin (pin)}
-			<Handle type="source" class={openPin(pin, 'out') ? 'open-pin' : ''} position={Position.Right} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'out')}px" isConnectable={data.editable} />
-			<span class="pin out" class:ctl={pin === 'ENO'} class:open={openPin(pin, 'out')} style="top: {pinOffset(n, pin, 'out') - 7}px">{pin}</span>
-			{#if fbStruct !== undefined && member(fbStruct, pin) !== undefined}
+			{@const value = n.timerSlot !== undefined && pin === n.outs[0] ? completion : member(fbStruct, pin)}
+			{#if !n.call}
+				<Handle type="source" class={openPin(pin, 'out') ? 'open-pin' : ''} position={Position.Right} id={pin} data-kind="pin" data-pin={pin} data-xref={n.kind === 'fb' ? `${n.label}.${pin}` : undefined} data-xref-line={n.line} style="top: {pinOffset(n, pin, 'out')}px" isConnectable={data.editable} />
+			{/if}
+			<span class="pin out" class:live-true={live.fresh && value === true} class:ctl={pin === 'ENO'} class:open={openPin(pin, 'out')} style="top: {pinOffset(n, pin, 'out') - 7}px">{pin}</span>
+			{#if value !== undefined}
 				<span
 					class="nx-pill val beside"
 					class:off={!live.fresh}
 					style="top: {pinOffset(n, pin, 'out') - 8}px"
-					title="{n.label}.{pin} = {formatLive(member(fbStruct, pin), plain ? `${n.label}.${pin}` : undefined)}{plain ? liveTypeNote(`${n.label}.${pin}`) : ''} (live)"
-				>{formatLive(member(fbStruct, pin), plain ? `${n.label}.${pin}` : undefined)}</span>
+					title="{n.label}.{pin} = {formatLive(value, plain ? `${n.label}.${pin}` : undefined)}{plain ? liveTypeNote(`${n.label}.${pin}`) : ''} (live)"
+				>{formatLive(value, plain ? `${n.label}.${pin}` : undefined)}</span>
 			{/if}
 		{/each}
 		{#if plusPin}
@@ -339,6 +350,13 @@
 	.block {
 		border-radius: 2px;
 	}
+	.block.live-true {
+		border-color: var(--nx-ok);
+	}
+	.pin.live-true {
+		color: var(--nx-ok);
+		opacity: 1;
+	}
 	.title {
 		display: flex;
 		flex-direction: column;
@@ -358,6 +376,10 @@
 	}
 	.pin.in {
 		left: 4px;
+	}
+	.pin.pin-edit {
+		pointer-events: auto;
+		cursor: text;
 	}
 	.pin.out {
 		right: 4px;

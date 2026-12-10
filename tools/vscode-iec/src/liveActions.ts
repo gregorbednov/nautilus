@@ -55,15 +55,44 @@ export function toggleBitDecision(
 }
 
 
-export type OmronLiveRow = { name: string; scope: string; key?: string };
+export type OmronLiveRow = { name: string; scope: string; program?: string; key?: string };
 
 /** Project the monitor's transport keys onto names in the Live Values view. */
 export function omronLiveTags(
   rows: OmronLiveRow[], connected: boolean,
   values: Record<string, boolean | number>, quality: Record<string, string>,
 ): Record<string, boolean | number> {
-  return Object.fromEntries(connected ? rows.flatMap(({ name, scope, key }) => {
-    if (!key || quality[key] !== "good" || !Object.prototype.hasOwnProperty.call(values, key)) return [];
+  return Object.fromEntries(connected ? rows.flatMap(({ name, scope, program, key }) => {
+    if (program || !key || quality[key] !== "good" || !Object.prototype.hasOwnProperty.call(values, key)) return [];
     return [[scope ? `${scope}.${name}` : name, values[key]]];
   }) : []);
+}
+
+/** IEC instances are local to a task. Match the URI before exposing a
+ * sampled completion flag, even when two tasks have the same TON name. */
+export function omronProgramMembers(
+  rows: OmronLiveRow[], resource: string | undefined,
+  sample: { cpu: { connected: boolean }; values: Record<string, boolean | number>; quality: Record<string, string> } | undefined,
+): Record<string, { Q: boolean }> {
+  if (!resource || !sample?.cpu.connected) return {};
+  return Object.fromEntries(rows.flatMap(({ name, program, key }) => {
+    if (program !== resource || !key || sample.quality[key] !== "good") return [];
+    const flag = sample.values[key];
+    if (!name.endsWith(".Q") || typeof flag !== "boolean") return [];
+    return [[name.slice(0, -2).toLowerCase(), { Q: flag }]];
+  }));
+}
+
+// The manifest's task files are the only editor resources that can show
+// IEC Omron values. Legacy CXT watching uses its own source snapshot.
+export function omronProgramMatches(programs: ReadonlySet<string> | undefined, resource: string | undefined): boolean {
+  return resource !== undefined && programs?.has(resource) === true;
+}
+
+export function omronProgramFrame(
+  programs: ReadonlySet<string> | undefined, resource: string | undefined,
+  enabled: boolean, fresh: boolean, values: Record<string, unknown>,
+) {
+  const visible = enabled && omronProgramMatches(programs, resource);
+  return { resource, readOnly: true, enabled: visible, fresh: visible && fresh, values: visible && fresh ? values : {} };
 }

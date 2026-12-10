@@ -109,7 +109,7 @@ must be terminal. The compiler never adds END automatically.
 
 `CompileCXPProgramBody(profile, document, programPath)` compiles every declared
 source rung in the selected program, including empty rung boundaries, and
-requires an explicit terminal END. `cxp.SourceForProgram` checks the observed
+adds a terminal END if omitted. `cxp.SourceForProgram` checks the observed
 FileType2, non-inline, IEC1131Type11/SecType0 layout, exact SC/RC counts and
 indexed order. Unknown code fields, duplicate SL and unqualified flags fail;
 graphics remain visible even alongside SL. Inspection Summary is not used as

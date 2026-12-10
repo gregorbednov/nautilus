@@ -152,6 +152,7 @@ type Node struct {
 	ID      string   `json:"id"`
 	Kind    string   `json:"kind"`
 	Label   string   `json:"label"`
+	Call    string   `json:"call,omitempty"` // target instruction call
 	Type    string   `json:"type,omitempty"` // FB type name, kind == "fb" only
 	Wire    string   `json:"wire,omitempty"` // wire name this block drives
 	Inputs  []string `json:"inputs,omitempty"`
@@ -431,7 +432,7 @@ func (b *modelBuilder) build() error {
 		b.stmtNet["f:"+d.name] = d.net
 	}
 	for _, n := range b.nl.nodes { // calls of instances declared in the ST header
-		if n.isCall {
+		if n.isCall && !n.native {
 			b.fbNode(n.inst, "", n.line)
 			if _, ok := b.stmtNet["f:"+n.inst]; !ok {
 				b.stmtNet["f:"+n.inst] = n.net
@@ -448,10 +449,16 @@ func (b *modelBuilder) build() error {
 		b.curNet = n.net
 		if n.isCall {
 			fb := b.fbs[n.inst]
-			if b.m.Calls == nil {
-				b.m.Calls = map[string]int{}
+			if nativeInstructions && n.native {
+				fb = b.add(&Node{ID: nativeNodeID(n), Kind: "block", Call: strings.ToUpper(n.inst),
+					Label: strings.TrimPrefix(strings.ToUpper(n.inst), "CJ1_"), Line: n.line})
+				b.stmtNet[fb.ID] = n.net
+			} else {
+				if b.m.Calls == nil {
+					b.m.Calls = map[string]int{}
+				}
+				b.m.Calls[n.inst]++
 			}
-			b.m.Calls[n.inst]++
 			for _, a := range n.args {
 				if a.out {
 					l1, c1 := a.val.pos()
@@ -462,7 +469,11 @@ func (b *modelBuilder) build() error {
 					ensurePin(&fb.Outputs, a.pin)
 					continue
 				}
-				r, err := b.source(a.val, "b:f."+n.inst+"."+a.pin, nil)
+				base := "b:f." + n.inst
+				if nativeInstructions && n.native {
+					base = fb.ID
+				}
+				r, err := b.source(a.val, base+"."+a.pin, nil)
 				if err != nil {
 					return err
 				}
@@ -609,8 +620,14 @@ func (b *modelBuilder) resolveWire(name string, visited []string) (outRef, error
 	if err != nil {
 		return outRef{}, err
 	}
-	if n, ok := b.nodes[r.node]; ok && n.Kind == "block" && n.ID == "b:w."+name {
-		n.Wire = name
+	if n := b.nodes[r.node]; n != nil {
+		_, literal := b.nl.wires[name].(litExpr)
+		if literal || n.Kind == "block" && n.ID == "b:w."+name {
+			n.Wire = name
+		}
+		if literal {
+			b.stmtNet[n.ID] = b.nl.wireNet[name]
+		}
 	}
 	r.wire = name
 	b.wireOut[name] = r
@@ -944,7 +961,7 @@ func (b *modelBuilder) splitByNetwork(comp map[string]int) {
 	}
 	kept := b.m.Nodes[:0]
 	for _, n := range b.m.Nodes {
-		if n.Kind == "input" && !used[n.ID] {
+		if n.Kind == "input" && n.Wire == "" && !used[n.ID] {
 			delete(b.nodes, n.ID)
 			continue
 		}
@@ -1197,4 +1214,8 @@ func (b *modelBuilder) migrateLiteralKeys() {
 			b.layout[id] = e
 		}
 	}
+}
+
+func nativeNodeID(n node) string {
+	return "b:n." + strconv.Itoa(n.line) + "." + strconv.Itoa(n.lhs.col)
 }

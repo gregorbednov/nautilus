@@ -24,16 +24,16 @@
 	import FloatEditor from './FloatEditor.svelte';
 	import InstancePanel from './InstancePanel.svelte';
 	import LadderView from './LadderView.svelte';
-	import { diffLd, normalizeLd, omronPowerAvailable, omronSampleValue, type LdElement, type LdModel, type OmronWatchMessage, type RungStatus } from './ladder';
+	import { diffLd, evalFn, nativeTimerSlot, normalizeLd, omronPowerAvailable, omronSampleValue, type LdElement, type LdModel, type OmronWatchMessage, type RungStatus } from './ladder';
 	import SfcView from './SfcView.svelte';
 	import { diffSfc, normalizeSfc, type SfcModel } from './sfc';
-	import { layout, normalizeFbd, storedLayout, type NetFrame, type FbdModel, type FbdNode as ModelNode, type VarDecl } from './layout';
+	import { layout, normalizeFbd, storedLayout, type NetFrame, type FbdModel, type FbdEdge as ModelEdge, type FbdNode as ModelNode, type VarDecl } from './layout';
 	import { besideSpot, planPlacement, snapshot, type Snapshot } from './placement';
 	import type { FbCatalogType, FbInst } from './suggest';
 	import { mergeDiff } from './diff';
 	import { vscode, postOp, pouFromFile, setSeedPou, withSeed, type FbdEditOp } from './vscodeApi';
 	import { setRects, updateRect } from './diagState.svelte';
-	import { live, setLive, setVarBounds } from './liveState.svelte';
+	import { live, liveValue, setLive, setVarBounds } from './liveState.svelte';
 	import type { FlatTypes } from '../../src/tagTypes';
 	import { readClip, typingTarget, writeClip } from './clipboard';
 	import { fbdNodeTag, isToggleKey } from './liveTag';
@@ -112,9 +112,11 @@
 	let problemCount = $state(0);
 	let problemTip = $state('');
 	let lastModel: FbdModel | null = null;
+	let desktopLiteralEdits = true;
 	// The frames of the last render: a drag's diagram coordinates are made
 	// relative to them when the layout is relative (storedLayout).
 	let lastFrames: NetFrame[] = [];
+	let omronInstructions = $state<FbdModel['omronInstructions']>();
 	// Everything show()/render() touches MUST be declared above the
 	// saved-state restore below (`if (saved) show(saved)`), which runs
 	// during mount: a `let` further down is still in its TDZ then, the
@@ -321,8 +323,44 @@
 		};
 	}
 
+	function fbdInputValue(nodes: ReadonlyMap<string, ModelNode>, sources: ReadonlyMap<string, ModelEdge[]>, edge: ModelEdge, seen = new Set<string>()): unknown {
+		const node = nodes.get(edge.from);
+		if (!node || seen.has(node.id)) return undefined;
+		let value: unknown;
+		if (node.kind === 'fb' && edge.fromPin) {
+			value = liveValue(node.label + '.' + edge.fromPin);
+		} else if (node.kind === 'input') {
+			value = node.src ? /^(TRUE|FALSE)$/i.test(node.label) ? node.label.toUpperCase() === 'TRUE' : undefined : liveValue(node.label);
+		} else if (node.kind === 'block') {
+			const args = (sources.get(node.id) ?? []).map((input, i) => ({
+				name: `arg${i}`, value: fbdInputValue(nodes, sources, input, new Set([...seen, node.id]))
+			}));
+			value = evalFn(node.label, args.map(arg => arg.name).join(', '), name => args.find(arg => arg.name === name)?.value);
+		}
+		return edge.negated && typeof value === 'boolean' ? !value : value;
+	}
+
 	function render(model: FbdModel, isDiff: boolean) {
-		if (!isDiff) lastModel = model;
+		const native = new Map(model.omronInstructions?.map(form => [form.call, form]));
+		if (native.size) {
+			const byId = new Map(model.nodes.map(node => [node.id, node]));
+			const slots = new Map(model.edges.filter(edge => edge.toPin === '2')
+				.map(edge => [edge.to, byId.get(edge.from)]));
+			model = {
+				...model,
+				nodes: model.nodes.map(node => {
+					const form = node.call ? native.get(node.call) : undefined;
+					const source = slots.get(node.id);
+					const slot = source?.src && !isDiff ? nativeTimerSlot(node.call, source.label) : undefined;
+					return form ? { ...node, label: form.mnemonic, operandLabels: form.inputs,
+						timerSlot: slot, outputs: form.outputs ?? [] } : node;
+				})
+			};
+		}
+		if (!isDiff) {
+			lastModel = model;
+			omronInstructions = model.omronInstructions;
+		}
 		if (!isDiff && activeNet && !model.networks?.some((nw) => 'n:' + nw.number === activeNet)) activeNet = undefined;
 		const { placed, edges: modelEdges, laneIdx, frames } = layout(isDiff ? model : withOpenEno(model));
 		if (!isDiff) lastFrames = frames;
@@ -431,6 +469,9 @@
 				requestInput,
 				enoShown: enoOpen.has(n.id),
 				onToggleEno: toggleEno,
+				onPinLiteral: desktopLiteralEdits
+					? (pin: string, value: string) => postOp({ type: 'setPinLiteral', to: n.id, toPin: pin, value })
+					: undefined,
 				// The instance inspector reads names unscoped: not for a Logix
 				// routine's model, whose names resolve in its scope.
 				onInspect: model.scope
@@ -466,11 +507,19 @@
 			deletable:
 					editable &&
 					(n.id.startsWith('b:w.') ||
+						n.id.startsWith('b:n.') ||
 						n.id.startsWith('c:') ||
 						n.id.startsWith('f:') ||
 						n.id.startsWith('cm:') ||
 						n.id.startsWith('g:'))
 		})));
+		const byId = new Map(placed.map(n => [n.id, n]));
+		const sources = new Map<string, ModelEdge[]>();
+		for (const e of modelEdges) {
+			const incoming = sources.get(e.to) ?? [];
+			incoming.push(e);
+			sources.set(e.to, incoming);
+		}
 		const srcWire = new Map(placed.map((n) => [n.id, !!n.wire]));
 		edges = modelEdges.map((e, i) => ({
 			id: `${e.from}|${e.fromPin ?? ''}|${e.to}|${e.toPin ?? ''}|${i}`,
@@ -483,6 +532,8 @@
 			data: {
 				e,
 				lane: laneIdx.get(e),
+				power: !isDiff && e.toPin === '1' && byId.get(e.to)?.timerSlot !== undefined
+					? () => fbdInputValue(byId, sources, e) === true : undefined,
 				editable,
 				showWireLabel: !!e.wire && !srcWire.get(e.from)
 			}
@@ -498,9 +549,9 @@
 	}
 
 	type Msg =
-		| { type: 'model'; model: FbdModel; title?: string; source?: string; readOnly?: boolean }
+		| { type: 'model'; model: FbdModel; title?: string; source?: string; readOnly?: boolean; resource?: string; desktopLiteralEdits?: boolean }
 		| { type: 'diff'; base: FbdModel; head: FbdModel; title?: string }
-		| { type: 'ldModel'; model: LdModel; title?: string; readOnly?: boolean; readOnlyLabel?: string; version?: number }
+		| { type: 'ldModel'; model: LdModel; title?: string; readOnly?: boolean; readOnlyLabel?: string; version?: number; resource?: string }
 		| { type: 'ldDiff'; base: LdModel; head: LdModel; title?: string }
 		| { type: 'sfcModel'; model: SfcModel; title?: string }
 		| { type: 'sfcDiff'; base: SfcModel; head: SfcModel; title?: string }
@@ -513,13 +564,29 @@
 		setSeedPou(blank ? seedName : undefined);
 	}
 
+	type DiagramLiveFrame = Parameters<typeof setLive>[0] & { resource?: string };
+	let diagramResource: string | undefined;
+	let diagramLiveFrame: DiagramLiveFrame | undefined;
+
+	function refreshDiagramLive() {
+		if (!diagramLiveFrame) return;
+		// A reusable preview can render a new document before the next FINS
+		// sample arrives. Keep the old document's values out of the new one.
+		setLive(diagramLiveFrame.readOnly && diagramLiveFrame.resource !== diagramResource
+			? { ...diagramLiveFrame, enabled: false, fresh: false, values: {} }
+			: diagramLiveFrame);
+	}
+
 	function show(msg: Msg) {
+		diagramResource = 'resource' in msg ? msg.resource : undefined;
+		refreshDiagramLive();
 		if (msg.title !== undefined) file = msg.title;
 		if (msg.type === 'model') {
 			mode = 'fbd';
 			// A Logix FBD routine draws read-only, live values and all.
 			readOnly = !!msg.readOnly;
 			fbdSource = msg.source;
+			desktopLiteralEdits = msg.desktopLiteralEdits ?? true;
 			noteBlank(msg.model.blank, msg.title);
 			title = (msg.model.name ? msg.model.name + ' — ' : '') + (msg.title ?? '');
 			error = '';
@@ -647,7 +714,7 @@
 		const msg = ev.data as
 			| Msg
 			| { type: 'diagnostics'; diags?: Diag[] }
-			| { type: 'liveValues'; enabled?: boolean; fresh?: boolean; starting?: boolean; values?: Record<string, unknown>; forced?: Record<string, unknown>; types?: FlatTypes; monitors?: Record<string, string>; fbCandidates?: Record<string, string[]> }
+			| { type: 'liveValues'; enabled?: boolean; fresh?: boolean; starting?: boolean; readOnly?: boolean; resource?: string; values?: Record<string, unknown>; forced?: Record<string, unknown>; types?: FlatTypes; monitors?: Record<string, string>; fbCandidates?: Record<string, string[]> }
 			| OmronWatchMessage
 			| { type: 'syncState'; state?: string };
 		if (!msg?.type) return;
@@ -661,7 +728,10 @@
 		}
 		if (msg.type === 'liveValues') {
 			// Store-only update: FbdNode pills react directly, no node rebuild.
-			setLive({ enabled: !!msg.enabled, fresh: !!msg.fresh, starting: !!msg.starting, values: msg.values ?? {}, forced: msg.forced ?? {}, types: msg.types ?? {}, monitors: msg.monitors, fbCandidates: msg.fbCandidates });
+			diagramLiveFrame = { enabled: !!msg.enabled, fresh: !!msg.fresh, starting: !!msg.starting,
+				readOnly: msg.readOnly, resource: msg.resource, values: msg.values ?? {}, forced: msg.forced,
+				types: msg.types, monitors: msg.monitors, fbCandidates: msg.fbCandidates };
+			refreshDiagramLive();
 			return;
 		}
 		if (msg.type === 'diagnostics') {
@@ -743,7 +813,7 @@
 	// model will get; a ghost chip (a setLayout of a g: id) lands at the
 	// same spot when there is one.
 	function postPalette(op: FbdEditOp) {
-		if (op.type === 'insertStatement' && lastSnapshot) {
+		if ((op.type === 'insertStatement' || op.type === 'insertCJ1') && lastSnapshot) {
 			pendingPlace = { before: lastSnapshot, frames: lastFrames, spot: placeAt, at: Date.now() };
 		} else if (op.type === 'setLayout' && placeAt && op.entries?.length === 1 && op.entries[0].node.startsWith('g:')) {
 			op = { ...op, entries: [{ node: op.entries[0].node, ...placeAt }] };
@@ -876,7 +946,7 @@
 		// One variable chip selected: tell the host its tag (Set Live Value /
 		// Force act on it while the diagram has focus; T toggles it). A diff
 		// is a review, so nothing there.
-		const tag = !diffing && sel.length === 1 ? ((sel[0].data as { liveTag?: string } | undefined)?.liveTag ?? undefined) : undefined;
+		const tag = !diffing && !live.readOnly && sel.length === 1 ? ((sel[0].data as { liveTag?: string } | undefined)?.liveTag ?? undefined) : undefined;
 		if (tag !== fbdSelTag) {
 			fbdSelTag = tag;
 			vscode.postMessage({ type: 'diagramSelection', tag: tag ?? null });
@@ -894,8 +964,11 @@
 	// the source and the copies land at the end of the FBD block.
 	type FbdClip = { nodes: string[]; source?: string; cut?: boolean };
 	// (selectedIds / fbdSource are declared with the other state up top.)
+	function clipboardSelection(): string[] {
+		return selectedIds.filter((id) => knownIds.has(id) && (desktopLiteralEdits || !id.startsWith('k:')));
+	}
 	function copySelection(cut = false): boolean {
-		const ids = selectedIds.filter((id) => knownIds.has(id));
+		const ids = clipboardSelection();
 		if (!ids.length) return false;
 		writeClip('fbd', { nodes: ids, source: fbdSource, cut } satisfies FbdClip);
 		return true;
@@ -903,7 +976,7 @@
 	function cutSelection(): boolean {
 		if (!copySelection(true)) return false;
 		// The same batched delete the Del key posts (onbeforedelete).
-		postOp({ type: 'deleteNode', nodes: selectedIds.filter((id) => knownIds.has(id)) });
+		postOp({ type: 'deleteNode', nodes: clipboardSelection() });
 		return true;
 	}
 	async function pasteClip() {
@@ -928,7 +1001,7 @@
 		if (typingTarget(ev)) return;
 		// T: Toggle Bit on the selected chip's tag (Ctrl+T is the workbench
 		// keybinding's; a live action, never an edit).
-		if (isToggleKey(ev) && fbdSelTag) {
+		if (!live.readOnly && isToggleKey(ev) && fbdSelTag) {
 			vscode.postMessage({ type: 'toggleBit', tag: fbdSelTag });
 			ev.preventDefault();
 			return;
@@ -1117,7 +1190,7 @@
 		</SvelteFlow>
 	</div>
 	{/if}
-	<Palette bind:open={paletteOpen} vars={varList} tags={projectTags} {fbTypes} funcs={userFuncs} insts={fbInsts} taken={takenNames} {ghostSpot} net={mode === 'fbd' ? activeNet : undefined} post={postPalette} />
+	<Palette bind:open={paletteOpen} vars={varList} tags={projectTags} {fbTypes} {omronInstructions} funcs={userFuncs} insts={fbInsts} taken={takenNames} {ghostSpot} net={mode === 'fbd' ? activeNet : undefined} post={postPalette} />
 	{#if !omron}
 	<VarsPanel
 		bind:open={varsOpen}

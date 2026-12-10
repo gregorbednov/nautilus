@@ -156,8 +156,8 @@ export class LogixDeploy implements vscode.Disposable {
 
   /** Push the program as an online edit: the routine's rungs replaced and
    * finalized in the running controller, which keeps its mode. */
-  async onlineEdit(): Promise<void> {
-    const prog = await this.online.programForLogix("push as an online edit");
+  async onlineEdit(target?: vscode.Uri): Promise<void> {
+    const prog = await this.online.programForLogix("push as an online edit", target);
     if (!prog) return;
     const info = await this.logixInfo(prog.dir, "an online edit");
     if (!info) return;

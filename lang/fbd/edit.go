@@ -30,6 +30,7 @@ type TextEdit struct {
 // EditOp is one structural edit, addressed by render-model ids:
 //
 //	setLiteral  Node (a k: constant chip), Value
+//	setPinLiteral  To/ToPin, Value
 //	toggleNot   To/ToPin (+From/FromPin to disambiguate fan-in)
 //	rewire      To/ToPin (+From/FromPin), Source node id (+SourcePin for FBs)
 //	rename      Node (b:w.* wire or f:* instance), NewName
@@ -127,6 +128,15 @@ func (b *modelBuilder) applyOp(op EditOp) ([]TextEdit, error) {
 	switch op.Type {
 	case "setLiteral":
 		return b.opSetLiteral(op)
+	case "setPinLiteral":
+		if !nativeInstructions {
+			break
+		}
+		value := strings.TrimSpace(op.Value)
+		if !isLiteral(value) {
+			return nil, fmt.Errorf("fbd edit: %q is not a literal value", value)
+		}
+		return b.rewireInput(op, value)
 	case "toggleNot":
 		return b.opToggleNot(op)
 	case "rewire":
@@ -269,21 +279,29 @@ func (b *modelBuilder) opRewire(op EditOp) ([]TextEdit, error) {
 	if strings.HasPrefix(op.To, "g:out.") {
 		return b.wireGhostCoil(op)
 	}
+	ref, err := b.refText(op.Source, op.SourcePin)
+	if err != nil {
+		return nil, err
+	}
+	return b.rewireInput(op, ref)
+}
+
+func (b *modelBuilder) rewireInput(op EditOp, ref string) ([]TextEdit, error) {
 	e, err := b.findEdge(op)
 	if err != nil {
 		// Dropping a wire on a currently-unwired FB input pin ADDS the named
 		// argument to the call — how a freshly inserted block gets hooked up.
-		if strings.HasPrefix(op.To, "f:") && strings.Contains(err.Error(), "no connection") {
-			return b.wireNewFBPin(op)
+		var edits []TextEdit
+		switch {
+		case strings.HasPrefix(op.To, "f:") && strings.Contains(err.Error(), "no connection"):
+			edits, err = b.wireNewFBPin(op, ref)
+		case strings.EqualFold(op.ToPin, "EN") && strings.Contains(err.Error(), "no connection"):
+			edits, err = b.wireNewEN(op, ref)
 		}
-		if strings.EqualFold(op.ToPin, "EN") && strings.Contains(err.Error(), "no connection") {
-			return b.wireNewEN(op)
+		if err != nil {
+			return nil, err
 		}
-		return nil, err
-	}
-	ref, err := b.refText(op.Source, op.SourcePin)
-	if err != nil {
-		return nil, err
+		return append(edits, b.ghostConsumed(op.Source)...), nil
 	}
 	if ref == e.Arg.Text {
 		return nil, nil
@@ -317,7 +335,7 @@ func (b *modelBuilder) opRewire(op EditOp) ([]TextEdit, error) {
 
 // wireNewFBPin appends "PIN := ref" to an FB call for a pin that has no
 // argument yet.
-func (b *modelBuilder) wireNewFBPin(op EditOp) ([]TextEdit, error) {
+func (b *modelBuilder) wireNewFBPin(op EditOp, ref string) ([]TextEdit, error) {
 	inst := strings.TrimPrefix(op.To, "f:")
 	fbNode, ok := b.nodes[op.To]
 	if !ok {
@@ -333,15 +351,15 @@ func (b *modelBuilder) wireNewFBPin(op EditOp) ([]TextEdit, error) {
 	if !valid {
 		return nil, fmt.Errorf("fbd edit: %s has no input pin %q", inst, op.ToPin)
 	}
-	ref, err := b.refText(op.Source, op.SourcePin)
-	if err != nil {
-		return nil, err
-	}
 	for _, n := range b.nl.nodes {
-		if n.isCall && n.inst == inst && len(n.args) > 0 {
-			l, c := n.args[len(n.args)-1].val.end()
-			return append([]TextEdit{{Line: l, Col: c, EndLine: l, EndCol: c,
-				NewText: ", " + op.ToPin + " := " + ref}}, b.ghostConsumed(op.Source)...), nil
+		if n.isCall && n.inst == inst {
+			l, c := n.close.line, n.close.col
+			text := op.ToPin + " := " + ref
+			if len(n.args) > 0 {
+				l, c = n.args[len(n.args)-1].val.end()
+				text = ", " + text
+			}
+			return []TextEdit{{Line: l, Col: c, EndLine: l, EndCol: c, NewText: text}}, nil
 		}
 	}
 	return nil, fmt.Errorf("fbd edit: %s has no call statement to extend", inst)
@@ -349,22 +367,17 @@ func (b *modelBuilder) wireNewFBPin(op EditOp) ([]TextEdit, error) {
 
 // wireNewEN binds a function block's EN (its execution control) for the
 // first time: `EN := ref` goes in first, where the diagram draws the pin.
-func (b *modelBuilder) wireNewEN(op EditOp) ([]TextEdit, error) {
+func (b *modelBuilder) wireNewEN(op EditOp, ref string) ([]TextEdit, error) {
 	call, ok := b.exprOf[op.To]
 	if !ok {
 		return nil, fmt.Errorf("fbd edit: %q has no EN to wire", op.To)
-	}
-	ref, err := b.refText(op.Source, op.SourcePin)
-	if err != nil {
-		return nil, err
 	}
 	text := "EN := " + ref
 	if len(call.items) > 0 {
 		text += ", "
 	}
 	at := call.open
-	return append([]TextEdit{{Line: at.line, Col: at.col, EndLine: at.line, EndCol: at.col, NewText: text}},
-		b.ghostConsumed(op.Source)...), nil
+	return []TextEdit{{Line: at.line, Col: at.col, EndLine: at.line, EndCol: at.col, NewText: text}}, nil
 }
 
 // refText is the netlist expression that reads a node's output: the variable
@@ -375,7 +388,12 @@ func (b *modelBuilder) refText(nodeID, pin string) (string, error) {
 		return "", fmt.Errorf("fbd edit: unknown source %q", nodeID)
 	}
 	switch n.Kind {
-	case "input", "coil":
+	case "input":
+		if n.Wire != "" {
+			return n.Wire, nil
+		}
+		return n.Label, nil
+	case "coil":
 		return n.Label, nil
 	case "fb":
 		if pin == "" {
@@ -732,6 +750,13 @@ func mergeDeletes(edits []TextEdit) []TextEdit {
 // the layout-id prefixes the deletion orphans.
 func (b *modelBuilder) deleteTargets(id string) ([]TextEdit, []string, error) {
 	switch {
+	case nativeInstructions && strings.HasPrefix(id, "b:n."):
+		for _, n := range b.nl.nodes {
+			if n.native && nativeNodeID(n) == id {
+				return []TextEdit{b.deleteSpan(n.span)}, []string{id}, nil
+			}
+		}
+		return nil, nil, fmt.Errorf("fbd edit: no such CJ1 instruction %q", id)
 	case strings.HasPrefix(id, "b:w."):
 		name := strings.TrimPrefix(id, "b:w.")
 		span, ok := b.nl.wireSpan[name]

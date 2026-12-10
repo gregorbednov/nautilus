@@ -15,6 +15,7 @@ import { followActiveDoc } from "./previewFollow";
 import { cliCommand, cliExecOptions, cliMissingMessage, isMissing } from "./cli";
 import { graphArgs, isL5X, noLadderNote, type GraphAnswer } from "./l5xRouting";
 import { LiveValues } from "./liveValues";
+import { editOmronMnemonics, insertOmronMnemonic } from "./omronCatalog";
 import { OmronWatch, omronSourceKey } from "./omronWatch";
 import {
   addSyncTarget,
@@ -38,7 +39,7 @@ import { findReferencesFromDiagram, isXrefMessage, onProjectTagsChange, postDesc
 export function ldGraph(source: string | Uint8Array, at?: string): Promise<{ model?: unknown; error?: string; kind?: string; routines?: number }> {
   const cli = cliCommand();
   const omron = isOmronCXT(at);
-  const args = omron ? ["omron", "graph", "-"] : graphArgs(at);
+  const args = omron ? ["omron", "graph", "-project", dirname(at!), "-"] : graphArgs(at);
   return new Promise((resolve) => {
     const child = execFile(cli, args, cliExecOptions(), (err, stdout, stderr) => {
       try {
@@ -188,7 +189,10 @@ async function editOmronRung(doc: vscode.TextDocument, msg: OmronRungMessage): P
     const fb = op.type === "insertFBCall" || op.type === "rebindFBCall"
       ? { fb: op.fb, projectDir: dirname(doc.uri.fsPath) }
       : {};
-    child.stdin?.end(JSON.stringify({ source, path: msg.path, op: msg.op, ...fb }));
+    const native = op.type === "replaceMnemonics"
+      ? { text: (msg.op as { text: string }).text, projectDir: dirname(doc.uri.fsPath) }
+      : {};
+    child.stdin?.end(JSON.stringify({ source, path: msg.path, op: msg.op, ...fb, ...native }));
   });
   if (doc.isClosed || doc.version !== msg.version) {
     throw new Error("The CXT changed. Wait for the diagram to refresh and try again.");
@@ -241,6 +245,7 @@ async function postLdModel(webview: vscode.Webview, doc: vscode.TextDocument, wa
   } else {
     void webview.postMessage({
       type: "ldModel",
+      resource: doc.uri.toString(),
       model: res.model,
       title: docTitle(doc),
       readOnly: isL5XDoc(doc) || (omron && (!canEditOmron || !(res.model as { cxt?: unknown })?.cxt)),
@@ -306,7 +311,21 @@ export class LdEditorProvider implements vscode.CustomTextEditorProvider {
         }
         if (msg?.type === "omronEditRung" || msg?.type === "omronSaveSource") void editInOrder(async () => {
           try {
-            if (msg.type === "omronEditRung") await editOmronRung(document, msg as OmronRungMessage);
+            if (msg.type === "omronEditRung") {
+              const op = msg.op as { type?: string; mnemonics?: string[]; mnemonic?: string; operands?: string[] };
+              if (op?.type === "insertCxtInstruction") {
+                if (!op.mnemonic || !op.mnemonics) throw new Error("Select a CXT rung with mnemonic source.");
+                const text = await insertOmronMnemonic(dirname(document.uri.fsPath), op.mnemonics, op.mnemonic, op.operands ?? []);
+                await editOmronRung(document, { ...msg as OmronRungMessage, op: { type: "replaceMnemonics", text } });
+              } else if (op?.type === "editCxtMnemonics" && op.mnemonics) {
+                const text = await editOmronMnemonics(op.mnemonics);
+                if (text !== undefined) {
+                  await editOmronRung(document, { ...msg as OmronRungMessage, op: { type: "replaceMnemonics", text } });
+                }
+              } else {
+                await editOmronRung(document, msg as OmronRungMessage);
+              }
+            }
             else if (document.isDirty && !await document.save()) throw new Error("VS Code could not save this CXT file.");
           } catch (error) {
             void vscode.window.showWarningMessage(error instanceof Error ? error.message : String(error));
@@ -337,7 +356,7 @@ export class LdEditorProvider implements vscode.CustomTextEditorProvider {
       diagSub.dispose();
       syncSub?.dispose();
     });
-    if (!omron) attachLiveValues(this.live, panel);
+    if (!omron) attachLiveValues(this.live, panel, () => document.uri);
 
     // An L5X with nothing to draw as ladder (the importer's hardware.L5X,
     // or FBD/ST routines only) opens as text with a note, not as an error.
@@ -585,7 +604,7 @@ export class LdPreview implements vscode.Disposable {
       this.panel.webview.onDidReceiveMessage(onMessage);
       // The same keys when they reach the workbench instead (diagramKeys.ts).
       registerPreviewKeys(this.panel, (action) => onMessage({ type: "diagramKey", action } as { type?: string }));
-      attachLiveValues(this.live, this.panel);
+      attachLiveValues(this.live, this.panel, () => this.docUri);
       const sync = addSyncTarget(this.panel.webview, () => this.docUri);
       const panel = this.panel;
       this.panel.onDidDispose(() => {

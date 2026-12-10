@@ -30,6 +30,11 @@ func CompileCXPFBDefinition(profile codec.Profile, doc *cxp.Document, path strin
 	if err != nil {
 		return nil, err
 	}
+	return makeFBDefinition(profile, source, number, compiled)
+}
+
+func makeFBDefinition(profile codec.Profile, source *cxp.FBDefinitionSource, number int, compiled *FBDefinitionBody) (*FBDefinition, error) {
+	path := source.Path
 	entry, exit, err := fbcode.DefinitionEnvelope(8, source.TaskID)
 	if err != nil {
 		return nil, err

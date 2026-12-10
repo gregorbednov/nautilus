@@ -215,3 +215,20 @@ test('FBD: a blank main.fbd seeds PROGRAM Main, the name naut new would give it 
 		assert.deepEqual(await opsPosted(b, fbdOps, 1), [{ type: 'init', pou: 'Main' }]);
 	});
 });
+
+test('FBD sets a TIME constant directly on a free TON input', async () => {
+	await withPage(async (b) => {
+		const model = {
+			...ENO,
+			edges: ENO.edges.filter(e => e.to !== 'f:t1' || e.toPin !== 'PT'),
+		};
+		await deliver(b, { type: 'model', model, title: 'main.fbd' });
+		const pt = await center(b, '.block[data-id="f:t1"] .pin.in[data-fbd-input="PT"]');
+		await b.dblclick(pt.x, pt.y);
+		await typeText(b, 'T#1s');
+		await key(b, 'Enter', 'Enter', 13);
+		assert.deepEqual(await opsPosted(b, fbdOps, 1), [
+			{ type: 'setPinLiteral', to: 'f:t1', toPin: 'PT', value: 'T#1s' }
+		]);
+	});
+});

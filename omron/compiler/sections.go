@@ -68,5 +68,11 @@ func CompileCXPSectionedProgramBody(profile codec.Profile, doc *cxp.Document, pr
 	if next != len(body.Spans) {
 		return nil, failure(Diagnostic{Rung: program}, "section-unqualified", "source spans do not follow declared sections", ErrStructure)
 	}
+	for _, span := range body.Generated {
+		words := body.Words[span.OffsetWords : span.OffsetWords+span.LengthWords]
+		span.OffsetWords = len(result.Words)
+		result.Generated = append(result.Generated, span)
+		result.Words = append(result.Words, words...)
+	}
 	return result, nil
 }

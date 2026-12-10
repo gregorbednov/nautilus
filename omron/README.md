@@ -2,6 +2,13 @@
 
 ## Create and build a CJ1 project
 
+For a project using `nautilus.yaml` and standard LD, FBD or ST source, see
+the [Omron CJ1 backend guide](../docs/design/omron-cj1-backend.md).
+Pass `-iec ld`, `-iec fbd` or `-iec st` to `naut omron new-project`.
+The IEC starter includes `settings.json` for the CJ1 image allocations.
+An existing directory with `cj1.json` keeps its CXT or ST/IL build path,
+including when it contains a separate Nautilus manifest.
+
 In Nautilus VS Code, choose **Create Project… → Omron CJ1**, select the CPU
 and timer mode, then create an empty task or import a CXP/CXT and its N1
 settings JSON. Open the new folder. **Build Omron CJ1 Project** saves edits to

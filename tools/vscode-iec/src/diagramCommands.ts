@@ -11,7 +11,7 @@ import { afterTextTabClosed, nextSnapshot, GuardedDoc } from "./sourceGuard";
 
 /** The URI a title-bar command acts on: VS Code passes the editor's resource
  * when the button is clicked; from the palette, use the active tab. */
-function targetUri(arg: unknown): vscode.Uri | undefined {
+export function editorResourceUri(arg?: unknown): vscode.Uri | undefined {
   if (arg instanceof vscode.Uri) return arg;
   const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
   if (input instanceof vscode.TabInputText || input instanceof vscode.TabInputCustom) return input.uri;
@@ -22,7 +22,7 @@ function targetUri(arg: unknown): vscode.Uri | undefined {
  * With…", which also carries unsaved changes over — both editors share the
  * one TextDocument). */
 async function openAsDiagram(arg: unknown): Promise<void> {
-  const uri = targetUri(arg);
+  const uri = editorResourceUri(arg);
   if (!uri) return;
   const doc = await vscode.workspace.openTextDocument(uri);
   const viewType = diagramViewTypeFor(doc.languageId);
@@ -59,7 +59,7 @@ async function openAsDiagram(arg: unknown): Promise<void> {
 
 /** Diagram editor → its text, side by side, so both stay in view. */
 async function showSource(arg: unknown): Promise<void> {
-  const uri = targetUri(arg);
+  const uri = editorResourceUri(arg);
   if (!uri) return;
   const doc = await vscode.workspace.openTextDocument(uri);
   guard(doc);

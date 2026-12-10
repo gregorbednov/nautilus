@@ -2,12 +2,16 @@ package fbd
 
 import (
 	"fmt"
+	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/joyautomation/nautilus/lang/fbcatalog"
 	"github.com/joyautomation/nautilus/lang/ir"
 	"github.com/joyautomation/nautilus/lang/st"
 )
+
+const nativeInstructions = runtime.GOOS != "js"
 
 // netlist is a parsed FBD body: wire definitions, FB instance declarations,
 // FB invocations, and coils, in source order.
@@ -62,13 +66,15 @@ type fbDecl struct {
 // call or a coil.
 type node struct {
 	isCall bool
+	native bool
 	net    int     // the network it is in
 	line   int     // 1-based source line of the statement, for diagnostics
 	lhs    exprPos // the leading name token (target / instance), for rename
 	span   exprPos // the whole statement, for delete
 	// call: inst(pin := expr, ...)
-	inst string
-	args []namedArg
+	inst  string
+	args  []namedArg
+	close exprPos // closing parenthesis of the call
 	// coil: target := expr
 	target string
 	source expr
@@ -213,7 +219,7 @@ func (nl *netlist) foldNames() {
 		add(d.name)
 	}
 	for _, n := range nl.nodes {
-		if n.isCall && !strings.ContainsAny(n.inst, "[.") {
+		if n.isCall && !n.native && !strings.ContainsAny(n.inst, "[.") {
 			add(n.inst)
 		}
 	}
@@ -260,7 +266,9 @@ func (nl *netlist) foldNames() {
 	for i := range nl.nodes {
 		n := &nl.nodes[i]
 		if n.isCall {
-			n.inst = fix(n.inst)
+			if !n.native {
+				n.inst = fix(n.inst)
+			}
 			for j := range n.args {
 				if !n.args[j].out {
 					n.args[j].val = walk(n.args[j].val)
@@ -348,7 +356,21 @@ func (p *netParser) item(nl *netlist) error {
 	if p.atNetworkHeader() {
 		return p.networkHeader(nl)
 	}
+	// CALL is a statement marker only before a target instruction call.
+	// Existing FBD instances and tags, including CALL and CJ1_* names,
+	// retain their ordinary grammar.
+	native := nativeInstructions && strings.EqualFold(p.peek().Literal, "CALL") && p.pos+2 < len(p.toks) &&
+		p.toks[p.pos+1].Type == st.TokenIdent && p.toks[p.pos+1].Line == p.peek().Line &&
+		strings.HasPrefix(strings.ToUpper(p.toks[p.pos+1].Literal), "CJ1_") &&
+		p.toks[p.pos+2].Type == st.TokenLParen
+	if nativeInstructions && native {
+		p.next()
+	}
 	lhsAt := p.here()
+	stmtAt := lhsAt
+	if nativeInstructions && native {
+		stmtAt.col = p.toks[p.pos-1].Col
+	}
 	line := lhsAt.line
 	name := p.next().Literal
 	lhs := lhsAt
@@ -368,7 +390,7 @@ func (p *netParser) item(nl *netlist) error {
 				return err
 			}
 			lhs = p.span(lhsAt)
-			nl.nodes = append(nl.nodes, node{isCall: true, inst: text, args: args, line: line, lhs: lhs, net: nl.curNet()})
+			nl.nodes = append(nl.nodes, node{isCall: true, inst: text, args: args, close: p.callClose(), line: line, lhs: lhs, net: nl.curNet()})
 			if p.at(st.TokenSemicolon) {
 				p.next()
 			}
@@ -424,15 +446,21 @@ func (p *netParser) item(nl *netlist) error {
 			if err != nil {
 				return err
 			}
-			nl.nodes = append(nl.nodes, node{isCall: true, inst: name, args: args, line: line, lhs: lhs, net: nl.curNet()})
+			nl.nodes = append(nl.nodes, node{isCall: true, inst: name, args: args, close: p.callClose(), line: line, lhs: lhs, net: nl.curNet()})
 			nodeIdx = len(nl.nodes) - 1
 		}
-	case st.TokenLParen: // FB call: inst(pin := ..., ...)
-		args, err := p.namedArgs()
+	case st.TokenLParen:
+		var args []namedArg
+		var err error
+		if nativeInstructions && native {
+			args, err = p.nativeArgs()
+		} else {
+			args, err = p.namedArgs()
+		}
 		if err != nil {
 			return err
 		}
-		nl.nodes = append(nl.nodes, node{isCall: true, inst: name, args: args, line: line, lhs: lhs, net: nl.curNet()})
+		nl.nodes = append(nl.nodes, node{isCall: true, native: native, inst: name, args: args, close: p.callClose(), line: line, lhs: lhs, net: nl.curNet()})
 		nodeIdx = len(nl.nodes) - 1
 	default:
 		return p.posErr(fmt.Sprintf("expected '=', ':=', ':', or '(' after %q", name))
@@ -443,7 +471,7 @@ func (p *netParser) item(nl *netlist) error {
 	nl.networks[nl.curNet()].stmts++
 	// Close the whole-statement span (through the trailing ';') and record
 	// the edit anchors on whatever this item produced.
-	span := p.span(lhsAt)
+	span := p.span(stmtAt)
 	switch kind {
 	case "wire":
 		nl.wirePos[name] = lhs
@@ -496,6 +524,32 @@ func (p *netParser) networkHeader(nl *netlist) error {
 	}
 	nl.networks = append(nl.networks, n)
 	return nil
+}
+
+// nativeArgs uses the same expression and wire grammar as ordinary FBD pins.
+func (p *netParser) nativeArgs() ([]namedArg, error) {
+	p.next() // (
+	var args []namedArg
+	for !p.at(st.TokenRParen) {
+		e, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, namedArg{pin: strconv.Itoa(len(args) + 1), val: e})
+		if !p.at(st.TokenComma) {
+			break
+		}
+		p.next()
+	}
+	if !p.at(st.TokenRParen) {
+		return nil, p.posErr("expected ')' after CJ1 instruction operands")
+	}
+	p.next()
+	return args, nil
+}
+
+func (p *netParser) callClose() exprPos {
+	return exprPos{line: p.lastEndLine, col: p.lastEndCol - 1}
 }
 
 // namedArgs parses "(pin := expr, ...)".

@@ -87,6 +87,8 @@ type Rung struct {
 	// overlay needs it because a Logix rung names a program tag bare
 	// ("Counts") while a served tag store holds it as MainProgram_Counts.
 	Scope string `json:"scope,omitempty"`
+	// Terminal marks a native program terminator row in an imported diagram.
+	Terminal bool `json:"terminal,omitempty"`
 	// Inline marks a one-line rung — elements on the RUNG header itself.
 	// An edit rewrites it in place, keeping the author's one-line style.
 	Inline  bool `json:"inline,omitempty"`
@@ -298,6 +300,10 @@ func toElements(elems []any, res *resolver, ec *edgeCtx) []Element {
 			out = append(out, b)
 		case coilEl:
 			out = append(out, Element{Kind: "coil", Ref: x.ref, Mode: x.mode})
+		case nativeEl:
+			if nativeInstructions {
+				out = append(out, Element{Kind: "native", Fn: x.call, Args: x.args})
+			}
 		case assignEl:
 			out = append(out, Element{Kind: "assign", Text: x.text})
 		}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 
@@ -49,6 +50,7 @@ type Server struct {
 	// published there about the manifest's tags (publishManifestDiags).
 	manifestDiags map[string]map[string][]Diagnostic
 	statics       []CompletionItem
+	checkDocument DocumentChecker
 	exited        bool
 	shutdown      bool
 }
@@ -66,10 +68,27 @@ type document struct {
 
 // Serve runs a session until the client disconnects or sends exit.
 func Serve(r io.Reader, w io.Writer) error {
+	return ServeWithChecker(r, w, nil)
+}
+
+// DocumentFinding is an error in the original buffer, at a 1-based line.
+type DocumentFinding struct {
+	Line    int
+	Code    string
+	Source  string
+	Message string
+}
+
+// DocumentChecker lets the CLI select the compiler for a task. A handled
+// document uses the target's diagnostics and keeps the shared symbol index.
+type DocumentChecker func(path, text string) (finding *DocumentFinding, handled bool)
+
+func ServeWithChecker(r io.Reader, w io.Writer, check DocumentChecker) error {
 	s := &Server{
-		w:       &writer{out: w},
-		docs:    map[string]*document{},
-		statics: staticCompletions(),
+		w:             &writer{out: w},
+		docs:          map[string]*document{},
+		statics:       staticCompletions(),
+		checkDocument: check,
 	}
 	in := bufio.NewReader(r)
 	for !s.exited {
@@ -189,6 +208,19 @@ func (s *Server) setDocument(uri, text string) {
 	}
 	s.docs[uri] = doc
 	diags := doc.an.Diags
+	libDiags := doc.an.libDiags
+	if runtime.GOOS != "js" && isFile && s.checkDocument != nil {
+		if finding, handled := s.checkDocument(path, text); handled {
+			diags = nil
+			libDiags = nil
+			if finding != nil {
+				diags = []Diagnostic{{
+					Range: lineRange(text, finding.Line), Severity: SeverityError,
+					Code: finding.Code, Source: finding.Source, Message: finding.Message,
+				}}
+			}
+		}
+	}
 	// A project deployed to a Logix controller also gets the target's
 	// rules, on a buffer that compiles (logix.go).
 	if isFile && !hasErrors(diags) && logixTarget(path) {
@@ -202,7 +234,7 @@ func (s *Server) setDocument(uri, text string) {
 	s.w.notify("textDocument/publishDiagnostics", PublishDiagnosticsParams{
 		URI: uri, Diagnostics: nonNil(diags),
 	})
-	s.publishLibDiags(uri, doc.an.libDiags)
+	s.publishLibDiags(uri, libDiags)
 	if isFile {
 		s.publishManifestDiags(path)
 	}
