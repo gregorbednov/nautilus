@@ -11,8 +11,8 @@
 //   - writes:    every scalar type written and read back, a read-only node
 //     refused on a healthy session;
 //   - remap:     a binding carrying a wrong namespace index read by URI;
-//   - restart:   `docker restart` (a clean close): __Online falls, delivered
-//     values go Stale, and both come back on their own;
+//   - restart:   stop the container, observe __Online fall and values go
+//     Stale, then start the container and verify that both recover;
 //   - blackhole: `docker pause` (a power cycle as the wire sees it: no FIN,
 //     no RST, just silence): the same, detected by the request timeout;
 //
@@ -703,9 +703,43 @@ type container struct {
 
 func (c *container) url() string { return fmt.Sprintf("opc.tcp://127.0.0.1:%d%s", c.port, c.path) }
 
+func TestContainerRestartWaitsForStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "docker.log")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("NAUTILUS_TEST_DOCKER_LOG", logPath)
+	script := "#!" + shell + "\n" + `printf '%s\n' "$*" >> "$NAUTILUS_TEST_DOCKER_LOG"` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	checkCommands := func(want string) {
+		t.Helper()
+		got, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Fatalf("docker commands = %q, want %q", got, want)
+		}
+	}
+
+	c := &container{name: "matrix-test"}
+	start := c.restart(t)
+	checkCommands("stop -t 1 matrix-test\n")
+	start()
+	checkCommands("stop -t 1 matrix-test\nstart matrix-test\n")
+}
+
 func (c *container) restart(t *testing.T) func() {
-	c.docker(t, "restart", "-t", "1", c.name)
-	return func() {}
+	c.docker(t, "stop", "-t", "1", c.name)
+	return func() { c.docker(t, "start", c.name) }
 }
 
 func (c *container) pause(t *testing.T)   { c.docker(t, "pause", c.name) }
