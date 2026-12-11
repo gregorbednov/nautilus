@@ -90,6 +90,12 @@ func (t *TargetConfig) Problems() []station.Problem {
 	if t.Logix != nil && t.Siemens != nil {
 		ps = append(ps, station.Problem{Path: "target", Message: "one kind at a time, not both logix and siemens"})
 	}
+	if t.Omron != nil {
+		if t.Logix != nil || t.Siemens != nil {
+			ps = append(ps, station.Problem{Path: "target", Message: "target.omron must be the only target"})
+		}
+		ps = append(ps, t.Omron.problems()...)
+	}
 	s := t.Siemens
 	if s == nil {
 		return ps

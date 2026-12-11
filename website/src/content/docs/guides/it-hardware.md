@@ -140,10 +140,77 @@ off, 4 restart — posted once on the change to a non-zero value; the program
 returns it to 0. Every command goes through the runtime's existing gates:
 the leader only, the write token, the HMI's confirm dialog. The first value
 seen after a start is a baseline that is never written, so `init: false` on
-an outlet command cannot switch the outlet off at boot. Automatic power
+an outlet command cannot switch the outlet off at boot. With or without
+`redundancy:`, a hung scan closes the gate (about 5 to 8 s into the
+hang): a command still queued for a slow device waits, and goes out when
+the scans complete again, unless it is older than `stale-after` by then.
+A command the program changes while the gate is closed (another task
+still scanning, or the moment between the scans resuming and the gate
+reopening) is not sent. The device row says so, and a warning names the
+tag and the source, at most once a minute per source. The next value
+after the gate reopens is a baseline, so a reset or power action is
+never sent twice; the device and the tag can then disagree until the
+program changes the command again. Automatic power
 actions from control logic are deliberately out of scope: a controller
 that can power-cycle the node it runs on is a loop, and fencing belongs to
 the cluster's own tooling.
+
+A write may say what it is: `kind: action` (the default: a reset, a
+reboot) or `kind: setting` (a level the device holds, such as
+`ifAdminStatus`), and a Redfish write may fix `value:` (1 to 4), the reset
+a wiring member of it sends. Neither changes the scalar command tag above;
+they shape a [struct-wiring command member](/guides/struct-wiring/#commands-on-snmp-and-redfish)
+that names the write. Once a member names a write, the write is the
+member's and its scalar tag is no longer bound.
+
+## Import as wiring
+
+Add `-wiring` to any of the three imports and the importer writes struct
+wiring in place of the tag file: an instance per struct tag, named after the
+tag (`SW1_Port03`, `NODE1_Fan2`), that [fills it](/guides/struct-wiring/#it-hardware-sources-and-fills).
+
+```sh
+naut snmp import --tag SW1 --host 192.168.1.2 --wiring
+# wrote snmp_wiring.yaml (<n> instance(s)) — compose it with `wiring-files: [snmp_wiring.yaml]`, …
+# wrote snmp_wiring_types.st — the types the wiring fills …
+```
+
+```yaml
+drivers:
+  - { type: snmp, manifest: snmp_manifest.yaml }
+wiring-files: [snmp_wiring.yaml]     # not tag-files: [tags/snmp.yaml]
+```
+
+The manifest is the same as without `-wiring`; the tag file is not written,
+because an instance fills the tag the tag file would have bound (keep both and
+the tag is declared twice). `snmp_wiring_types.st` holds one generated type
+per hardware type, extending it (`SwitchPortWired EXTENDS SwitchPort`), which
+the wiring's instances have, so a program's own members go in a type that
+`EXTENDS` that one. `--wiring-out` names the wiring file and `--wiring-driver`
+the `drivers:` entry its source names (default: the protocol's own name).
+
+**Writes stay off.** A manifest with no `writes:` gets no command member, so
+nothing the wiring does can write to the device. Where the manifest already
+declares writes (added by hand, in a reviewed diff, as above), `-wiring` wires
+them as declared and leaves them in the manifest, in your own format:
+
+- an action (SNMP default, every Redfish reset) is a BOOL `event:` member of a
+  generated `Cmd` group; a Redfish write that does not fix `value:` gets one
+  member per reset (`PowerOn`, `GracefulOff`, `ForceOff`, `Restart`), one that
+  does gets that one;
+- a `kind: setting` write is a level member of the type the device takes
+  (`BOOL`, or an integer);
+- tags with the same commands share a generated type, and a type with
+  commands in more than one shape is numbered (`PDUOutletWired1`, `…2`).
+
+The import's report names every write it wired and says its scalar command tag
+stops sending once the wiring is used: the member sends it, one write path per
+action. A write it cannot make a member of (an action with no `set:` `true:`
+entry and no way to know what a press sends, a setting on a member the type
+lacks) is named in the report and stays its scalar tag. A hardware type with a
+member named `Cmd` is refused, since the wiring's command group takes that
+name. If `writes:` names a tag the import does not make, the import stops and
+says which.
 
 ## The bench: recordings and stand-ins
 

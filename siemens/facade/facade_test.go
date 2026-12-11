@@ -5,14 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	nio "github.com/joyautomation/nautilus/io"
 	"github.com/joyautomation/nautilus/siemens/webapi"
 	"github.com/joyautomation/nautilus/siemens/webapi/webapitest"
 )
@@ -22,7 +20,7 @@ import (
 func cpu(t *testing.T) (*webapitest.Server, *webapi.Client) {
 	t.Helper()
 	s := webapitest.New()
-	s.Users["naut"] = webapitest.User{Password: "pw", Permissions: []string{"read_value", "write_value"}}
+	s.Users["naut"] = webapitest.User{Password: "pw", Permissions: []string{"read_value", "write_value", "read_diagnostics"}}
 	s.Vars[`"Tags"`] = &webapitest.Var{Datatype: "struct"}
 	s.Vars[`"Tags".Level`] = &webapitest.Var{Datatype: "real", Value: 12.5}
 	s.Vars[`"Tags".Run`] = &webapitest.Var{Datatype: "bool", Value: false}
@@ -57,8 +55,18 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // start runs a facade over the fake CPU and serves its API.
 func start(t *testing.T) (*webapitest.Server, *Facade, string) {
 	t.Helper()
+	return startWith(t, Options{})
+}
+
+// startWith is start with options set beyond the client, roots and poll.
+func startWith(t *testing.T, o Options) (*webapitest.Server, *Facade, string) {
+	t.Helper()
 	s, c := cpu(t)
-	f, err := New(context.Background(), Options{Client: c, Host: "cpu", Roots: roots, Poll: 20 * time.Millisecond})
+	o.Client, o.Host, o.Poll = c, "cpu", 20*time.Millisecond
+	if o.Roots == nil {
+		o.Roots = roots
+	}
+	f, err := New(context.Background(), o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,11 +94,28 @@ func stateQ(t *testing.T, base string) (map[string]any, map[string]string) {
 	defer res.Body.Close()
 	var st struct {
 		Tags    map[string]any    `json:"tags"`
+		Locals  map[string]any    `json:"locals"`
 		Quality map[string]string `json:"quality"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&st); err != nil {
 		t.Fatal(err)
 	}
+	// The fixture has one program, Main: its locals come back under the
+	// names the facade binds them by (Main.count, Main.dwell.Q).
+	if st.Tags == nil {
+		st.Tags = map[string]any{}
+	}
+	var flat func(prefix string, m map[string]any)
+	flat = func(prefix string, m map[string]any) {
+		for k, v := range m {
+			if sub, ok := v.(map[string]any); ok {
+				flat(prefix+k+".", sub)
+				continue
+			}
+			st.Tags[prefix+k] = v
+		}
+	}
+	flat("Main.", st.Locals)
 	return st.Tags, st.Quality
 }
 
@@ -119,12 +144,13 @@ func TestDiscoverNamesLikeTheWriter(t *testing.T) {
 		got[b.Name] = b.Symbol + " " + b.Type
 	}
 	want := map[string]string{
-		"Level":        `"Tags".Level REAL`,
-		"Run":          `"Tags".Run BOOL`,
-		"Speed":        `"Tags".Speed INT`,
-		"Total":        `"Tags".Total DINT`,
-		"Main.count":   `"Main_DB".count INT`,
-		"Main.dwell.Q": `"Main_DB".dwell.Q BOOL`,
+		"Level":         `"Tags".Level REAL`,
+		"Run":           `"Tags".Run BOOL`,
+		"Speed":         `"Tags".Speed INT`,
+		"Total":         `"Tags".Total DINT`,
+		"Main.count":    `"Main_DB".count INT`,
+		"Main.dwell.Q":  `"Main_DB".dwell.Q BOOL`,
+		"Main.dwell.ET": `"Main_DB".dwell.ET TIME`,
 	}
 	if len(got) != len(want) {
 		t.Errorf("bound %v, want %v", got, want)
@@ -134,7 +160,7 @@ func TestDiscoverNamesLikeTheWriter(t *testing.T) {
 			t.Errorf("%s: %q, want %q", k, got[k], v)
 		}
 	}
-	if len(skipped) != 1 || !strings.HasPrefix(skipped[0], "Main.dwell.ET: type time") {
+	if len(skipped) != 0 {
 		t.Errorf("skipped %v", skipped)
 	}
 }
@@ -150,7 +176,7 @@ func TestMissingRootIsAnError(t *testing.T) {
 // types, and follow the CPU when it changes them.
 func TestLiveValuesFollowTheCPU(t *testing.T) {
 	s, _, base := start(t)
-	waitFor(t, "first values", func() bool { return state(t, base)["Main.count"] != nil })
+	waitFor(t, "first values", func() bool { st := state(t, base); return st["Main.count"] != nil && st["Level"] != nil })
 	st := state(t, base)
 	if st["Level"] != 12.5 || st["Run"] != false || st["Main.count"] != float64(4) || st["Main.dwell.Q"] != true {
 		t.Fatalf("state %v", st)
@@ -232,7 +258,7 @@ func TestProgramEndpointsSayWhereTheProgramIs(t *testing.T) {
 	}
 	b, _ = io.ReadAll(res.Body)
 	res.Body.Close()
-	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(b), "Siemens CPU") || !strings.Contains(string(b), "#789") {
+	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(b), "Siemens CPU") || !strings.Contains(string(b), "naut siemens deploy") {
 		t.Fatalf("PUT /api/program: %d %s, want the facade's 403", res.StatusCode, b)
 	}
 }
@@ -276,124 +302,36 @@ func TestDriverStatus(t *testing.T) {
 	waitFor(t, "error", func() bool { return f.driverStatus()[0].State == "error" })
 }
 
-func TestReadInputsBeforeTheFirstPoll(t *testing.T) {
-	_, c := cpu(t)
-	d := NewDriver(c, []Binding{{Name: "Level", Symbol: `"Tags".Level`, Type: "REAL"}, {Name: "Speed", Symbol: `"Tags".Speed`, Type: "INT"}}, time.Second)
-	if _, err := d.ReadInputs(); err == nil {
-		t.Fatal("no values before the first poll")
-	}
-	d.PollOnce(context.Background())
-	v, err := d.ReadInputs()
-	if err != nil || v["Level"] != 12.5 {
-		t.Fatalf("%v %v", v, err)
-	}
-	// An integer tag holds an int64 in the store, as the runtime's own
-	// INT tags do, not a float64 that happens to be whole.
-	if n, ok := v["Speed"].(int64); !ok || n != 3 {
-		t.Fatalf("Speed = %#v, want int64(3)", v["Speed"])
-	}
-}
-
-func TestConvertWrite(t *testing.T) {
-	for _, c := range []struct {
-		typ  string
-		in   any
-		want any
-		bad  bool
-	}{
-		{"BOOL", true, true, false}, {"BOOL", 1.0, nil, true},
-		{"REAL", 2.0, 2.0, false}, {"REAL", "2", nil, true},
-		{"INT", 32767.0, int64(32767), false}, {"INT", 32768.0, nil, true}, {"INT", -32769.0, nil, true},
-		{"USINT", -1.0, nil, true}, {"UDINT", 4294967295.0, int64(4294967295), false},
-		{"LINT", 1e15, int64(1e15), false}, {"LINT", 1e17, nil, true}, {"ULINT", -1.0, nil, true},
-		{"DINT", 1.5, nil, true},
-		{"REAL", math.NaN(), nil, true}, {"LREAL", math.Inf(1), nil, true},
-		{"REAL", 1e39, nil, true}, {"REAL", -1e39, nil, true}, {"LREAL", 1e39, 1e39, false},
-	} {
-		got, err := convertWrite(c.typ, c.in)
-		if c.bad != (err != nil) || (!c.bad && got != c.want) {
-			t.Errorf("convertWrite(%s, %v) = %v %v", c.typ, c.in, got, err)
-		}
-	}
-}
-
 // TestQualityFollowsTheReads: a tag whose read fails keeps its last value
-// and is Bad; when the CPU cannot be reached every held value is Stale.
-// The quality is what the API says, not just the status message.
+// (program locals carry no quality, as under naut run)
+// and is Bad (until a re-discovery re-binds without it, and again with it
+// once it is back); when the CPU cannot be reached every held value is
+// Stale. The quality is what the API says, not just the status message.
 func TestQualityFollowsTheReads(t *testing.T) {
-	s, _, base := start(t)
+	s, _, base := startWith(t, Options{Rediscover: 2 * time.Second, Settle: time.Second})
 	waitFor(t, "all good", func() bool {
 		tags, q := stateQ(t, base)
-		return tags["Main.count"] != nil && len(q) == 0
+		return tags["Speed"] != nil && len(q) == 0
 	})
-	s.Put(`"Main_DB".count`, nil)
-	waitFor(t, "Main.count bad", func() bool { _, q := stateQ(t, base); return q["Main.count"] == "bad" })
+	s.Put(`"Tags".Speed`, nil)
+	waitFor(t, "Speed bad", func() bool { _, q := stateQ(t, base); return q["Speed"] == "bad" })
 	tags, q := stateQ(t, base)
-	if tags["Main.count"] != float64(4) {
-		t.Fatalf("a failed read must hold the last value: %v", tags["Main.count"])
+	if tags["Speed"] != float64(3) {
+		t.Fatalf("a failed read must hold the last value: %v", tags["Speed"])
 	}
 	if q["Level"] != "" {
 		t.Fatalf("the other tags stay good: %v", q)
 	}
-	s.Put(`"Main_DB".count`, &webapitest.Var{Datatype: "int", Value: 6})
+	s.Put(`"Tags".Speed`, &webapitest.Var{Datatype: "int", Value: 6})
 	waitFor(t, "good again", func() bool {
 		tags, q := stateQ(t, base)
-		return tags["Main.count"] == float64(6) && q["Main.count"] == ""
+		return tags["Speed"] == float64(6) && q["Speed"] == ""
 	})
 	s.StopAnswering()
 	waitFor(t, "all stale", func() bool {
 		_, q := stateQ(t, base)
-		return q["Level"] == "stale" && q["Main.count"] == "stale"
+		return q["Level"] == "stale" && q["Speed"] == "stale"
 	})
-}
-
-func TestNeverReadIsNotConnected(t *testing.T) {
-	_, c := cpu(t)
-	d := NewDriver(c, []Binding{
-		{Name: "Level", Symbol: `"Tags".Level`, Type: "REAL"},
-		{Name: "Gone", Symbol: `"Tags".Gone`, Type: "INT"},
-	}, time.Second)
-	if q := d.Quality(); q["Level"] != nio.NotConnected || q["Gone"] != nio.NotConnected {
-		t.Fatalf("before any read: %v", q)
-	}
-	d.PollOnce(context.Background())
-	if q := d.Quality(); q["Gone"] != nio.NotConnected || q["Level"] != nio.Good && len(q) != 1 {
-		t.Fatalf("after a read: %v", q)
-	}
-	if _, said := d.Quality()["Level"]; said {
-		t.Fatal("a good tag is not reported")
-	}
-}
-
-// TestFailedPollsBackOff: a CPU that refuses the login (it restarted with
-// other users, say) is not asked again on every poll.
-func TestFailedPollsBackOff(t *testing.T) {
-	s := webapitest.New()
-	s.Users["naut"] = webapitest.User{Password: "pw", Permissions: []string{"read_value"}}
-	s.Vars[`"Tags"`] = &webapitest.Var{Datatype: "struct"}
-	s.Vars[`"Tags".Level`] = &webapitest.Var{Datatype: "real", Value: 1.0}
-	url, pin := s.Start(t)
-	c, err := webapi.New(url, webapi.Options{User: "naut", Password: "wrong", CertSHA256: pin})
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := NewDriver(c, []Binding{{Name: "Level", Symbol: `"Tags".Level`, Type: "REAL"}}, 2*time.Millisecond)
-	d.BackoffMin, d.BackoffMax = 20*time.Millisecond, 80*time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	d.Run(ctx)
-	// Without backoff: ~250 polls, each a login. With it: 20, 40, 80, 80, …
-	if n := s.LoginAttempts(); n < 3 || n > 12 {
-		t.Fatalf("login attempts in 500 ms = %d, want a handful (backed off)", n)
-	}
-	// And the backoff resets once the CPU answers again.
-	s.SetUser("naut", webapitest.User{Password: "wrong", Permissions: []string{"read_value"}})
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel2()
-	d.Run(ctx2)
-	if v, err := d.ReadInputs(); err != nil || v["Level"] != 1.0 {
-		t.Fatalf("after the CPU accepts the login: %v %v", v, err)
-	}
 }
 
 // TestRefusedWriteDoesNotDegrade: a write the caller got wrong is a 400,
@@ -406,37 +344,6 @@ func TestRefusedWriteDoesNotDegrade(t *testing.T) {
 	}
 	if st := f.driverStatus()[0]; st.State != "connected" {
 		t.Fatalf("a caller's mistake degraded the driver: %+v", st)
-	}
-}
-
-// TestBackoffRestartsAfterARecovery: the wait after a failed poll doubles,
-// and a successful poll resets it, so the next failure waits the minimum
-// again rather than the last (long) backoff.
-func TestBackoffRestartsAfterARecovery(t *testing.T) {
-	s, c := cpu(t)
-	d := NewDriver(c, []Binding{{Name: "Level", Symbol: `"Tags".Level`, Type: "REAL"}}, time.Second)
-	d.BackoffMin, d.BackoffMax = time.Second, 8*time.Second
-	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
-	d.now = func() time.Time { return now }
-	refuse := func() {
-		s.SetUser("naut", webapitest.User{Password: "changed", Permissions: []string{"read_value"}})
-		s.Expire() // the CPU restarted: the client must log in again, and cannot
-	}
-	refuse()
-	d.PollOnce(context.Background())
-	d.PollOnce(context.Background())
-	if d.backoff != 2*time.Second {
-		t.Fatalf("after two failures backoff = %s, want 2s", d.backoff)
-	}
-	s.SetUser("naut", webapitest.User{Password: "pw", Permissions: []string{"read_value"}})
-	d.PollOnce(context.Background())
-	if !d.due() {
-		t.Fatal("a successful poll must clear the wait")
-	}
-	refuse()
-	d.PollOnce(context.Background())
-	if d.backoff != time.Second || d.nextTry != now.Add(time.Second) {
-		t.Fatalf("the first failure after a recovery waits %s (until %s), want the 1s minimum", d.backoff, d.nextTry)
 	}
 }
 

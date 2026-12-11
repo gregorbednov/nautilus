@@ -39,7 +39,13 @@ naut logix convert DemoLine.ACD DemoLine.L5X
 for f in projects/*.ACD; do naut logix convert "$f" "${f%.*}.L5X"; done
 ```
 
-`--agent` and `--token` set the same two things per command. With neither,
+naut reaches logixd directly: it ignores `HTTP_PROXY` / `HTTPS_PROXY` and
+refuses a redirect (new in v0.24), so a request goes only to the logixd its
+URL names.
+
+`--agent` and `--token-file` (new in v0.24; v0.23 has only `--token` and `NAUTILUS_LOGIXD_TOKEN`; a copy of the agent's `logixd.token`) set the same
+two things per command. `--token <value>` works too, but a command line shows
+in any process list, so naut warns when it is used. With neither,
 `naut` tries `http://127.0.0.1:8188`, so if `logixd` stays on loopback
 (the installer's default) reach it through an SSH tunnel instead of opening
 a port:
@@ -98,7 +104,9 @@ controller](#live-values-from-a-running-controller) has the details.
 
 No controller to hand? `naut logix emulate --l5x DemoLine.L5X` serves the
 export's tags as a ControlLogix on `127.0.0.1:44818`; point `serve` at it
-with `--host 127.0.0.1`.
+with `--host 127.0.0.1`. Like a controller, it refuses to read an Add-On
+Instruction's local tags whose External Access is None, so what you see
+through it is what you would see on the real one.
 
 ---
 
@@ -114,6 +122,8 @@ reads it directly, on any OS:
 naut logix info    DemoLine.L5X     # what is in this export?
 naut logix import  DemoLine.L5X     # UDTs -> IEC types, tags -> a tag file
 naut logix graph   DemoLine.L5X     # RLL routines -> the ladder model
+naut logix graph   DemoLine.L5X MainProgram/Flow  # one routine; an FBD one -> the FBD model
+naut logix graph --list DemoLine.L5X  # tasks, programs, routines, AOIs and their instances
 naut logix normalize DemoLine.L5X   # pin the attributes that move on every export
 ```
 
@@ -147,16 +157,46 @@ Analog_Input : STRUCT
 END_STRUCT;
 ```
 
-### Ladder, in your editor
+### The Logix view, in your editor
 
-`.L5X` files open in the ladder view exactly like nautilus `.ld` source —
-contacts, branches, in-rung blocks, coils — and diff **as diagrams** between
-git revisions. Rendering only: nautilus draws the rung Logix exported and
-claims nothing about how it executes, which is why an instruction it has
-never seen still draws, as a box with its operands.
+Open an `.L5X` and the **Logix** view in the nautilus side bar shows the
+project the way Logix Designer's Controller Organizer does: tasks and the
+programs they scan (main routine first), unscheduled programs, and Add-On
+Instructions. Click a routine, or run **nautilus: Open Logix Routine…**,
+and it opens in its own panel, in its own language:
 
-L5X is **read-only** in that view. It is a vendor export; edit it in Logix
-Designer.
+| Routine | Shown as |
+|---|---|
+| Ladder (RLL) | rungs in the ladder view: contacts, branches, in-rung blocks, coils |
+| Function block (FBD) | the FBD view, one network per sheet; connectors between sheets are drawn as `▷ Name` |
+| Structured text (ST) | read-only text, highlighted as Logix Structured Text |
+| SFC | listed, but not drawn yet; it offers to show the routine in the L5X |
+
+Rendering only: nautilus draws what Logix exported and claims nothing
+about how it executes, which is why an instruction it has never seen still
+draws, as a box with its operands. The whole `.L5X` also opens in the
+ladder view (every ladder routine, Add-On Instructions included) and diffs
+**as diagrams** between git revisions. `naut logix graph --list` prints the
+outline the tree is built from, and `naut logix graph <file.L5X> <routine>`
+the routine itself.
+
+**Live values follow Logix's scoping.** With `naut logix serve` running (next
+section), every routine shows live values for its names as Logix resolves
+them: a program's tag `Count` over a controller tag of the same name.
+
+**An Add-On Instruction's logic reads one instance.** Its parameters and
+locals hold whatever the instance running it holds, so the view reads one,
+the way Logix Designer's instance context does. That is the only instance
+there is, or the one **nautilus: Pick AOI Instance…** (the routine's title
+bar) picks, for all of that AOI's open routines. With several instances and
+none picked, the routine shows no values rather than another instance's.
+
+**Read-only, and no live writes from it.** You don't edit a vendor export
+here; edit it in Logix Designer, or through a project (below). The routine
+views also offer no *Toggle Bit*, *Set Live Value* or *Force*: a name in a
+Logix routine means its scoped tag, and a write by the bare name could reach
+a different tag with the same name. Write from the Live Values panel, which
+names tags as `naut logix serve` serves them.
 
 ### Drift detection
 
@@ -180,13 +220,25 @@ naut logix serve --host 10.0.0.20 --l5x repo.L5X
 
 Then set `nautilus.runtimeUrl` to `http://localhost:8080`. Live values,
 hover, the Live Values panel and *Set Live Value…* now work against the
-PLC, and so does the built-in dashboard at that address.
+PLC. Open that address in a browser for the gateway's status page: the
+controller it reads, the poll rate, the age of the last poll and how long
+its reads take. Those are the gateway's figures; the controller's own scan
+time is in Logix Designer.
 
 - **Tags are discovered, not configured.** The controller is browsed at
   startup and every user tag it can decode is served, except module I/O
   (`--tags` narrows it with globs such as `"Program:MainProgram.*"`).
   Controller-scope tags keep their names. A program-scope tag is served as
   `<Program>_<Tag>`, because two programs may each have a `Sts`.
+- **A struct tag's type is on `/api/meta`.** A UDT or Add-On Instruction
+  instance is named by its controller type, so the editor's instance
+  picker lists the controller's instances of a block (controller- and
+  program-scoped) straight from serve, with no project file typing them.
+- **A member the controller refuses to serve** (an Add-On Instruction
+  local or UDT member with External Access None) can't be read, so its value
+  shows as `—` with Bad quality, never as the zero the driver has to put in
+  its place. An alarm on it is suppressed as *unreadable*, with the reason
+  (see [alarms](/guides/alarms/)).
 - **`--l5x` supplies descriptions.** A CIP browse can't read tag
   documentation, so hover and the tag table show the descriptions from an
   export of the running project.
@@ -316,7 +368,7 @@ the symptom is in a verb rather than a gate, find it here.
 | What you see | What it is | What to do |
 |---|---|---|
 | `logixd: unreachable ... connection refused` | The agent is not running. After a reboot this is almost always it. | Log in at the machine's console, then `Start-ScheduledTask -TaskName logixd`. The agent is an interactive task, not a service — see above. |
-| `logixd: unauthorized: http://plc-box:8188 refused the token; check --token or NAUTILUS_LOGIXD_TOKEN against %ProgramData%\logixd\logixd.token on the agent's machine` | The agent answered HTTP 401: wrong bearer token. Re-installing mints a new one. With no token set at all the message reads `... wants a token and none was sent; set --token or NAUTILUS_LOGIXD_TOKEN from ...`. | Re-read `%ProgramData%\logixd\logixd.token` and pass it as `--token` or `NAUTILUS_LOGIXD_TOKEN`. |
+| `logixd: unauthorized: http://plc-box:8188 refused the token; check --token-file (or NAUTILUS_LOGIXD_TOKEN) against %ProgramData%\logixd\logixd.token on the agent's machine` | The agent answered HTTP 401: wrong bearer token. Re-installing mints a new one. With no token set at all the message reads `... wants a token and none was sent; set --token-file (or NAUTILUS_LOGIXD_TOKEN) from ...`. | Re-read `%ProgramData%\logixd\logixd.token` and pass it as `--token-file` or `NAUTILUS_LOGIXD_TOKEN`. |
 | A bare `System.TimeoutException` from any SDK call, nothing in any log | `DOTNET_ROOT` is set to an x64 .NET. | Unset it, set `DOTNET_ROOT_X64` instead, restart the agent. The installer refuses to proceed while it is set. |
 | `RxCMP_E_AUDIT_INVALIDOPTYPE - Invalid type.` on `build` or `download` | An instruction the project uses does not exist under that name. The L5X importer does **not** validate instruction names, so a bad one imports cleanly and only fails at verify. | Check the mnemonic. Neutral text uses the short spellings: `GE` `GT` `LE` `LT` `EQ` `NE` `MOVE` `LIMIT` — **not** the `GEQ`/`GRT`/`MOV`/`LIM` captions the ladder editor shows. Opening the project in Logix Designer and verifying names the rung and the fix; the SDK does not pass that detail through. |
 | `RxCL_E_CANNOT_UPLOAD_PHYS_ADDR` going online | You passed a project file to an online edit. | Don't — an online edit takes no project file. See [Online edits](#online-edits). |
@@ -330,7 +382,7 @@ found installed.
 ### Check it before you trust it
 
 ```bash
-naut logix probe --agent http://plc-box:8188 --token $TOKEN
+naut logix probe --agent http://plc-box:8188 --token-file logixd.token
 ```
 
 ```
@@ -359,6 +411,9 @@ naut logix build Plant.ACD
 # Does the controller still match the repo?
 naut logix drift repo.L5X --comm-path 'AB_ETH-1\10.0.0.5\Backplane\0'
 
+# What is really in the controller, as L5X. Reads only; ~40 s.
+naut logix upload --comm-path 'AB_ETH-1\10.0.0.5\Backplane\0' -o Plant.L5X
+
 # A warm rung edit on a RUNNING controller.
 naut logix push Plant.ACD rungs.L5X \
   --program MainProgram --routine F07_Alarms \
@@ -366,33 +421,83 @@ naut logix push Plant.ACD rungs.L5X \
   --comm-path 'AB_ETH-1\10.0.0.5\Backplane\0' --finalize
 ```
 
+`naut logix serve --comm-path <path>` (or `--project`, which names it)
+serves the same upload to the editor on `GET /api/logix/l5x`: the first
+request starts it and answers `503` with `Retry-After` until it is done,
+then the copy comes back with an `ETag`. `POST /api/logix/l5x/refresh`
+uploads again, and so does every online edit or download from the editor.
+A refresh that fails keeps the last copy and says why in `X-Upload-Error`.
+It needs no nautilus project, so a controller you only want to look at
+works too.
+
 Don't transcribe the comm path out of a GUI. Ask:
 
 ```bash
 naut logix browse
-# AB_ETH-1\10.0.0.5\Backplane\0   PlantCtl   (1756-L85E)
+# AB_ETH-1\10.0.0.5              live        -  [allowlist; agent: reads + writes]
+#     5069-L320ER/A, serial 2000002 answers at 10.0.0.5
+# AB_ETH-1\10.0.0.5\Backplane\0  STALE       PlantCtl (1756-L85E)  [FT Linx; agent refuses this path]
+#     FT Linx saved 1756-EN2T/D, serial 1000001 at 10.0.0.5; 5069-L320ER/A, serial 2000002 answers there now
 ```
 
-`browse` reads what FactoryTalk Linx has **already discovered** — it does
-not scan the network — and prints the controller sitting on the end of each
-path, so you pick the one you meant rather than assembling a string and
-hoping. If it finds nothing, browse to the controller once in the FT Linx
-Network Browser and try again.
+`browse` lists two things: the paths in the agent's `LOGIXD_COMM_ALLOW`,
+and the controllers FactoryTalk Linx has **saved** in its configuration,
+with the controller name it saved. It does not scan the network. Each row
+says what the agent allows through it: an agent with a list reads and
+writes only through the paths on it and refuses every other path, reads
+included; an agent with no list reads through any path and writes through
+none.
+
+FT Linx's configuration is a saved snapshot: swap a controller, or run a
+different emulator at the same address, and the old row stays, old chassis
+and old controller name included. So `browse` asks the address in each path
+who is there, with one ListIdentity (the request FT Linx itself polls with,
+sent by the agent, unicast), and marks the row:
+
+| Status | Meaning |
+|---|---|
+| `live` | the device FT Linx saved at that address answers (same vendor, product and serial; vendor and product only where FT Linx saved no serial, and the row says so), or, for a path FT Linx never saved, something answers |
+| `STALE` | a **different** device answers at that address now: the saved row (its chassis, slot and controller name) is out of date. Browse there again in the FT Linx Network Browser, or use the path the agent's allowlist names |
+| `no-answer` | nothing answered at that address within 2 s |
+| `not-probed` | the address isn't one the agent may ask (with an allowlist, only the addresses its paths name; without one, only the addresses FT Linx saved), the path has no IP address, or the agent predates the check (update `logixd`) |
+
+A redundant ControlLogix pair shows `STALE` after a switchover, by design:
+the address now answers from the other chassis's module, a different serial.
+
+The check reaches the **first hop** only: for `AB_ETH-1\10.0.0.5\Backplane\0`
+it proves what sits at 10.0.0.5, not the controller in slot 0, and it never
+sees a project name. The controller names `browse` prints are always the
+ones FT Linx saved. `--json` prints the same rows for tools.
+
+If it finds nothing, browse to the controller once in the FT Linx Network
+Browser, or name it in the agent's `LOGIXD_COMM_ALLOW`, and try again.
 
 ### Online edits
 
-`--accept` sends the change to the controller; `--finalize` also assembles
-it if the controller is in Run. Both require `--comm-path`: offline the SDK
+`--finalize` sends the change to the controller and, if it is in Run,
+assembles it, in one step. It requires `--comm-path`: offline the SDK
 **ignores** the option, so without it the edit would land as pending edits
 nobody accepted while the command reported success. nautilus refuses
 instead.
+
+`push` sends the L5X as you give it: it does not check what the file
+carries, tag data included. (`naut logix deploy --online` sends no tag
+data and refuses a partial that carries any. On the controllers we
+measured, Studio ignored a context tag's data on an online import, but
+nothing checks that for `push`.)
+
+`--accept` (send without assembling) is refused. Edits accepted but not
+assembled lock the program: every later online edit fails until they are
+assembled or cancelled, and the Logix Designer SDK can do neither, so only
+Studio 5000 or a download (which stops the controller) gets the program
+back.
 
 An online edit takes **no project file**:
 
 ```sh
 naut logix push --comm-path 'AB_ETH-1\10.0.0.5\Backplane\0' \
   --program MainProgram --routine MainRoutine --at 1 --replace 1 \
-  --accept rungs.L5X
+  --finalize rungs.L5X
 ```
 
 It uploads the program the controller is running, imports into that, and
@@ -410,7 +515,10 @@ which is about as far from "wrong project file" as an error message gets.
 Pass `-o` if you want to keep the resulting project locally.
 
 To check the controller still matches your repo, use `naut logix drift`
-— it exits 1 on a mismatch, so it works as a CI gate.
+— it exits 1 on a mismatch, so it works as a CI gate. With `--logic` it
+compares the logic: the routines, and each tag's type and dimensions, and
+an alias tag's target (an alias moved to another I/O point is a
+difference).
 
 ### Security
 
@@ -420,10 +528,22 @@ To check the controller still matches your repo, use `naut logix drift`
   the agent refuses to start without one.
 - `LOGIXD_COMM_ALLOW` is agent-side configuration, never a request
   parameter: a pipeline cannot name a controller the operator has not
-  blessed.
+  blessed. It covers the controller a project was uploaded from too: a
+  project opened on the agent cannot go online to, change the mode of,
+  download to or online-edit a controller outside the list. An agent with
+  no list refuses controller writes, on loopback too, until it is set
+  (`install.ps1 -CommAllow`).
 - Every path the agent touches is confined to `LOGIXD_WORKDIR`, compared
   after full resolution so traversal is rejected rather than string-matched.
 - `download` never changes the controller mode unless explicitly asked.
+- A write the agent has started (a mode change, a download, an online
+  import) runs to its end even when the caller goes away: Ctrl-C on
+  `naut logix deploy`, a `naut logix serve` that is killed. A cancel
+  half-way would leave the controller in a state nobody chose, such as
+  stopped in Program mode with the old program. Closing the session waits
+  for the write too. The agent logs how the
+  write ended; `naut logix drift` shows what the controller runs. An agent
+  installed before this change cancels instead: reinstall it to get this.
 
 None of that makes it safe to expose to a plant network. It is an agent for
 a trusted host on a trusted link.

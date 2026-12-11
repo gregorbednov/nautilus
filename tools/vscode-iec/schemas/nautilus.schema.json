@@ -18,10 +18,30 @@
       "minLength": 1,
       "description": "The plant model file (plant.yaml): areas, equipment (a declared tag or a devices: row each, with an asset type) and the flows between them, with asset types in asset-types/*.asset.yaml beside it. Mimics and scenes name a piece of equipment with `plant:`; `naut hmi build` writes an asset page for each. Absent, nothing changes. See docs/design/plant-model.md."
     },
+    "io-list": {
+      "description": "The I/O list (io.yaml): one row per field signal, saying what it is and where it lands, and the modules (remote-I/O racks, networked devices) the rows are wired to. Each row declares its tag (the scalar <equipment>_<name>, or its tag:) and, with bindings on, binds it to its module's driver; nothing is written to disk. `naut io render` shows what it derives. See docs/design/io-list.md.",
+      "oneOf": [
+        { "type": "string", "minLength": 1, "description": "The list's file: every row is bound." },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file"],
+          "properties": {
+            "file": { "type": "string", "minLength": 1, "description": "The list's file (io.yaml)." },
+            "bind": { "type": "boolean", "default": true, "description": "false: a build that binds nothing (a bench on the memory driver). Every tag is declared, inputs as state so a simulation can write them, and no driver binding is made. Refused (IO009) when the project configures any driver other than memory." }
+          }
+        }
+      ]
+    },
+    "requirements": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The requirements file (requirements.yaml): the numbered statements of what the system must do (R1, R3.2), which acceptance tests cite by starting their names with the IDs. naut check holds every test's citations to it and warns on a requirement no test covers. naut build leaves it out, like the tests. See docs/design/requirements.md."
+    },
     "dialect": {
       "type": "string",
-      "enum": ["nautilus", "logix", "siemens", "codesys"],
-      "description": "Opt into a vendor-semantics block library: `logix` adds blocks with Allen-Bradley semantics (TONR, …) written in nautilus, so the runtime runs them and the Logix writer/importer map them to the native instructions. Default `nautilus` adds nothing; `siemens` and `codesys` are reserved."
+      "enum": ["nautilus", "logix", "siemens", "codesys", "omron"],
+      "description": "Opt into a vendor-semantics block library: `logix` adds blocks with Allen-Bradley semantics (TONR, …) written in nautilus, so the runtime runs them and the Logix writer/importer map them to the native instructions. Default `nautilus` adds nothing; `siemens` and `codesys` are reserved. `omron` enables the offline CJ1 target."
     },
     "server": {
       "$ref": "#/definitions/server",
@@ -42,6 +62,28 @@
         "minLength": 1
       },
       "description": "Files holding additional tags, each a bare YAML list of the same entries as `tags`. This is where a GENERATED tag set lives, so it stays a separate reviewable artifact instead of a 500-line smear through the file you edit \u2014 and how one project ships to several sites, by choosing which tag files a site's manifest composes. Read in order, then `tags` last. A tag declared twice in any two sources is an error: fix the generator, or narrow its scope."
+    },
+    "wirings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/wiring"
+      },
+      "description": "Struct wiring: how each member of a plain TYPE is filled, beside the type (from a device, a command to one, memory, or an expression). Read and checked, but not run by this build yet."
+    },
+    "instances": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/wiring-instance"
+      },
+      "description": "Tags of a wired type, with per-instance params and overrides. Not run by this build yet."
+    },
+    "wiring-files": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Files holding more wirings and instances, each a mapping with `wirings:` and `instances:`. Resolved inside the project, as `tag-files:` is. A name declared twice across them is an error."
     },
     "tags": {
       "type": "array",
@@ -68,6 +110,10 @@
       },
       "minItems": 1,
       "description": "Several field drivers on one scan \u2014 e.g. an EtherNet/IP poll plus a Sparkplug feed. Each entry is the same shape as driver:, plus an optional name to tell status rows apart. A tag may be owned by exactly one driver; a duplicate is a load-time error naming both. One entry behaves exactly like driver:. Do not set driver: as well."
+    },
+    "device-commands": {
+      "enum": ["tags", "members"],
+      "description": "How the devices: rows make a writable point's command. tags (the default for now): a command tag <name>_<point> beside the device's struct tag. members: a member of the struct, <name>.Cmd.<point>, with its read-back (<name>.<point>) beside it; the rows are produced as struct wiring."
     },
     "devices": {
       "type": "array",
@@ -190,11 +236,18 @@
       "properties": {
         "anonymous": {
           "type": "string",
-          "enum": [
-            "none",
-            "viewer"
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "viewer"
+              ]
+            },
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+            }
           ],
-          "description": "What a request with no credential may do: none (the default: sign-in required) or viewer (a wallboard)."
+          "description": "What a request with no credential may do: none (the default: sign-in required), viewer (a wallboard), or a role of your own that only views (read, camera), e.g. one that inherits viewer and denies camera."
         },
         "token-role": {
           "type": "string",
@@ -691,6 +744,10 @@
             "type": "boolean",
             "description": "The camera needs a user name and password, kept as the secret camera.<id>."
           },
+          "auth": {
+            "enum": ["digest", "basic"],
+            "description": "Pins the scheme the credentials go out in: digest never sends the password in basic, even when the first thing asked for is basic. Leave it out to answer the scheme the camera asks for. Needs credentials: true."
+          },
           "snapshot-url": {
             "type": "string",
             "description": "A JPEG URL the controller fetches for the asset page's picture. An onvif camera finds its own."
@@ -779,9 +836,9 @@
           "type": "array",
           "items": {
             "type": "string",
-            "enum": ["LD001", "LD002", "LD003", "LD004", "LD005", "LD006", "FBD001", "FBD002", "FBD003", "SFC001", "SFC002"]
+            "enum": ["LD001", "LD002", "LD003", "LD004", "LD005", "LD006", "FBD001", "FBD002", "FBD003", "SFC001", "SFC002", "IO010", "IO012", "REQ006", "logix/alias-shared-input", "logix/downloads-no-agent", "logix/downloads-no-serial", "logix/local-module", "logix/pair-state", "logix/restart"]
           },
-          "description": "Rule IDs not reported in this project."
+          "description": "Rule IDs not reported in this project: structure rules, the I/O list's IO010 and IO012, the requirements file's REQ006, and a deploy target's warnings (logix/...). Errors are never switched off; IO020 and REQ005 are silenced on their row (allow:)."
         },
         "max-series": {
           "type": "integer",
@@ -834,6 +891,10 @@
             "comm-path": {
               "type": "string",
               "description": "FactoryTalk Linx path logixd uses to reach the controller, e.g. AB_ETH-1\\10.0.0.5\\Backplane\\0. Required to deploy."
+            },
+            "serial": {
+              "type": "string",
+              "description": "Pins the controller a download may go to: its serial number (16#00C0_FFEE or decimal). A download to another unit, or to one whose serial cannot be read (only a controller the comm path reaches directly can be), is refused."
             },
             "host": {
               "type": "string",
@@ -911,6 +972,15 @@
               "type": "string",
               "description": "An L5X, relative to the project, whose <Modules> section is the controller's I/O configuration: the chassis, its modules, and the adapters and modules beyond it that alias: tags name. The writer carries it into every project it writes, unchanged, in place of the controller's generated Local module, and refuses an alias of a rack point whose module it lacks (logix/io-module). `naut logix import --project` writes one, hardware.L5X, from an export with I/O modules; a Logix Designer export of the whole project works as it is. Its Local module must be the target's processor at the target's revision."
             },
+            "downloads": {
+              "type": "string",
+              "enum": [
+                "allowed",
+                "refused"
+              ],
+              "default": "refused",
+              "description": "Whether a download confirmed by flags (`naut logix deploy --download --yes --confirm NAME`, `naut logix download --project`: what a script or pipeline can type) may go to this controller. Default refused: the plan is printed and the download refused, nothing sent. Allowed never weakens the download's own checks; a download from the editor, where the name is typed, does not read it."
+            },
             "side": {
               "type": [
                 "object",
@@ -929,6 +999,23 @@
         },
         "siemens": {
           "$ref": "#/definitions/siemens-target"
+        },
+        "omron": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["model", "timer-counter-mode", "settings"],
+          "properties": {
+            "model": {"enum": ["CJ1M CPU21", "CJ1H-H CPU65"]},
+            "timer-counter-mode": {"enum": ["bcd", "binary"]},
+            "endpoint": {
+              "type": "string",
+              "description": "Default FINS/TCP IPv4 address or bracketed IPv6 address with port. The address is editable at each prompt.",
+              "examples": ["192.0.2.10:9600", "[2001:db8::10]:9600"]
+            },
+            "settings": {"type": "string"},
+            "import-report": {"type": "string"},
+            "bindings": {"type": "object", "additionalProperties": {"type": "string"}}
+          }
         }
       }
     }
@@ -1013,6 +1100,330 @@
         }
       }
     },
+    "wiring": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "The plain IEC TYPE this wires."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "The wiring's name; defaults to the type. An instance names a wiring only when its type has more than one."
+        },
+        "version": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "The Sparkplug Template version the type publishes; left out, a hash of its definition. One per type."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/wiring-param"
+          },
+          "description": "Values each instance gives, substituted as `{name}` into source keys, addresses and expressions. null: every instance must give it. `name` and `desc` are built in."
+        },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/wiring-source"
+          },
+          "description": "The connections the members read and write, by name."
+        },
+        "fill": {
+          "$ref": "#/definitions/wiring-fill"
+        },
+        "members": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/wiring-member"
+          },
+          "description": "One entry per member path (`Speed`, `Cmd.Start`, `Levels[1]`). A member left out is retained memory."
+        },
+        "alarms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/wiring-alarm"
+          },
+          "description": "Alarms over BOOL members of this wiring."
+        }
+      }
+    },
+    "wiring-param": {
+      "description": "A default (a scalar), null for required, or a mapping with `default` and `publish`.",
+      "anyOf": [
+        {
+          "type": [
+            "string",
+            "number",
+            "boolean",
+            "null"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ]
+            },
+            "publish": {
+              "type": "boolean",
+              "description": "Publish this param as a Sparkplug Template parameter (default: yes, except a param that feeds an endpoint)."
+            }
+          }
+        }
+      ]
+    },
+    "wiring-source": {
+      "type": "object",
+      "required": [
+        "driver"
+      ],
+      "properties": {
+        "driver": {
+          "type": "string",
+          "description": "A `drivers:` entry's name, or a driver type when the project has exactly one of it."
+        },
+        "offline-alarm": {
+          "description": "A shared OPC UA session only (no endpoint of its own): tune its one comms-loss alarm, `false` or `{priority, on-delay}`. An instance's own connections are tuned on the instance.",
+          "anyOf": [
+            {
+              "const": false
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "priority": {
+                  "type": "string"
+                },
+                "on-delay": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": true,
+      "description": "A connection. `driver` names the driver; every other key (endpoint, unit-id, ...) is that driver's own and may use `{param}`."
+    },
+    "wiring-fill": {
+      "type": "object",
+      "required": [
+        "from"
+      ],
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "The source that fills the type whole (EtherNet/IP, a Sparkplug host)."
+        },
+        "member": {
+          "type": "string",
+          "description": "The member the imported type is wrapped in; left out, the wiring's type extends it."
+        }
+      },
+      "additionalProperties": true,
+      "description": "A type a driver fills whole. Other keys are the driver's own and may use `{param}`."
+    },
+    "wiring-member": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "One kind key (from, to, both, memory or expr), then the driver's own address keys, which may use `{param}`.",
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "Read from this source. Never writable."
+        },
+        "to": {
+          "type": "string",
+          "description": "A command, sent to this source on change. Writable."
+        },
+        "both": {
+          "type": "string",
+          "description": "Read and written on this source, on any driver that writes. After a write the member shows the written value until the device shows it; if it has not within three polls, ACCEPTED(<path>) is FALSE."
+        },
+        "memory": {
+          "enum": [
+            "retained",
+            "initial"
+          ],
+          "description": "A value kept by the program, operators and clients. Retained (the default for a member left out) survives a restart; initial does not."
+        },
+        "expr": {
+          "type": "string",
+          "description": "An ST expression evaluated once per scan before programs. Never writable."
+        },
+        "readback": {
+          "type": "string",
+          "description": "On a `to:`: the member that shows what the device did with it."
+        },
+        "event": {
+          "type": "boolean",
+          "description": "On a `to:`: a command that must never be sent twice; the first value after a gate reopen, takeover or reconnect is a baseline."
+        },
+        "read": {
+          "description": "On a `both:`: the read address, when it is not the write address (the read-back of the same quantity). A scalar is the driver's main address key (Modbus address, EtherNet/IP tag, OPC UA node); a mapping gives the driver's keys.",
+          "anyOf": [
+            {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            {
+              "type": "object"
+            }
+          ]
+        },
+        "write": {
+          "description": "On a `both:`: the write address, when it is not the read address. A scalar is the driver's main address key; a mapping gives the driver's keys. On a `to:` on an snmp or redfish source: the name of the manifest write (writes:) the command sends; `value:` picks what an action sends.",
+          "anyOf": [
+            {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            {
+              "type": "object"
+            }
+          ]
+        },
+        "unit": {
+          "type": "string"
+        },
+        "desc": {
+          "type": "string"
+        }
+      }
+    },
+    "wiring-alarm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "member"
+      ],
+      "properties": {
+        "member": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "string"
+        },
+        "on-delay": {
+          "type": "string"
+        },
+        "class": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "wiring-instance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "The instance's tag name."
+        },
+        "type": {
+          "type": "string"
+        },
+        "wiring": {
+          "type": "string",
+          "description": "Which wiring, when the type has more than one."
+        },
+        "desc": {
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "description": "Values for the wiring's params."
+        },
+        "set": {
+          "type": "object",
+          "description": "Initial values for memory members, by path, nested like a tag's `init:`."
+        },
+        "wire": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/wiring-member"
+          },
+          "description": "Per-member override of an address or source for this instance only. Never a kind."
+        },
+        "alarms": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/wiring-tuning"
+          },
+          "description": "Tune the wiring's alarm for a member, or `false` to turn it off."
+        },
+        "offline-alarm": {
+          "description": "Tune the comms-loss alarm of the connections this instance owns: `false`, `{priority, on-delay}`, or a mapping of source to either.",
+          "anyOf": [
+            {
+              "const": false
+            },
+            {
+              "type": "object"
+            }
+          ]
+        }
+      }
+    },
+    "wiring-tuning": {
+      "anyOf": [
+        {
+          "const": false
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "type": "string"
+            },
+            "on-delay": {
+              "type": "string"
+            },
+            "class": {
+              "type": "string"
+            },
+            "notes": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
     "device": {
       "type": "object",
       "additionalProperties": false,
@@ -1066,6 +1477,20 @@
         "validate": {
           "enum": ["live", "static"],
           "description": "How a live I/O configuration change checks this device: live probes it on a connection of its own, static checks the configuration only. Overrides the driver's validate:. Default: static when the profile documents modbus max-connections of 2 or fewer, else live. live on a profile documenting max-connections 1 is an error."
+        },
+        "offline-alarm": {
+          "description": "The comms-loss alarm <Device>__Offline every device raises while it does not answer (its own alarms are suppressed meanwhile). Default: high priority, 5 s on-delay. A mapping tunes it; false turns it off on purpose, and naut check warns on every run that the device has none.",
+          "oneOf": [
+            { "type": "boolean" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "priority": { "enum": ["diagnostic", "low", "medium", "high", "critical"], "description": "The alarm's priority." },
+                "on-delay": { "type": "string", "description": "How long the device must stay silent before the alarm raises, a duration like 30s." }
+              }
+            }
+          ]
         },
         "ports": {
           "type": "object",
@@ -1346,6 +1771,7 @@
             "sparkplug-host",
             "modbus",
             "opcua-client",
+            "siemens",
             "snmp",
             "redfish",
             "prometheus",
@@ -1355,12 +1781,12 @@
             "replay",
             "runtime"
           ],
-          "description": "memory: loopback for bring-up, so logic and HMI run before hardware exists. eip: polls an Allen-Bradley Logix controller. sparkplug-host: consumes a Sparkplug B group as a host application, presenting every edge node's metrics as tags. modbus: polls a set of Modbus TCP sources with coalesced block reads. opcua-client: the OPC UA client \u2014 polls one OPC UA server (an Ignition gateway's, a PLC's embedded one, a Kepware) per scan class from a manifest `naut opcua import` writes; not the top-level opcua: section, which serves this project's tags. snmp / redfish / prometheus: IT hardware as tags — switches, PDUs and UPSes over SNMP, server BMCs over Redfish, hosts over node_exporter — generated manifests, credentials from the environment. plcnext: the runtime running ON a Phoenix Contact PLCnext controller, driving its local Axioline I/O through the firmware's data-access socket (BusConductor process image). optommp: an Opto 22 groov EPIC or groov RIO chassis over OptoMMP (TCP 2001) — every channel's state or value with per-channel quality, outputs, optional counters, latches, quality codes and scratchpad — from the LAN or from nautilus running on the EPIC itself (127.0.0.1); manifest from `naut optommp import`. profinet-device: nautilus as a PROFINET IO device to a PLC (RT, one AR) on a raw-Ethernet interface; the PLC's outputs are input tags and its inputs output tags, laid out by the profinet_device.yaml, whose GSDML `naut profinet gsdml` writes; needs CAP_NET_RAW. replay: a recorded history played back as the same IT-hardware tags at a clock the project steers (Replay_Speed, Replay_Pause, Replay_SeekS) — the baseline of a plant simulation. Custom buses are the Go tier."
+          "description": "memory: loopback for bring-up, so logic and HMI run before hardware exists. eip: polls an Allen-Bradley Logix controller. sparkplug-host: consumes a Sparkplug B group as a host application, presenting every edge node's metrics as tags. modbus: polls a set of Modbus TCP sources with coalesced block reads. opcua-client: the OPC UA client \u2014 polls one OPC UA server (an Ignition gateway's, a PLC's embedded one, a Kepware) per scan class from a manifest `naut opcua import` writes; not the top-level opcua: section, which serves this project's tags. siemens: reads an S7 CPU (S7-1500, ET 200SP CPU) over its PLC Web API, per scan class, from a siemens_manifest.yaml, and writes its writable: true tags through the write gate, held while the CPU is not in RUN; host, username and cert-sha256 required, the password from the environment. snmp / redfish / prometheus: IT hardware as tags — switches, PDUs and UPSes over SNMP, server BMCs over Redfish, hosts over node_exporter — generated manifests, credentials from the environment. plcnext: the runtime running ON a Phoenix Contact PLCnext controller, driving its local Axioline I/O through the firmware's data-access socket (BusConductor process image). optommp: an Opto 22 groov EPIC or groov RIO chassis over OptoMMP (TCP 2001) — every channel's state or value with per-channel quality, outputs, optional counters, latches, quality codes and scratchpad — from the LAN or from nautilus running on the EPIC itself (127.0.0.1); manifest from `naut optommp import`. profinet-device: nautilus as a PROFINET IO device to a PLC (RT, one AR) on a raw-Ethernet interface; the PLC's outputs are input tags and its inputs output tags, laid out by the profinet_device.yaml, whose GSDML `naut profinet gsdml` writes; needs CAP_NET_RAW. replay: a recorded history played back as the same IT-hardware tags at a clock the project steers (Replay_Speed, Replay_Pause, Replay_SeekS) — the baseline of a plant simulation. Custom buses are the Go tier."
         },
         "host": {
           "type": "string",
           "minLength": 1,
-          "description": "eip: controller IP or hostname, optionally \"host:port\" to reach it off the standard EtherNet/IP port 44818 (e.g. `naut logix emulate` running on 127.0.0.1:44818, or a nonstandard port on a real controller). A bare host keeps the default port."
+          "description": "eip: controller IP or hostname, optionally \"host:port\" to reach it off the standard EtherNet/IP port 44818 (e.g. `naut logix emulate` running on 127.0.0.1:44818, or a nonstandard port on a real controller). A bare host keeps the default port. siemens: the CPU's address; its web server (HTTPS) must be on."
         },
         "slot": {
           "type": "integer",
@@ -1428,7 +1854,7 @@
         },
         "username": {
           "type": "string",
-          "description": "sparkplug-host: MQTT username (password from NAUTILUS_MQTT_PASSWORD). opcua-client: UserName token (password from NAUTILUS_OPCUA_PASSWORD). The password is NEVER here."
+          "description": "sparkplug-host: MQTT username (password from NAUTILUS_MQTT_PASSWORD). opcua-client: UserName token (password from NAUTILUS_OPCUA_PASSWORD). siemens: the CPU's web server user, which needs read_value, read_diagnostics (for <name>__Run, and for any write: writes wait while the mode cannot be read) and write_value for writable tags; its password from password-env, password-file or NAUTILUS_SIEMENS_WEB_PASSWORD_<USERNAME>. The password is NEVER here."
         },
         "primary": {
           "type": "boolean",
@@ -1499,9 +1925,25 @@
           ],
           "description": "opcua-client: how values arrive. poll (default): one batched Read per scan class per tick. subscribe: one OPC UA subscription per scan class (publishing interval = the class rate), the server sending values when they change. Quality, __Online and reconnect behave the same in both."
         },
+        "cert-sha256": {
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f:]+$",
+          "description": "siemens: the SHA-256 of the CPU's certificate, to pin it (CPUs ship self-signed certificates). `naut siemens cert --host <cpu>` prints it; compare it with the CPU's before you trust it."
+        },
+        "password-env": {
+          "type": "string",
+          "minLength": 1,
+          "description": "siemens: the environment variable holding the web user's password. Default: NAUTILUS_SIEMENS_WEB_PASSWORD_<USERNAME> (or _FILE). Not with password-file."
+        },
+        "password-file": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^/",
+          "description": "siemens: the absolute path of a file holding the web user's password (one line), outside the project. Not with password-env."
+        },
         "reassert-on-reconnect": {
           "type": "boolean",
-          "description": "opcua-client: when a lost session is re-established, command every output once more with the program's value, changed or not (default true). A server that restarted with its state reset holds its start-up values; without this an unchanged commanded value is never written again. Goes through the write gate: on a redundant pair only the leader sends it."
+          "description": "opcua-client: when a lost session is re-established, command every output once more with the program's value, changed or not (default true). A server that restarted with its state reset holds its start-up values; without this an unchanged commanded value is never written again. Goes through the write gate: on a redundant pair only the leader sends it. siemens: when the CPU answers again after an outage (default true); entering RUN always re-sends every output."
         },
         "tags": {
           "type": "array",
@@ -1618,6 +2060,29 @@
                 }
               }
             ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "siemens"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "host",
+              "manifest",
+              "username",
+              "cert-sha256"
+            ],
+            "not": {
+              "required": ["password-env", "password-file"]
+            }
           }
         },
         {

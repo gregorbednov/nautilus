@@ -264,7 +264,7 @@ func TestLogixTargetRefusesSFCAndASecondTask(t *testing.T) {
 			t.Fatalf("the chart does not check clean without the target (%d):\n%s", code, out)
 		}
 		out, code := capture(t, func() int { return runCheck([]string{"--target", "logix", dir}) })
-		if code != 1 || !strings.Contains(out, "seq.sfc: logix target: only ladder (.ld) and structured text (.st)") {
+		if code != 1 || !strings.Contains(out, "seq.sfc: logix target: only ladder (.ld), structured text (.st) and FBD (.fbd)") {
 			t.Errorf("exit %d\n%s", code, out)
 		}
 	})
@@ -274,7 +274,7 @@ func TestLogixTargetRefusesSFCAndASecondTask(t *testing.T) {
 			"seq.sfc":       seqSFC,
 		})
 		out, code := captureStderr(t, func() int { return runLogixDeploy([]string{"--agent", "http://127.0.0.1:1", dir}) })
-		if code != 2 || !strings.Contains(out, "only ladder (.ld) and structured text (.st) programs are in the Logix subset") {
+		if code != 2 || !strings.Contains(out, "only ladder (.ld), structured text (.st) and FBD (.fbd) programs are in the Logix subset") {
 			t.Errorf("exit %d\n%s", code, out)
 		}
 	})

@@ -24,16 +24,16 @@
 	import FloatEditor from './FloatEditor.svelte';
 	import InstancePanel from './InstancePanel.svelte';
 	import LadderView from './LadderView.svelte';
-	import { diffLd, normalizeLd, omronPowerAvailable, omronSampleValue, type LdElement, type LdModel, type OmronWatchMessage, type RungStatus } from './ladder';
+	import { diffLd, evalFn, nativeTimerSlot, normalizeLd, omronPowerAvailable, omronSampleValue, type LdElement, type LdModel, type OmronWatchMessage, type RungStatus } from './ladder';
 	import SfcView from './SfcView.svelte';
 	import { diffSfc, normalizeSfc, type SfcModel } from './sfc';
-	import { layout, normalizeFbd, type FbdModel, type FbdNode as ModelNode, type VarDecl } from './layout';
+	import { layout, normalizeFbd, storedLayout, type NetFrame, type FbdModel, type FbdEdge as ModelEdge, type FbdNode as ModelNode, type VarDecl } from './layout';
 	import { besideSpot, planPlacement, snapshot, type Snapshot } from './placement';
 	import type { FbCatalogType, FbInst } from './suggest';
 	import { mergeDiff } from './diff';
 	import { vscode, postOp, pouFromFile, setSeedPou, withSeed, type FbdEditOp } from './vscodeApi';
 	import { setRects, updateRect } from './diagState.svelte';
-	import { live, setLive, setVarBounds } from './liveState.svelte';
+	import { live, liveValue, setLive, setVarBounds } from './liveState.svelte';
 	import type { FlatTypes } from '../../src/tagTypes';
 	import { readClip, typingTarget, writeClip } from './clipboard';
 	import { fbdNodeTag, isToggleKey } from './liveTag';
@@ -112,6 +112,11 @@
 	let problemCount = $state(0);
 	let problemTip = $state('');
 	let lastModel: FbdModel | null = null;
+	let desktopLiteralEdits = true;
+	// The frames of the last render: a drag's diagram coordinates are made
+	// relative to them when the layout is relative (storedLayout).
+	let lastFrames: NetFrame[] = [];
+	let omronInstructions = $state<FbdModel['omronInstructions']>();
 	// Everything show()/render() touches MUST be declared above the
 	// saved-state restore below (`if (saved) show(saved)`), which runs
 	// during mount: a `let` further down is still in its TDZ then, the
@@ -142,7 +147,9 @@
 	// where it should land — planPlacement turns the model that comes back
 	// into ONE setLayout (placement.ts). Stale after a few seconds (an
 	// insert the CLI refused never brings a model back).
-	let pendingPlace: { before: Snapshot; spot?: { x: number; y: number }; at: number } | undefined;
+	// frames: the render the snapshot and spot were taken in, so their
+	// positions are stored against it in a relative layout.
+	let pendingPlace: { before: Snapshot; frames: NetFrame[]; spot?: { x: number; y: number }; at: number } | undefined;
 	let lastSnapshot: Snapshot | undefined;
 	// Node positions as last rendered — arrow-key moves persist only the
 	// nodes that actually moved.
@@ -302,18 +309,61 @@
 			p.spot
 		);
 		if (!entries.length) return model;
-		postOp({ type: 'setLayout', entries });
-		const at = new Map(entries.map((e) => [e.node, e]));
+		// A held node, and a new one placed at the asked-for spot, are where
+		// they were in the render before the insert; one auto-layout placed
+		// is where the new render puts it. Each is stored against its own.
+		const stored = entries.map(
+			(e) => storedLayout(model, p.before.nodes.has(e.node) || p.spot ? p.frames : auto.frames, [e])[0]
+		);
+		postOp({ type: 'setLayout', entries: stored });
+		const at = new Map(stored.map((e) => [e.node, e]));
 		return {
 			...model,
 			nodes: model.nodes.map((n) => (at.has(n.id) ? { ...n, x: at.get(n.id)!.x, y: at.get(n.id)!.y } : n))
 		};
 	}
 
+	function fbdInputValue(nodes: ReadonlyMap<string, ModelNode>, sources: ReadonlyMap<string, ModelEdge[]>, edge: ModelEdge, seen = new Set<string>()): unknown {
+		const node = nodes.get(edge.from);
+		if (!node || seen.has(node.id)) return undefined;
+		let value: unknown;
+		if (node.kind === 'fb' && edge.fromPin) {
+			value = liveValue(node.label + '.' + edge.fromPin);
+		} else if (node.kind === 'input') {
+			value = node.src ? /^(TRUE|FALSE)$/i.test(node.label) ? node.label.toUpperCase() === 'TRUE' : undefined : liveValue(node.label);
+		} else if (node.kind === 'block') {
+			const args = (sources.get(node.id) ?? []).map((input, i) => ({
+				name: `arg${i}`, value: fbdInputValue(nodes, sources, input, new Set([...seen, node.id]))
+			}));
+			value = evalFn(node.label, args.map(arg => arg.name).join(', '), name => args.find(arg => arg.name === name)?.value);
+		}
+		return edge.negated && typeof value === 'boolean' ? !value : value;
+	}
+
 	function render(model: FbdModel, isDiff: boolean) {
-		if (!isDiff) lastModel = model;
+		const native = new Map(model.omronInstructions?.map(form => [form.call, form]));
+		if (native.size) {
+			const byId = new Map(model.nodes.map(node => [node.id, node]));
+			const slots = new Map(model.edges.filter(edge => edge.toPin === '2')
+				.map(edge => [edge.to, byId.get(edge.from)]));
+			model = {
+				...model,
+				nodes: model.nodes.map(node => {
+					const form = node.call ? native.get(node.call) : undefined;
+					const source = slots.get(node.id);
+					const slot = source?.src && !isDiff ? nativeTimerSlot(node.call, source.label) : undefined;
+					return form ? { ...node, label: form.mnemonic, operandLabels: form.inputs,
+						timerSlot: slot, outputs: form.outputs ?? [] } : node;
+				})
+			};
+		}
+		if (!isDiff) {
+			lastModel = model;
+			omronInstructions = model.omronInstructions;
+		}
 		if (!isDiff && activeNet && !model.networks?.some((nw) => 'n:' + nw.number === activeNet)) activeNet = undefined;
 		const { placed, edges: modelEdges, laneIdx, frames } = layout(isDiff ? model : withOpenEno(model));
+		if (!isDiff) lastFrames = frames;
 		if (!isDiff) {
 			const pinnedIds = new Set(model.nodes.filter((n) => n.x !== undefined && n.y !== undefined).map((n) => n.id));
 			lastSnapshot = snapshot(
@@ -321,7 +371,10 @@
 				modelEdges
 			);
 		}
-		const editable = !isDiff;
+		// Read-only (a Logix routine): no gestures, but live values still
+		// show; a diff shows neither.
+		const editable = !isDiff && !readOnly;
+		const showLive = !isDiff;
 		// Join the compiler's squiggles onto nodes by source line — the same
 		// message the text editor shows, as a badge + tooltip on the block.
 		const diagsByLine = new Map<number, Diag[]>();
@@ -407,17 +460,26 @@
 				n,
 				// The tag the live actions act on (liveTag.ts), if this
 				// element names one: right-click context, selection, T.
-				liveTag: fbdNodeTag(n, model.block),
+				liveTag: fbdNodeTag(n, model.block, model.scope),
 				problems: n.line ? (diagsByLine.get(n.line) ?? []) : [],
 				editable,
+				showLive,
+				scope: model.scope,
 				extNames,
 				requestInput,
 				enoShown: enoOpen.has(n.id),
 				onToggleEno: toggleEno,
-				onInspect: (inst: { name: string; type: string; ins: string[]; outs: string[] }) => {
-					inspect = inst;
-					paletteOpen = varsOpen = false;
-				},
+				onPinLiteral: desktopLiteralEdits
+					? (pin: string, value: string) => postOp({ type: 'setPinLiteral', to: n.id, toPin: pin, value })
+					: undefined,
+				// The instance inspector reads names unscoped: not for a Logix
+				// routine's model, whose names resolve in its scope.
+				onInspect: model.scope
+					? undefined
+					: (inst: { name: string; type: string; ins: string[]; outs: string[] }) => {
+							inspect = inst;
+							paletteOpen = varsOpen = false;
+						},
 				onEdit: (a: {
 					type: 'setLiteral' | 'rename' | 'setComment' | 'retarget';
 					node: string;
@@ -445,11 +507,19 @@
 			deletable:
 					editable &&
 					(n.id.startsWith('b:w.') ||
+						n.id.startsWith('b:n.') ||
 						n.id.startsWith('c:') ||
 						n.id.startsWith('f:') ||
 						n.id.startsWith('cm:') ||
 						n.id.startsWith('g:'))
 		})));
+		const byId = new Map(placed.map(n => [n.id, n]));
+		const sources = new Map<string, ModelEdge[]>();
+		for (const e of modelEdges) {
+			const incoming = sources.get(e.to) ?? [];
+			incoming.push(e);
+			sources.set(e.to, incoming);
+		}
 		const srcWire = new Map(placed.map((n) => [n.id, !!n.wire]));
 		edges = modelEdges.map((e, i) => ({
 			id: `${e.from}|${e.fromPin ?? ''}|${e.to}|${e.toPin ?? ''}|${i}`,
@@ -462,6 +532,8 @@
 			data: {
 				e,
 				lane: laneIdx.get(e),
+				power: !isDiff && e.toPin === '1' && byId.get(e.to)?.timerSlot !== undefined
+					? () => fbdInputValue(byId, sources, e) === true : undefined,
 				editable,
 				showWireLabel: !!e.wire && !srcWire.get(e.from)
 			}
@@ -477,9 +549,9 @@
 	}
 
 	type Msg =
-		| { type: 'model'; model: FbdModel; title?: string; source?: string }
+		| { type: 'model'; model: FbdModel; title?: string; source?: string; readOnly?: boolean; resource?: string; desktopLiteralEdits?: boolean }
 		| { type: 'diff'; base: FbdModel; head: FbdModel; title?: string }
-		| { type: 'ldModel'; model: LdModel; title?: string; readOnly?: boolean; readOnlyLabel?: string; version?: number }
+		| { type: 'ldModel'; model: LdModel; title?: string; readOnly?: boolean; readOnlyLabel?: string; version?: number; resource?: string }
 		| { type: 'ldDiff'; base: LdModel; head: LdModel; title?: string }
 		| { type: 'sfcModel'; model: SfcModel; title?: string }
 		| { type: 'sfcDiff'; base: SfcModel; head: SfcModel; title?: string }
@@ -492,12 +564,29 @@
 		setSeedPou(blank ? seedName : undefined);
 	}
 
+	type DiagramLiveFrame = Parameters<typeof setLive>[0] & { resource?: string };
+	let diagramResource: string | undefined;
+	let diagramLiveFrame: DiagramLiveFrame | undefined;
+
+	function refreshDiagramLive() {
+		if (!diagramLiveFrame) return;
+		// A reusable preview can render a new document before the next FINS
+		// sample arrives. Keep the old document's values out of the new one.
+		setLive(diagramLiveFrame.readOnly && diagramLiveFrame.resource !== diagramResource
+			? { ...diagramLiveFrame, enabled: false, fresh: false, values: {} }
+			: diagramLiveFrame);
+	}
+
 	function show(msg: Msg) {
+		diagramResource = 'resource' in msg ? msg.resource : undefined;
+		refreshDiagramLive();
 		if (msg.title !== undefined) file = msg.title;
 		if (msg.type === 'model') {
 			mode = 'fbd';
-			readOnly = false;
+			// A Logix FBD routine draws read-only, live values and all.
+			readOnly = !!msg.readOnly;
 			fbdSource = msg.source;
+			desktopLiteralEdits = msg.desktopLiteralEdits ?? true;
 			noteBlank(msg.model.blank, msg.title);
 			title = (msg.model.name ? msg.model.name + ' — ' : '') + (msg.title ?? '');
 			error = '';
@@ -625,7 +714,7 @@
 		const msg = ev.data as
 			| Msg
 			| { type: 'diagnostics'; diags?: Diag[] }
-			| { type: 'liveValues'; enabled?: boolean; fresh?: boolean; starting?: boolean; values?: Record<string, unknown>; forced?: Record<string, unknown>; types?: FlatTypes; monitors?: Record<string, string>; fbCandidates?: Record<string, string[]> }
+			| { type: 'liveValues'; enabled?: boolean; fresh?: boolean; starting?: boolean; readOnly?: boolean; resource?: string; values?: Record<string, unknown>; forced?: Record<string, unknown>; types?: FlatTypes; monitors?: Record<string, string>; fbCandidates?: Record<string, string[]> }
 			| OmronWatchMessage
 			| { type: 'syncState'; state?: string };
 		if (!msg?.type) return;
@@ -639,7 +728,10 @@
 		}
 		if (msg.type === 'liveValues') {
 			// Store-only update: FbdNode pills react directly, no node rebuild.
-			setLive({ enabled: !!msg.enabled, fresh: !!msg.fresh, starting: !!msg.starting, values: msg.values ?? {}, forced: msg.forced ?? {}, types: msg.types ?? {}, monitors: msg.monitors, fbCandidates: msg.fbCandidates });
+			diagramLiveFrame = { enabled: !!msg.enabled, fresh: !!msg.fresh, starting: !!msg.starting,
+				readOnly: msg.readOnly, resource: msg.resource, values: msg.values ?? {}, forced: msg.forced,
+				types: msg.types, monitors: msg.monitors, fbCandidates: msg.fbCandidates };
+			refreshDiagramLive();
 			return;
 		}
 		if (msg.type === 'diagnostics') {
@@ -709,7 +801,7 @@
 		varsOpen = false;
 	}
 	function ondblclickcanvas(ev: MouseEvent) {
-		if (diffing || mode !== 'fbd' || !toFlow) return;
+		if (diffing || readOnly || mode !== 'fbd' || !toFlow) return;
 		// Empty canvas only: a node's or a band header's double-click is
 		// its own (edit, rename).
 		const t = ev.target as Element | null;
@@ -721,12 +813,13 @@
 	// model will get; a ghost chip (a setLayout of a g: id) lands at the
 	// same spot when there is one.
 	function postPalette(op: FbdEditOp) {
-		if (op.type === 'insertStatement' && lastSnapshot) {
-			pendingPlace = { before: lastSnapshot, spot: placeAt, at: Date.now() };
+		if ((op.type === 'insertStatement' || op.type === 'insertCJ1') && lastSnapshot) {
+			pendingPlace = { before: lastSnapshot, frames: lastFrames, spot: placeAt, at: Date.now() };
 		} else if (op.type === 'setLayout' && placeAt && op.entries?.length === 1 && op.entries[0].node.startsWith('g:')) {
 			op = { ...op, entries: [{ node: op.entries[0].node, ...placeAt }] };
 		}
 		placeAt = undefined;
+		if (op.type === 'setLayout' && op.entries && lastModel) op = { ...op, entries: storedLayout(lastModel, lastFrames, op.entries) };
 		postOp(op);
 	}
 	$effect(() => {
@@ -829,7 +922,7 @@
 				y: Math.round(n.position.y)
 			}));
 		if (entries.length === 0) return;
-		postOp({ type: 'setLayout', entries });
+		postOp({ type: 'setLayout', entries: lastModel ? storedLayout(lastModel, lastFrames, entries) : entries });
 	}
 
 	// Arrow keys move the selection (xyflow's keyboard a11y) — persist it
@@ -844,7 +937,7 @@
 				return !at || Math.round(n.position.x) !== Math.round(at.x) || Math.round(n.position.y) !== Math.round(at.y);
 			})
 			.map((n) => ({ node: n.id, x: Math.round(n.position.x), y: Math.round(n.position.y) }));
-		if (entries.length) postOp({ type: 'setLayout', entries });
+		if (entries.length) postOp({ type: 'setLayout', entries: lastModel ? storedLayout(lastModel, lastFrames, entries) : entries });
 	}
 
 	function onselectionchange({ nodes: sel }: { nodes: Node[]; edges: Edge[] }) {
@@ -853,7 +946,7 @@
 		// One variable chip selected: tell the host its tag (Set Live Value /
 		// Force act on it while the diagram has focus; T toggles it). A diff
 		// is a review, so nothing there.
-		const tag = !diffing && sel.length === 1 ? ((sel[0].data as { liveTag?: string } | undefined)?.liveTag ?? undefined) : undefined;
+		const tag = !diffing && !live.readOnly && sel.length === 1 ? ((sel[0].data as { liveTag?: string } | undefined)?.liveTag ?? undefined) : undefined;
 		if (tag !== fbdSelTag) {
 			fbdSelTag = tag;
 			vscode.postMessage({ type: 'diagramSelection', tag: tag ?? null });
@@ -871,8 +964,11 @@
 	// the source and the copies land at the end of the FBD block.
 	type FbdClip = { nodes: string[]; source?: string; cut?: boolean };
 	// (selectedIds / fbdSource are declared with the other state up top.)
+	function clipboardSelection(): string[] {
+		return selectedIds.filter((id) => knownIds.has(id) && (desktopLiteralEdits || !id.startsWith('k:')));
+	}
 	function copySelection(cut = false): boolean {
-		const ids = selectedIds.filter((id) => knownIds.has(id));
+		const ids = clipboardSelection();
 		if (!ids.length) return false;
 		writeClip('fbd', { nodes: ids, source: fbdSource, cut } satisfies FbdClip);
 		return true;
@@ -880,7 +976,7 @@
 	function cutSelection(): boolean {
 		if (!copySelection(true)) return false;
 		// The same batched delete the Del key posts (onbeforedelete).
-		postOp({ type: 'deleteNode', nodes: selectedIds.filter((id) => knownIds.has(id)) });
+		postOp({ type: 'deleteNode', nodes: clipboardSelection() });
 		return true;
 	}
 	async function pasteClip() {
@@ -905,9 +1001,19 @@
 		if (typingTarget(ev)) return;
 		// T: Toggle Bit on the selected chip's tag (Ctrl+T is the workbench
 		// keybinding's; a live action, never an edit).
-		if (isToggleKey(ev) && fbdSelTag) {
+		if (!live.readOnly && isToggleKey(ev) && fbdSelTag) {
 			vscode.postMessage({ type: 'toggleBit', tag: fbdSelTag });
 			ev.preventDefault();
+			return;
+		}
+		// Read-only (a Logix routine): copy and select-all only — nothing that
+		// moves, cuts or pastes.
+		if (readOnly) {
+			if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'c' && copySelection()) ev.preventDefault();
+			else if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'a') {
+				selectAll();
+				ev.preventDefault();
+			}
 			return;
 		}
 		if (ev.key.startsWith('Arrow') && !ev.ctrlKey && !ev.metaKey && selectedIds.length) {
@@ -998,12 +1104,12 @@
 					onclick={() => vscode.postMessage({ type: 'toggleLive' })}
 				>{live.enabled ? (live.fresh ? '● live' : live.starting ? '◌ starting…' : '◌ offline') : '○ live off'}</button>
 			{/if}
-			{#if hasPins && mode === 'fbd'}
+			{#if hasPins && mode === 'fbd' && !readOnly}
 				<button title="Clear all pinned positions (back to full auto-layout)" onclick={() => postOp({ type: 'clearLayout' })}>auto layout</button>
 			{/if}
 			<ShortcutHelp groups={shortcutGroups} />
 			<button title={omron ? 'Show Omron variable addresses and sampled values' : "All header declarations, including ones the logic doesn't reference yet, and the project tags the logic uses without declaring them"} onclick={(e) => { e.stopPropagation(); varsOpen = !varsOpen; paletteOpen = false; }}>{omron ? 'Variables' : 'vars'}</button>
-			{#if mode === 'fbd'}
+			{#if mode === 'fbd' && !readOnly}
 				<button title="Insert an instruction — it lands beside the selected element; double-click empty canvas to insert right there" onclick={(e) => { e.stopPropagation(); if (paletteOpen) paletteOpen = false; else openPalette(); }}>+ add</button>
 			{/if}
 		{/if}
@@ -1084,7 +1190,7 @@
 		</SvelteFlow>
 	</div>
 	{/if}
-	<Palette bind:open={paletteOpen} vars={varList} tags={projectTags} {fbTypes} funcs={userFuncs} insts={fbInsts} taken={takenNames} {ghostSpot} net={mode === 'fbd' ? activeNet : undefined} post={postPalette} />
+	<Palette bind:open={paletteOpen} vars={varList} tags={projectTags} {fbTypes} {omronInstructions} funcs={userFuncs} insts={fbInsts} taken={takenNames} {ghostSpot} net={mode === 'fbd' ? activeNet : undefined} post={postPalette} />
 	{#if !omron}
 	<VarsPanel
 		bind:open={varsOpen}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log"
 	"log/slog"
 	"maps"
 	"net"
@@ -23,6 +24,41 @@ import (
 
 	"github.com/joyautomation/nautilus/quorum/node"
 )
+
+// captureLogs sends slog's default logger to w for the rest of the test,
+// and puts back both slog's default and the log package's writer and
+// flags at its end. slog.SetDefault(old) alone is not enough: when old is
+// slog's built-in default it leaves the log package writing to w (see
+// log/slog.SetDefault), so every later test's log lines, slog's included,
+// went to a dead buffer and CI kept none for the pair flakes (#1405).
+func captureLogs(t *testing.T, w io.Writer) {
+	t.Helper()
+	old, oldW, oldF := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(w, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(old)
+		log.SetOutput(oldW)
+		log.SetFlags(oldF)
+	})
+}
+
+// After a test that captured the logs, slog and log write where they did
+// before it, not into its buffer (#1405).
+func TestCaptureLogsPutsTheLogWriterBack(t *testing.T) {
+	before := log.Writer()
+	logs := &lockedBuffer{}
+	t.Run("capture", func(t *testing.T) {
+		captureLogs(t, logs)
+		slog.Info("inside the capture")
+	})
+	if log.Writer() != before {
+		t.Fatalf("the log writer after the capture is %T, want the one before it (%T)", log.Writer(), before)
+	}
+	slog.Info("after the capture")
+	if got := logs.String(); !strings.Contains(got, "inside the capture") || strings.Contains(got, "after the capture") {
+		t.Fatalf("the capture's buffer holds %q: want the line logged inside it and not the one after", got)
+	}
+}
 
 // The cloned-disk gap (#1029), closed by binding the voter state to its
 // box: a clone (A's quorum.state and env on another box) starts
@@ -211,7 +247,7 @@ func (r *boxRig) startWitness(addr string) string {
 	wctx, wstop := context.WithCancel(context.Background())
 	wready, wdone := make(chan string, 1), make(chan int, 1)
 	go func() {
-		wdone <- witnessMain(wctx, []string{"--listen", addr, "--state", r.wdir, "--lease", "500ms"},
+		wdone <- witnessMain(wctx, []string{"--listen", addr, "--state", r.wdir, "--lease", pairLease.String()},
 			pairEnv(map[string]string{"NAUTILUS_PEER_TOKEN": r.wtoken}), io.Discard, io.Discard, wready)
 	}()
 	r.wstop, r.wdone = wstop, wdone
@@ -321,7 +357,7 @@ func (r *boxRig) cloneDisk(member, box string) *node.Elector {
 func cloneCase(t *testing.T, cut func(r *boxRig)) {
 	r := newBoxRig(t)
 	cut(r)
-	time.Sleep(2 * time.Second) // four leases: the cut voter's promise to A has run out
+	time.Sleep(4 * pairLease) // four leases: the cut voter's promise to A has run out
 	if !r.el("a").IsLeader() {
 		t.Fatal("A stopped leading after a single cut")
 	}
@@ -446,12 +482,10 @@ func TestCloneWithAnUnresolvableLinkNeverVotes(t *testing.T) {
 // logs is everything logged meanwhile (the witness logs it).
 func spoofedCloneCase(t *testing.T, member string, cut func(r *boxRig), raised func(r *boxRig, logs string) bool) {
 	logs := &lockedBuffer{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
+	captureLogs(t, logs)
 	r := newBoxRig(t)
 	cut(r)
-	time.Sleep(2 * time.Second) // four leases: the cut voter's promise to A has run out
+	time.Sleep(4 * pairLease) // four leases: the cut voter's promise to A has run out
 	if !r.el("a").IsLeader() {
 		t.Fatal("A stopped leading after a single cut")
 	}
@@ -640,9 +674,7 @@ func TestBoxRigHandOverLeavesBothAbleToLead(t *testing.T) {
 // clear gives a its grants back: it can lead again, with no restart.
 func TestSpoofedCloneBesideTheOriginalIsMarkedUntilCleared(t *testing.T) {
 	logs := &lockedBuffer{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
+	captureLogs(t, logs)
 	r := newBoxRig(t)
 	c := r.cloneDisk("a", "box-a")
 	pairWait(t, "b to mark a", 10*time.Second, func() bool { return slices.Contains(r.el("b").DuplicateMarks(), "a") })
@@ -654,7 +686,7 @@ func TestSpoofedCloneBesideTheOriginalIsMarkedUntilCleared(t *testing.T) {
 		t.Fatalf("no confirmed duplicate-member alarm; logs:\n%s", logs.String())
 	}
 	r.nodes["clone"].crash()
-	time.Sleep(2 * time.Second) // four leases with the clone gone
+	time.Sleep(4 * pairLease) // four leases with the clone gone
 	if !slices.Contains(r.el("b").DuplicateMarks(), "a") {
 		t.Fatal("b's mark on a ended without a clear once the clone fell silent")
 	}
@@ -681,9 +713,7 @@ func TestSpoofedCloneBesideTheOriginalIsMarkedUntilCleared(t *testing.T) {
 // hogs), as the PR says.
 func TestDeployRestartsMarkNothing(t *testing.T) {
 	logs := &lockedBuffer{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
+	captureLogs(t, logs)
 	r := newBoxRig(t)
 	for i := range 6 {
 		m := []string{"a", "b"}[i%2]
@@ -692,7 +722,7 @@ func TestDeployRestartsMarkNothing(t *testing.T) {
 		if i == 2 {
 			r.restartWitness()
 		}
-		time.Sleep(time.Second) // two leases: late frames, probes, renewals
+		time.Sleep(2 * pairLease) // two leases: late frames, probes, renewals
 	}
 	for _, m := range []string{"a", "b"} {
 		if marks := r.el(m).DuplicateMarks(); len(marks) != 0 {
@@ -716,7 +746,7 @@ func TestDeployRestartsMarkNothing(t *testing.T) {
 func TestTheStandbysPeerProbeLetsItsPeerSeeAClone(t *testing.T) {
 	r := newBoxRig(t)
 	r.links.cutLink("b", r.wit)
-	time.Sleep(time.Second) // two leases: A leads on, B stays the standby
+	time.Sleep(2 * pairLease) // two leases: A leads on, B stays the standby
 	if !r.el("a").IsLeader() {
 		t.Fatal("A stopped leading after B's cut from the witness")
 	}
@@ -799,14 +829,21 @@ func (r *boxRig) hasWarning(member, s string) bool {
 // itself to a spare, writes that down, and goes silent. It never leads,
 // /api/cluster on it says "duplicate of a - spare", the original keeps
 // leading, and the spare stays one across its own restart (the flag is
-// read before the box check). The original's lease never broke.
+// read before the box check). The original usually keeps its lease; under
+// load one renewal can come late, and the lease then passes to b, the real
+// standby, which is correct (a marked incumbent can only renew its running
+// promise, never re-term). So the test asserts what must always hold: nobody
+// leads twice at once, the clone never leads, and a leader is a or the real b.
 func TestASpoofedCloneBesideTheLeaderBecomesASpare(t *testing.T) {
 	r := newBoxRig(t)
 	env := r.cloneDiskEnv("a", "box-a")
 	els := map[string]*node.Elector{"a": r.el("a"), "b": r.el("b"), "clone": r.el("clone")}
 	pairWait(t, "the clone to go spare", 10*time.Second, func() bool { return r.el("clone").Spare() })
-	if led := watchOneLeader(t, 2*time.Second, els); led["clone"] || led["b"] {
-		t.Fatalf("led: %v; want a alone", led)
+	// watchOneLeader fails on any overlap; the clone must never lead, and
+	// the pair keeps a leader among its real members (b may take over from
+	// a on one late renewal: not a fault).
+	if led := watchOneLeader(t, 2*time.Second, els); led["clone"] || !(led["a"] || led["b"]) {
+		t.Fatalf("led: %v; want a (or the real b after a late renewal), never the clone", led)
 	}
 	if !r.hasWarning("clone", "duplicate of a - spare") {
 		t.Fatalf("the spare's /api/cluster warnings: %v", r.nodes["clone"].m.q.Status().Warnings)
@@ -859,7 +896,7 @@ func TestAnOriginalRestartingBesideItsSpareStaysAMember(t *testing.T) {
 	r.cloneDiskEnv("a", "box-a")
 	pairWait(t, "the clone to go spare", 10*time.Second, func() bool { return r.el("clone").Spare() })
 	r.deployRestart("a")
-	time.Sleep(3 * time.Second) // six leases: past a decision's span
+	time.Sleep(6 * pairLease) // six leases: past a decision's span
 	if r.el("a").Spare() {
 		t.Fatal("the original went spare beside its silent spare")
 	}

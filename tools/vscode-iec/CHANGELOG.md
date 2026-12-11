@@ -3,6 +3,130 @@
 All notable changes to the **nautilus IEC 61131-3** extension are documented
 here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Download Project to Logix Controller goes plan first. After the first
+  warning, nautilus builds the project and shows, in a read-only document,
+  what the download will do. Nothing is sent at this step. The plan shows
+  the controller's mode and that it stops (Run → Program, and it stays
+  there), its name, processor and serial, its I/O modules (every output
+  goes to its Program-mode state) and any the download would remove, the
+  tag values kept and reset, and the logic differences. To go ahead, you
+  type the controller's name. A plan the server refuses (another project
+  or processor on the controller, a module the download would remove)
+  stops there. After a verified download of a controller that was
+  running, a second confirmation offers to put it back in Run. Needs a
+  naut with the plan (`canPlan`). An older `naut logix serve` is refused
+  with a message to update.
+- `io.yaml`, the I/O list, has a schema: completion, hover text and a
+  squiggle on an unknown key for its modules, channel groups and signal
+  rows. `check.disable` offers IO010 and IO012.
+- The Download confirmation says what the download restarts, from the
+  controller's dry run of it: the global block instances whose block
+  changed (they restart at their declarations), then a count of local
+  variables. A download the controller would refuse is refused before the
+  confirmation. A controller too old for a dry run (or one that does not
+  answer) shows that the resets could not be previewed. Needs a naut newer
+  than 0.23.
+
+### Fixed
+
+- Structured Text highlights `/* ... */` block comments (IEC 61131-3 3rd
+  edition's second block-comment form, which Logix ST writes) as comments,
+  and `naut check`, rename and the FBD/LD/SFC headers read them as comments
+  too.
+- A struct member the controller refuses to serve (an Add-On Instruction
+  local with External Access None, read through `naut logix serve` or an
+  `eip` driver) showed as `0` in live values. It shows `—` now, everywhere
+  live values appear, with a naut that reports it (newer than 0.23).
+- The instance picker of a FUNCTION_BLOCK's live values offered names that
+  are not instances: a comment ("Imported from AOI:Scaler" offered `AOI`)
+  and a member declared inside another block, as if it stood alone. It now
+  reads declarations only (VAR sections and FBD statements). A member of
+  another block is offered through each instance of that block
+  (`North.Inner`), or not at all when that block has none. A tag the
+  manifest or a tag file types as the block (a global instance) is offered
+  too.
+- Against `naut logix serve`, the instance picker lists the controller's
+  own Add-On Instruction instances, controller- and program-scoped
+  (`MainProgram_Pump_AI`), straight from the controller: serve now reports
+  each struct tag's type on `/api/meta`, so no project file has to type
+  them. Needs a naut with this release.
+- A nested `(* … (* … *) … *)` comment no longer ends at its first `*)`
+  when the picker reads declarations.
+- The picker's chip in a ladder FUNCTION_BLOCK's heading leads the heading:
+  after the parameter list it sat off-screen on a block with a few dozen
+  parameters.
+- The I/O-only `hardware.L5X` that `naut logix import --project` writes
+  (the controller and its modules, no routines) opened in the ladder view
+  to a red "no RLL routines in this export (have: )". It opens as text,
+  with a note naming it as the hardware configuration. An export holding
+  only FBD, ST or SFC routines opens as text too, naming them: they open
+  from the Logix outline.
+
+### Added
+
+- An FBD diagram can keep a layout per network: a `(* @layout relative`
+  block places each pinned element from the top of its own network, so a
+  routine drawn on sheets (an FBD routine imported from Logix) keeps each
+  sheet's drawing, and its frame grows to hold it. Dragging stores the
+  position the same way.
+
+- A test marked `skip:` (and the file's `skip:` / `skip-until:` keys) shows as
+  skipped in the Test Explorer, and the test schema knows both keys.
+- **nautilus: Report a Problem…** runs `naut report` (a naut newer than 0.23;
+  an older one says to update) with the errors this window showed, opens what it wrote for you to read, and
+  offers to open a prefilled GitHub issue (public) or an e-mail (private); you
+  attach the file. It sends nothing itself, and the file goes in the
+  extension's own storage, not your project. An unexpected error (naut
+  panicking, the language server crashing, a bug in the extension) gets a
+  **Report…** button that does the same.
+- A **Logix** view in the nautilus side bar for the open `.L5X`: tasks and
+  the programs they scan, unscheduled programs, and Add-On Instructions,
+  with every routine listed in its language (needs a naut newer than
+  0.23). A ladder or FBD routine, a program's or an AOI's, opens in its own
+  read-only panel with live values (FBD one network per sheet); ST and SFC
+  routines are listed and say they are not drawn yet. An ST routine opens
+  as read-only text (Logix Structured Text) with live values read in its
+  own scope — a program tag over a namesake controller tag, an AOI's names
+  in the instance picked — and no Set value or Force on them. **nautilus: Open Logix Routine…** picks one
+  from the Command Palette. The L5X ladder editor now draws AOI routines too.
+- An Add-On Instruction's routine in the Logix view reads one instance's
+  values, as a Logix IDE's instance context does: the only instance there
+  is, or the one **nautilus: Pick AOI Instance…** (the panel's title bar)
+  picks, for all of that AOI's open routines. With several and none picked
+  it shows no values and says to pick one.
+
+## [0.21.3] - 2026-11-27
+
+Works with naut 0.22.0, and is the one to use with naut 0.23.0: the schemas
+below know its new keys.
+
+### Added
+
+- **The `nautilus.yaml` schema knows naut 0.23.0's new blocks.** `auth:` (roles,
+  areas, users, `oidc:`, `session:`, `elevation:`, `service-tokens:`, `sparkplug:`,
+  `opcua-certificates:`), `audit:` (`path`, `keep-days`, a Postgres `sink` with
+  `dsn-env` and `anchor-every`), `substitutes:` (`defaults`, `rules`), `plant:`,
+  `parameters:` (`writeBack`), `checkout:`, `pwa:`, `cameras:`,
+  `camera-snapshots:` and `camera-streams:`, and under `server:` the `tls:` and
+  `trusted-proxies:` keys.
+- **Alarm keys.** Escalation policies and levels (`via`, `notify`, `after`,
+  `repeat`), on-call rosters and shifts, the channels (`email`, `sms`, `voice`,
+  `webhook`, `push`), `oncall:` acknowledge-by-reply keys, `chatter:` and
+  `flood:` detection, and a rule's or alarm's `equipment`, `suppress-when`,
+  `suppress-reason`, `consequence`, `response` and `rationalization`.
+- **Device and tag keys.** A device's `driver:`, `ports:`, `validate:` and
+  `offline-alarm:`, a driver's `validate:` and `reassert-on-reconnect:`, a
+  tag's `min:` and `max:`, a Sparkplug `device-death-delay:`, and a Siemens
+  target's `block-prefix:` and a CPU's `access-control:` and
+  `configuration-protection:`.
+- **`nautilus-test.yaml`: `repeat:`, `steps:` (groups), `substitute:`,
+  `ack-substitutes:` and `restore:`.** A failed step inside a group or a
+  repeat names its path and which repetition failed.
+
 ## [0.21.2] - 2026-11-18
 
 Works with naut 0.21.0, and is the one to use with naut 0.22.0: a 0.22.0

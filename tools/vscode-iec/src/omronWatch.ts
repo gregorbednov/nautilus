@@ -7,7 +7,7 @@ import { endpointError } from "./omronBuild";
 import type { OmronLiveRow } from "./liveActions";
 
 type WatchBinding = { name: string; address: string; type: string };
-export type OmronWatchModel = { bindings: WatchBinding[]; rows: OmronLiveRow[]; error?: string };
+export type OmronWatchModel = { bindings: WatchBinding[]; rows: OmronLiveRow[]; programs?: string[]; endpoint?: string; error?: string };
 export type OmronWatchSample = {
   cpu: { connected: boolean; mode: number; lastError?: string; cpu?: { status: number } };
   values: Record<string, number | boolean>;

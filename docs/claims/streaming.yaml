@@ -102,11 +102,14 @@ claims:
 
   - id: STR-012
     claim: >-
-      A delta frame is about 51x, 17x and 4.8x smaller than a full frame at 1
-      percent, 5 percent and 20 percent churn on 10,000 tags.
+      Measured on 10,000 plant-shaped tag names, with the scan diagnostics
+      included in both frames: a delta frame is about 51x, 17x and 4.8x
+      smaller than a full frame at 1 percent, 5 percent and 20 percent churn.
     source: "#what-it-costs"
     tests: []
-    note: Measured by a benchmark (FrameBytes), not asserted by any test; the ratios are not CI-checked.
+    note: >-
+      A benchmark figure (FrameBytes) the page reports as measured; the ratios
+      are not asserted by a test and not CI-checked.
 
   - id: STR-013
     claim: >-
@@ -187,12 +190,15 @@ claims:
 
   - id: STR-020
     claim: >-
-      A frame floor of 4.3 MB a minute drops to about 0.15 MB (about 28x
-      less) for a client subscribed to no tags against a 55-node driver
-      status.
+      Measured against a 55-node driver status with a resync every 30 s and
+      one edge node dropping mid-minute: a frame floor of 4.3 MB a minute
+      drops to about 0.15 MB (about 28x less) for a client subscribed to no
+      tags.
     source: "#what-the-floor-costs-now"
     tests: []
-    note: Benchmark figure (FrameFloor); not asserted by a test.
+    note: >-
+      A benchmark figure (FrameFloor) the page reports as measured; not
+      asserted by a test.
 
   - id: STR-021
     claim: >-
@@ -216,8 +222,11 @@ claims:
   - id: STR-023
     claim: /api/meta reports blockDeltas true on a controller that understands ?blocks=delta.
     source: "#merging-blocks-is-opt-in-separately"
-    tests: []
-    note: TestMetaAdvertisesQualityAndDeltas checks quality and deltas only, not blockDeltas.
+    tests:
+      - go ./server TestMetaAdvertisesQualityAndDeltas
+    note: >-
+      Asserted: the advertisement (blockDeltas true on the same /api/meta
+      answer as quality and deltas), not that ?blocks=delta is then served.
 
   - id: STR-024
     claim: >-
@@ -359,8 +368,14 @@ claims:
       last scan, drivers and alarms blocks, and falls back to pass-through
       against a controller without deltas.
     source: "#from-the-hmi-kit"
-    tests: []
-    note: Client-side TypeScript behaviour with its own non-Go tests (hmi/src/lib/delta.ts); not in the Go or naut test results.
+    tests:
+      - 'npm hmi mergeDelta / merges a delta over the accumulated state'
+      - 'npm hmi mergeDelta / retains a non-tag block that is absent from a delta'
+      - 'npm hmi mergeDelta / passes a frame with no seq straight through'
+    note: >-
+      The merge (tags kept complete, blocks retained, pass-through without a
+      seq) is tested in the kit (hmi/tests/delta.test.ts).
+    partial: false
 
   - id: STR-039
     claim: >-

@@ -1,0 +1,17 @@
+# Quarantined flaky tests (#1569). One per line: TestName | package | note.
+#
+# The jobs that feed ci-ok (go, go-race, the rig shards) -skip every name
+# here, so a known flake cannot block a merge. The "Flaky tests" job (not
+# required, not judged by ci-ok) runs exactly these, plain and under -race,
+# and prints pass/fail counts in its summary, so nothing is forgotten.
+#
+# Rules:
+#  - A test seen flaking twice (two #1569 sightings) goes on this list in a
+#    one-line PR.
+#  - Its fix PR takes it off the list, in the same PR, with the test green in
+#    the Flaky tests job.
+#  - Checked by flaky.test.sh: the name is a test in the named package, no
+#    other package has a test of the same name (-skip applies to every
+#    package), no duplicates.
+TestPairStandbyProxiesToTheLeadersOwnAPIPort | cmd/naut | 5 s wait for the write to reach the leader's store; 4 sightings, rig shards; still 2/100 locally after #1788 (a 2xx write, no 503, never in the store; likely #1801) (#1569)
+TestBrokerDropThenHostOfflineDisconnect | sparkplug | 2 sightings, Go and race jobs on one run (#1569)

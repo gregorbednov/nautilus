@@ -39,17 +39,20 @@ export const NEW_PROJECT_TEMPLATES: TemplateItem[] = [
     label: "SDK demo",
     description: "Go project with plant physics in Go",
   },
-  { template: "cj1", label: "Omron CJ1", description: "CJ1M CPU21 or CJ1H-H CPU65 ladder project" },
+  { template: "cj1", label: "Omron CJ1", description: "CJ1M CPU21 or CJ1H-H CPU65 with LD, FBD, ST or CXT" },
 ];
 
 export interface CJ1Options {
   model: string;
   timerMode: string;
+  iec?: string;
   imported?: {source: string; settings: string};
 }
 
 export function cj1ProjectArgs(name: string, options: CJ1Options): string[] {
-  const args = ["omron", "new-project", "-model", options.model, "-timer-mode", options.timerMode];
+  const args = ["omron", options.imported && options.iec ? "import-iec" : "new-project", "-model", options.model, "-timer-mode", options.timerMode];
+  if (options.imported && options.iec) return [...args, "-settings", options.imported.settings, "--", options.imported.source, name];
+  if (options.iec) args.push("-iec", options.iec);
   if (options.imported) args.push("-source", options.imported.source, "-settings", options.imported.settings);
   return [...args, "--", name];
 }

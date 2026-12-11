@@ -45,25 +45,30 @@ func (e *Elector) HandBack(ctx context.Context, epoch uint64, hold time.Duration
 		p = e.v.NoteHandBack(time.Now().UnixMilli())
 	}
 	e.mu.Unlock()
-	undo := func() {
+	// undo puts the guard back, under mu; the caller asks its write
+	// once mu is released.
+	undo := func() *quorum.Persist {
 		if !mut("handback_guard_kept_on_failure") {
-			e.v.UndoHandBack(prev)
+			return e.v.UndoHandBack(prev)
 		}
+		return nil
 	}
 	if p != nil {
 		e.w.ask(p)
 		if err := e.waitDurable(ctx, p.Seq); err != nil {
 			e.mu.Lock()
-			undo()
+			fix := undo()
 			e.mu.Unlock()
+			e.w.ask(fix)
 			return err
 		}
 	}
 	e.mu.Lock()
 	now := e.now()
 	if !e.c.Leading(now) || e.c.Term() != epoch {
-		undo()
+		fix := undo()
 		e.mu.Unlock()
+		e.w.ask(fix)
 		return ErrNotLeadingEpoch
 	}
 	e.handBackUntil = now.Add(hold)
@@ -115,20 +120,5 @@ func (e *Elector) MayLead() string {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	now := e.now()
-	switch {
-	case e.released:
-		return "this controller released the lead"
-	case e.handingBack(now):
-		return "this controller is handing the lead back itself"
-	case e.boxPending || e.v.State().Incarnation == 0:
-		return "this controller is not commissioned"
-	case !e.mayCampaign(now):
-		return "this controller's configuration differs from its peer's"
-	case e.c.Marked():
-		return "this controller's name is marked duplicated"
-	case hasLog && e.logDefers(now, ls, hasLog) != deferNo && (e.holdSince.IsZero() || time.Since(e.holdSince) < 2*e.o.Lease):
-		return "this controller's operator log defers its campaign"
-	}
-	return ""
+	return e.mayLeadLocked(e.now(), true, ls, hasLog)
 }

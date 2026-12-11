@@ -35,6 +35,12 @@ go test ./internal/contextmap/   # the context-map import rules (below)
 | VS Code extension | `tools/vscode-iec/` | `npm ci && npm test` |
 | docs site | `website/` | `npm ci && npm run build` |
 
+A change to an example's `.ld`, `.fbd` or `.sfc` file, or to what
+`naut <ld|fbd|sfc> graph` writes (a new standard block, say), also needs
+`tools/vscode-iec/webview-ui/gesture-harness/layout-fixtures/regen.sh`
+run and its JSON committed: `go test ./internal/diagram/` fails until it
+is.
+
 CI also runs staticcheck. Its findings are a report, not a gate, but a PR
 should not add new ones in the packages it touches.
 
@@ -107,6 +113,9 @@ its Go packages. For those who do (the `sdk` templates of `naut new`, and
 `examples/go-sdk`), only this much is a supported Go API:
 
 - **Stable packages:** `io`, `runtime`, `server` and `acceptance`.
+  A name whose doc comment says **Experimental** is the exception: it may
+  change in any release until the feature it belongs to is complete (the
+  hot-takeover `Image` family, struct wiring's `InstanceTag`).
 - **Stable interfaces** in packages that are otherwise internal:
   `retain.Store`, `hist.Sink`, `alarm.Journal` and `alarm.Notifier`, plus
   the types their methods take and return (`retain.State`,

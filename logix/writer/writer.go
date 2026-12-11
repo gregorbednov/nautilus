@@ -47,6 +47,7 @@ package writer
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -66,6 +67,10 @@ type Options struct {
 	// purpose but differently from nautilus, for the CLI to print. Never a
 	// refusal (those are Diags).
 	Warn func(string)
+	// Quiet is the warning rules the project switches off (nautilus.yaml
+	// check: disable:, lower-case IDs). Warn is not called for them.
+	// Another rule named here (an error) is not switched off.
+	Quiet map[string]bool
 	// Controller is the Logix controller (project) name. Default: the
 	// nautilus PROGRAM name.
 	Controller string
@@ -141,6 +146,13 @@ type Options struct {
 	// module in it (hardware.go). nil: the Local module only, from the
 	// processor (localModules).
 	Hardware *Hardware
+	// Upload is the controller's tag names (UploadTagsOf an upload), for
+	// an FBD routine `naut logix import` made: a controller tag it named
+	// <Program>_<Tag> is written as program Program's tag Tag when the
+	// controller has it there, and a name that is both or neither is a
+	// PromotedNameError (promoted.go). nil: names are written as they
+	// are. Only an FBD routine takes it; any other write refuses it.
+	Upload *UploadTags
 	// Side is the side code: logic nautilus adds beside the user's
 	// program, in its own Logix program scheduled after it, for testing,
 	// verification and metrics. Nothing of it touches the user's routine.
@@ -339,6 +351,9 @@ func Check(src string, libs ...string) ([]Diag, error) {
 // returned alongside a nil document when any rule fires: the writer never
 // emits a project it knows will not build.
 func Write(src string, opts Options) ([]byte, []Diag, error) {
+	if err := errUploadNotFBD(opts); err != nil {
+		return nil, nil, err
+	}
 	m, err := ld.Graph(src, opts.Libs...)
 	if err != nil {
 		return nil, nil, err
@@ -359,9 +374,16 @@ func Write(src string, opts Options) ([]byte, []Diag, error) {
 // lowered is the Logix-shaped program: tags by scope and rungs of neutral
 // text, in order, plus every diagnostic the lowering raised.
 type lowered struct {
+	// cs is what the POU's constant expressions may name (presetconst.go).
+	cs    *constScope
 	model *ld.Model
 	opts  Options
 	diags []Diag
+	// allows: the @allow pragmas that switch a Logix warning off.
+	allows []lint.TargetAllow
+	// warns: the warnings written (pairStateUsed), for naut check and the
+	// editor (CheckProgramWarnings); Options.Warn gets them as they come.
+	warns []Diag
 	// pairWarned: the pair-state warning went out (PairStateWarning).
 	pairWarned bool
 
@@ -384,17 +406,26 @@ type lowered struct {
 	// literal-indexed element still carries its preset in the tag's data
 	// too: that is its value from download until its first call.
 	computedIdx map[string]bool
-	genNames    map[string]bool
+	// movedPre names the blocks whose PRE a MOVE in the logic writes (a
+	// preset from a variable, a computed index): never a code value.
+	movedPre map[string]bool
+	genNames map[string]bool
 	// types are the UDTs resolved so far (nil: known bad); rawTypes the
 	// TYPE declarations found in the libraries (types.go).
 	types    map[string]*udt
 	rawTypes map[string]*st.TypeDecl
+	// allDecls is every TYPE the libraries declare, for flattening STRUCT
+	// EXTENDS.
+	allDecls []st.TypeDecl
 	// typeSrc is the library source each raw type is declared in, for
 	// its descriptions (types.go).
 	typeSrc map[string]*commentSrc
 	// enums are the enumerations the libraries declare, by ir.NameKey
 	// (enum.go): DINT tags, their members integers.
 	enums map[string]*ir.EnumDef
+	// structTypes are the STRUCT types as the compiler resolves them, by
+	// ir.NameKey (enum.go): a UDT's start value comes from here.
+	structTypes map[string]*ir.Type
 	// st marks a Structured Text program: block instances are FBD
 	// structures, TIME is a DINT, and the routine is stLines.
 	st      bool
@@ -436,6 +467,10 @@ type tagDef struct {
 	// 0; an element past the end is zero.
 	Elems  []string
 	Preset int64 // TIMER.PRE / COUNTER.PRE
+	// PresetLit marks Preset as a literal from the call (PT := T#2S), which
+	// lives only in the tag's data: a value the program decides
+	// (CodeValues). A preset a MOVE sets is in the logic instead.
+	PresetLit bool
 	// Presets holds per-element presets for an array of timers or counters
 	// (Dim > 0), keyed by index; elements not present preset to 0.
 	Presets map[int]int64
@@ -449,11 +484,16 @@ type tagDef struct {
 	// Message is a MESSAGE tag's parameters, from the READ or WRITE call
 	// that sends it (msg.go); nil until a rung calls it.
 	Message *msgParams
-	// AOI marks an Add-On Instruction instance.
-	AOI bool
+	// AOI marks an Add-On Instruction instance; AOIData is its data
+	// (aoidata.go).
+	AOI     bool
+	AOIData []aoiMember
 	// Alias makes the tag a Logix alias tag of this operand (an I/O point,
 	// another tag); it carries no data of its own.
 	Alias string
+	// noData writes the tag without its data: an online edit's context
+	// tag (onlineTags).
+	noData bool
 }
 
 // rungOut is one emitted rung.
@@ -601,6 +641,15 @@ func (lw *lowered) declare(v ld.VarDecl) {
 		return
 	}
 	typ := strings.TrimSpace(v.Type)
+	if external && lw.blockType(strings.ToUpper(typ)) == "MESSAGE" {
+		// A global block instance (a tag holding a block, called by one
+		// program, #1661) is a controller-scoped tag of the block's
+		// Logix type: a TIMER, a COUNTER or the Add-On Instruction, below.
+		// A MESSAGE's parameters are its sending rung's, so it stays in
+		// the program that sends it.
+		lw.diag(ruleGlobalInstance, v.Line, "", "%s : %s is a global READ/WRITE instance; the Logix writer writes a message as a tag of the program that sends it: declare it VAR there", v.Name, typ)
+		return
+	}
 	dim := 0
 	if m := arrayRe.FindStringSubmatch(typ); m != nil {
 		lo, _ := strconv.Atoi(m[1])
@@ -672,6 +721,10 @@ func (lw *lowered) declare(v ld.VarDecl) {
 		if v.Init != "" {
 			var ok bool
 			if ms, ok = parseTime(v.Init); !ok {
+				if why := timeWhy(v.Init); why != "" {
+					lw.diag(ruleInit, v.Line, "", "%s: %s", v.Name, why)
+					return
+				}
 				lw.diag(ruleInit, v.Line, "", "%s: initial value %q is not a TIME literal (T#10S, T#1h30m, T#500ms)", v.Name, v.Init)
 				return
 			}
@@ -692,6 +745,12 @@ func (lw *lowered) declare(v ld.VarDecl) {
 		if v.Init != "" {
 			lw.diag(ruleInit, v.Line, "", "%s: a %s instance takes no initializer; the preset comes from the rung (PT := / PV :=)", v.Name, u)
 			return
+		}
+		if external {
+			if iv, _, ok := ir.Lookup(lw.opts.Inits, v.Name); ok && iv != nil {
+				lw.diag(ruleInit, v.Line, "", "%s: a %s instance takes no init:; the preset comes from the rung (PT := / PV :=)", v.Name, u)
+				return
+			}
 		}
 		lw.addTag(tagDef{Name: v.Name, DataType: lw.blockType(u), Dim: dim, Scope: scope, Line: v.Line})
 	case lw.enumOf(typ) != nil:
@@ -714,6 +773,9 @@ func (lw *lowered) declare(v ld.VarDecl) {
 		if external {
 			init, _, _ = ir.Lookup(lw.opts.Inits, v.Name)
 		}
+		if !lw.checkStructInit(v.Name, udt, dim, init, v.Line) {
+			return
+		}
 		lw.addTag(tagDef{Name: v.Name, DataType: udt.Name, Dim: dim, Scope: scope, Line: v.Line, Struct: udt, Init: init})
 	case lw.blockSourceExists(typ):
 		if dim > 0 {
@@ -724,7 +786,12 @@ func (lw *lowered) declare(v ld.VarDecl) {
 		if !ok {
 			return
 		}
-		lw.addTag(tagDef{Name: v.Name, DataType: a.Name, Scope: scope, Line: v.Line, AOI: true})
+		data, err := lw.instanceData(a, v, external)
+		if err != nil {
+			lw.diag(ruleInit, v.Line, "", "%s: %v", v.Name, err)
+			return
+		}
+		lw.addTag(tagDef{Name: v.Name, DataType: a.Name, Scope: scope, Line: v.Line, AOI: true, AOIData: data})
 	default:
 		alt := "the v1 subset is BOOL, SINT, INT, DINT, REAL, LREAL, TON, TOF, CTU, STRUCT types and enumerations (as DINT) declared in a library, and FUNCTION_BLOCKs (as Add-On Instructions)"
 		switch u {
@@ -739,6 +806,31 @@ func (lw *lowered) declare(v ld.VarDecl) {
 		}
 		lw.diag(ruleType, v.Line, "", "%s: type %s is not in the Logix v1 subset; %s", v.Name, v.Type, alt)
 	}
+}
+
+// instanceData is an AOI instance's data from its declaration's
+// initializer, or for a controller tag the program declares VAR_EXTERNAL
+// (a global instance), the manifest's init:.
+func (lw *lowered) instanceData(a *aoiDef, v ld.VarDecl, external bool) ([]aoiMember, error) {
+	return instanceInit(a, v.Name, v.Init, external, lw.opts.Inits)
+}
+
+// instanceInit is instanceData for either writer: the declaration's
+// initializer text, else a global instance's manifest init:.
+func instanceInit(a *aoiDef, name, text string, external bool, inits map[string]any) ([]aoiMember, error) {
+	var init map[string]string
+	var err error
+	switch {
+	case strings.TrimSpace(text) != "":
+		init, err = ParseInit(text)
+	case external:
+		iv, _, _ := ir.Lookup(inits, name)
+		init, err = manifestInit(iv)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return aoiData(a, init)
 }
 
 func (lw *lowered) addTag(t tagDef) {
@@ -812,49 +904,58 @@ func (lw *lowered) genTag(name string, line int, rung string) {
 // ── literals ────────────────────────────────────────────────────────────────
 
 var (
-	timeUnitRe = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)(ms|s|m|h|d)`)
-	numRe      = regexp.MustCompile(`^-?\d+(\.\d+)?([eE][-+]?\d+)?$`)
+	numRe = regexp.MustCompile(`^-?\d+(\.\d+)?([eE][-+]?\d+)?$`)
 )
 
-// parseTime reads an IEC TIME literal (T#10S, TIME#1h30m, T#500ms, T#1.5s)
-// as whole milliseconds.
-func parseTime(s string) (int64, bool) {
+// timeLiteral reads an IEC TIME literal (T#10S, TIME#1h30m, T#500ms,
+// T#1.5s; LT# and LTIME# alike, as nautilus holds an LTIME as a TIME) as
+// whole milliseconds, exactly, with nautilus's own reader
+// (ir.ParseDurationWhole, #1811). isTime is whether s has a time prefix
+// at all; why says why one is refused, as a phrase ("finer than the
+// millisecond a TIME holds"): finer than a millisecond, not a duration,
+// negative (Logix keeps a TIME as a timer preset, which cannot be), or
+// beyond the DINT of milliseconds Logix keeps a TIME in (about 24.8 days).
+func timeLiteral(s string) (ms int64, isTime bool, why string) {
 	s = strings.TrimSpace(s)
-	u := strings.ToUpper(s)
-	switch {
-	case strings.HasPrefix(u, "TIME#"):
-		s = s[5:]
-	case strings.HasPrefix(u, "T#"):
-		s = s[2:]
+	pre, payload, ok := strings.Cut(s, "#")
+	switch strings.ToUpper(pre) {
+	case "T", "TIME", "LT", "LTIME":
 	default:
-		return 0, false
+		return 0, false, ""
 	}
-	s = strings.ReplaceAll(s, "_", "")
-	if s == "" {
-		return 0, false
+	if !ok || payload == "" || strings.Contains(payload, "#") {
+		return 0, true, "not a duration" // T#, T#T#5s
 	}
-	var ms float64
-	for s != "" {
-		m := timeUnitRe.FindStringSubmatch(s)
-		if m == nil {
-			return 0, false
-		}
-		n, _ := strconv.ParseFloat(m[1], 64)
-		switch strings.ToLower(m[2]) {
-		case "ms":
-			ms += n
-		case "s":
-			ms += n * 1000
-		case "m":
-			ms += n * 60000
-		case "h":
-			ms += n * 3600000
-		case "d":
-			ms += n * 86400000
-		}
-		s = s[len(m[0]):]
+	if strings.Trim(strings.ReplaceAll(payload, "_", ""), "0123456789") == "" {
+		return 0, true, "without a unit: write T#" + payload + "ms"
 	}
-	return int64(ms + 0.5), true
+	ms, err := ir.ParseDurationWhole(payload)
+	if err != nil {
+		return 0, true, err.Error()
+	}
+	if ms < 0 {
+		return 0, true, "negative, which a Logix timer preset cannot be"
+	}
+	if ms > math.MaxInt32 {
+		return 0, true, "beyond the DINT of milliseconds Logix keeps a TIME in (about 24.8 days)"
+	}
+	return ms, true, ""
+}
+
+// parseTime is timeLiteral for a caller that refuses what it does not
+// read: ok only for a time literal Logix holds exactly.
+func parseTime(s string) (int64, bool) {
+	ms, isTime, why := timeLiteral(s)
+	return ms, isTime && why == ""
+}
+
+// timeWhy says why a time literal is refused, as a sentence, or ""
+// (not one, or one Logix holds).
+func timeWhy(s string) string {
+	if _, _, why := timeLiteral(s); why != "" {
+		return "the time literal " + strings.TrimSpace(s) + " is " + why
+	}
+	return ""
 }
 
 // literal renders a nautilus initializer in the spelling the Logix tag's
@@ -865,7 +966,11 @@ func literal(typ, init string) (string, bool) {
 		return "", true
 	}
 	if i := strings.Index(init, "#"); i > 0 && !strings.ContainsAny(init[:i], "0123456789") {
-		// a typed literal: INT#5, REAL#1.5, BOOL#TRUE
+		// a typed literal: INT#5, REAL#1.5, BOOL#TRUE; a time literal is
+		// not one (T#500 is no DINT 500).
+		if _, isTime, _ := timeLiteral(init); isTime {
+			return "", false
+		}
 		init = init[i+1:]
 	}
 	switch typ {
@@ -879,14 +984,17 @@ func literal(typ, init string) (string, bool) {
 		return "", false
 	case "REAL", "LREAL":
 		f, err := strconv.ParseFloat(init, 64)
-		if err != nil {
-			return "", false
+		if err != nil || realWhy(f, typ) != "" {
+			return "", false // NaN, Inf, past a REAL: no Logix value
 		}
 		return formatReal(f), true
 	default:
 		n, ok := parseInt(init)
 		if !ok {
 			return "", false
+		}
+		if lo, hi, ok := ir.IntRange(typ); ok && (n < lo || n > hi) {
+			return "", false // past the tag's SINT/INT/DINT
 		}
 		return strconv.FormatInt(n, 10), true
 	}
@@ -935,6 +1043,8 @@ func Language(path string) string {
 		return "ld"
 	case ".st":
 		return "st"
+	case ".fbd":
+		return "fbd"
 	}
 	return ""
 }
@@ -946,8 +1056,39 @@ func WriteProgram(path, src string, opts Options) ([]byte, []Diag, error) {
 		return Write(src, opts)
 	case "st":
 		return WriteST(src, opts)
+	case "fbd":
+		// An FBD routine goes to the controller as an online routine
+		// edit (WriteRoutine); a whole-program download of one is not
+		// written yet.
+		return nil, nil, fmt.Errorf("%s: an FBD program is written to the controller routine by routine (an online edit); downloading it as a whole program is not in the Logix subset yet", path)
 	}
 	return nil, nil, fmt.Errorf("%s: only ladder (.ld) and structured text (.st) programs are in the Logix subset", path)
+}
+
+// CheckProgramWarnings is CheckProgram plus the warnings a write would give
+// (Options.Warn), each on its line: what the writer writes on purpose but
+// not as nautilus would. A warning refuses nothing.
+func CheckProgramWarnings(path, src string, libs ...string) (diags, warnings []Diag, err error) {
+	if Language(path) == "fbd" {
+		w, err := lowerFBD(src, Options{Libs: libs})
+		if err != nil {
+			return nil, nil, err
+		}
+		return w.diags, w.warns, nil
+	}
+	if Language(path) == "st" {
+		lw, err := lowerST(src, Options{Libs: libs})
+		if err != nil {
+			return nil, nil, err
+		}
+		_, notes := logixAllows(src)
+		return lw.diags, append(notes, lw.warns...), nil
+	}
+	diags, err = CheckProgram(path, src, libs...)
+	// No ladder rule warns yet; a pragma that names one of the target's
+	// errors, or no rule, still says so.
+	_, warnings = logixAllows(src)
+	return diags, warnings, err
 }
 
 // CheckProgram runs the rules for a program in whichever language its
@@ -958,6 +1099,12 @@ func CheckProgram(path, src string, libs ...string) ([]Diag, error) {
 		return Check(src, libs...)
 	case "st":
 		return CheckST(src, libs...)
+	case "fbd":
+		w, err := lowerFBD(src, Options{Libs: libs})
+		if err != nil {
+			return nil, err
+		}
+		return w.diags, nil
 	}
 	return nil, fmt.Errorf("%s: only ladder (.ld) and structured text (.st) programs are in the Logix subset", path)
 }

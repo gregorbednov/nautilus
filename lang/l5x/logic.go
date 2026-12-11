@@ -25,6 +25,18 @@ type RoutineLogic struct {
 	Type  string
 	Rungs []Rung // RLL: Text and Comment are compared
 	Text  string // ST
+	// FBD is an FBD routine's sheets, elements and wires (fbdlogic.go),
+	// without Studio's IDs and element order.
+	FBD string
+}
+
+// routineLogic is one routine's logic view.
+func routineLogic(r *Routine) *RoutineLogic {
+	l := &RoutineLogic{Type: r.Type, Rungs: r.Rungs, Text: r.Text}
+	if isFBDBody(r) {
+		l.FBD = fbdLogic(r)
+	}
+	return l
 }
 
 // LogicOf extracts the logic-only view.
@@ -38,6 +50,11 @@ func LogicOf(f *File) *Logic {
 		if t.Dimensions != "" {
 			shape += "[" + t.Dimensions + "]"
 		}
+		if t.TagType == "Alias" || t.AliasFor != "" {
+			// An alias is its target (#1700): a retarget is a tag
+			// difference, as an alias that became a base tag is.
+			shape = aliasShape + strings.Join(strings.Fields(t.AliasFor), "")
+		}
 		l.Tags[scope+"/"+t.Name] = shape
 	}
 	for _, t := range f.Controller.Tags {
@@ -48,7 +65,7 @@ func LogicOf(f *File) *Logic {
 			addTag(p.Name, t)
 		}
 		for _, r := range p.Routines {
-			l.Routines[p.Name+"/"+r.Name] = &RoutineLogic{Type: r.Type, Rungs: r.Rungs, Text: r.Text}
+			l.Routines[p.Name+"/"+r.Name] = routineLogic(r)
 		}
 	}
 	// An Add-On Instruction is logic too: its interface as "tags" under
@@ -67,10 +84,22 @@ func LogicOf(f *File) *Logic {
 			addTag("AOI:"+a.Name, t)
 		}
 		for _, r := range a.Routines {
-			l.Routines["AOI:"+a.Name+"/"+r.Name] = &RoutineLogic{Type: r.Type, Rungs: r.Rungs, Text: r.Text}
+			l.Routines["AOI:"+a.Name+"/"+r.Name] = routineLogic(r)
 		}
 	}
 	return l
+}
+
+// aliasShape starts an alias tag's shape: "alias of Local:1:I.Data.3".
+const aliasShape = "alias of "
+
+// sameShape compares two tag shapes. An alias's target is compared
+// without regard to case, as Logix names are.
+func sameShape(a, b string) bool {
+	if strings.HasPrefix(a, aliasShape) && strings.HasPrefix(b, aliasShape) {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // LogicDiff lists every logic difference between two exports, in the
@@ -86,7 +115,7 @@ func LogicDiff(a, b *Logic) []string {
 			out = append(out, fmt.Sprintf("tag %s (%s): only on the first side", tagLabel(k), av))
 		case !aok:
 			out = append(out, fmt.Sprintf("tag %s (%s): only on the second side", tagLabel(k), bv))
-		case av != bv:
+		case !sameShape(av, bv):
 			out = append(out, fmt.Sprintf("tag %s: %s vs %s", tagLabel(k), av, bv))
 		}
 	}
@@ -107,6 +136,9 @@ func LogicDiff(a, b *Logic) []string {
 		}
 		if ar.Text != br.Text {
 			out = append(out, fmt.Sprintf("routine %s: ST body differs", k))
+		}
+		if fbdFold(ar.FBD) != fbdFold(br.FBD) {
+			out = append(out, fbdDiff(k, ar.FBD, br.FBD)...)
 		}
 		n := len(ar.Rungs)
 		if len(br.Rungs) != n {

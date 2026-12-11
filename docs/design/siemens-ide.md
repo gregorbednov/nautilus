@@ -71,7 +71,7 @@ VS Code ── edit .st/.ld ──▶ naut check --target siemens   (one rule ta
 | HMI, alarms, history, Sparkplug publish | **Maps**: `naut siemens serve` hosts them against the CPU's values |
 | Download of a change | **Keeps the data when no layout changed** (#1341, §3.5 "Data layout"). A download loads only what changed (`SoftwareOnlyChanges`): a body change loads in RUN and keeps every value, retained or not. A layout change needs `--reset-data`, and the plan names the data blocks it reaches. There is no warm reload with state migration |
 | Force | **No direct mapping** (D4). The Web API writes but does not force, and Siemens' own force is I/O-only and a TIA online function. D4: in v1 `/api/forces` answers 501, as the Logix facade does. The opt-in override layer for I/O-bound tags comes after the loop works, and it is required. A write is never called a force |
-| SFC | Not in the first writer subset. v1.x: an SCL state machine with step flags and step timers in statics, so the SFC view shows active steps live |
+| SFC | **Maps** (#1302): the chart is written as the ST state machine nautilus runs (`sfc.TranspileWithLines`), so step flags, `Step.T` and the timed qualifiers' timers are statics and TONs of the program's FB, named as in nautilus (`_S_<Step>_X`). A body-only edit loads in RUN and keeps the active step; adding a step changes the FB's layout and needs `--reset-data`, which restarts the chart. GRAPH may come later as an option |
 | Field drivers (Modbus, OPC UA client, EtherNet/IP, MQTT, IT) | **Do not map**: they run in `naut`. `naut check --target siemens` refuses them. The CPU's I/O comes from its local modules and its PROFINET devices |
 | Tests | `naut test` runs on nautilus in virtual time. `naut test --target siemens` replays the same scenarios on the CPU in real time |
 
@@ -284,8 +284,9 @@ Native LAD (SimaticML FlgNet) is D3.
 | I/O-bound tags | PLC tag table, `%I`/`%Q` addresses from the station spec |
 | UDT | Every STRUCT the written SCL reaches is a PLC data type `"<prefix><Name>"` (a `.udt` source, `TYPE … END_TYPE` with the members' initial values), each after the types it holds and all ahead of the blocks; tiad generates them into the data types group named like the block group (D1b, #1301). Variables, tags, members and pins name the type, so a user FB's STRUCT pin and a function's STRUCT result work. A tag's `init:` map is written as BEGIN-section assignments in the tags DB (`WL101.Pump.Run := TRUE;`, kept by TIA V21). A type takes a name like a block (TIA's one name space), and needs the block prefix. A function writing its own STRUCT input is refused: TIA passes it by reference |
 | User FB / function | The project's FUNCTION_BLOCK → FB `"naut_<Name>"`, each instance a multi-instance in the block that declares it (`m101 : "naut_MotorStarter";`, `#m101(...)`), so its data lives inside the caller's as in nautilus. FUNCTION → FC with its return type; the body works on a temp named like the function, sets every local first (an FC's temps start undefined, nautilus starts each call afresh) and copies the result to the return value at the end and at each RETURN. Only the blocks a program reaches are written, callees first (TIA generates a block only once those it instantiates exist, measured on V21). Arguments are stored as nautilus stores them (store rule, `=>` as an assignment after the call); a VAR_IN_OUT is TIA's InOut. `VAR CONSTANT` → SCL `VAR CONSTANT`; a library's global constant → a `VAR CONSTANT` copy, same name, in each block that names it (a PLC constant tag table is the later native form) (#1301, D1) |
-| TON TOF TP R_TRIG F_TRIG | The IEC instructions as multi-instances (`TON_TIME`, …); the members already match (`.Q` `.ET`) |
+| TON TOF TP R_TRIG F_TRIG | The IEC instructions as multi-instances (`TON_TIME`, …); the members already match (`.Q` `.ET`). An S7-1500 IEC timer updates `Q`/`ET` on every read, not only at its call (bench 1510SP, #1385), where nautilus returns the last call's values: each timer `t` gets a static `"<prefix>t_last" : Struct Q : Bool; ET : Time; END_STRUCT` beside it (a number after it if the block declares that name), its call binds `Q =>`/`ET =>` into it, and every read of `t.Q`/`t.ET` (in the block, or from a caller through `m.t.Q`) reads the static, so the program touches the timer only through its call and the instance's own `Q`/`ET`, which the Web API reads (`Output.Symbol`, `naut siemens serve`), hold the last call's values too; an `=>` binding of the timer's own call is an assignment from it after the call. A write to a timer's `Q`/`ET` is refused. A timer in a program's `VAR RETAIN` goes in the plain VAR section with its latch, as nautilus starts every clock block over (siemens/writer/timers.go) |
 | CTU CTD CTUD | An `IEC_LCOUNTER` multi-instance (nautilus's counter value is its 64-bit int), called by its method: `#c.CTU(CU := …, R := …, PV := …)`, `#c.CTD(CD, LD, PV)`, `#c.CTUD(CU, CD, R, LD, PV)`, every input in that order, one the call leaves out as the counter's own member (`R := #c.R`), which keeps its last value as nautilus does. CTU's `Q` is `.QU`, CTD's `.QD`; an `=>` binding is read after the call (TIA takes none at the method). TIA V21 refuses `CTU_LINT`/`CTD_LINT` (their `.Q` is "not defined", and a LINT variable as PV is an "invalid data type"); the method form compiles, and on the bench 1510SP behaves as nautilus's counters do (#1338, #1371; `siemens/writer/testdata/instances`) |
+| PID | nautilus's own PID as an SCL FB `"naut_PID"` (`siemens/writer/pid.scl`, a line-by-line twin of `lang/ir/builtins_pid.go`; TIA's PID_Compact and CONT_C behave otherwise), each instance a multi-instance like a user FB's. Pins as nautilus names them, LREAL where nautilus's are REAL (nautilus's REAL is 64-bit), `"DT"`/`"DB"` quoted; dt when DT is 0 from RUNTIME on the instance's own MEM. Never retained: a program's `VAR RETAIN` PID goes in its plain VAR section, as nautilus starts every clock block over. Proven on the bench CPU (D2, #1301; "PID" below) |
 | SR RS | Written inline as set/reset logic on a static, since they are believed to be LAD/FBD boxes that SCL cannot call *(verify)* |
 | Elementary types, arrays, structs | Direct. DT becomes one of DT, LDT or DTL, chosen and documented *(verify each on FW 3.1)* |
 | `VAR RETAIN` | Retentive members *(verify the SCL source syntax for per-member retain)* |
@@ -312,22 +313,79 @@ The rules:
 - **Integer arithmetic** is 64-bit in nautilus, wrapped only at the store
   (#800). The writer widens every narrow operand to LINT and wraps
   explicitly at the store, an argument of the project's own FB or
-  function included (nautilus stores an argument by the same rule). Where
-  it cannot (an input of a standard block, an argument of a standard
-  function, a CASE selector, a REAL target), integer arithmetic is refused.
+  function included (nautilus stores an argument by the same rule). A
+  conversion converts the 64-bit value (lang/ir conversions.go: `TO_<int>`
+  wraps as a store, `A_TO_B` wraps to A first), SEL, MIN, MAX and LIMIT
+  pass it through to a 64-bit caller, and a FOR bound is computed into a
+  LINT temp (#1305 B1). Where it cannot (an input of a standard block, an
+  argument of another standard function, a CASE selector, a REAL target,
+  a FOR step), integer arithmetic is refused.
+- **LReal literals** (#1429): TIA keeps 15 significant digits of a
+  literal (bench: 3.141592653589793 compiled to 400921FB54442D11, π is
+  …2D18). An LREAL literal that a 15-digit round trip does not reproduce
+  is written `LWORD_TO_LREAL(16#…) (* decimal *)` wherever it is an LREAL
+  (pw.lreal: an LREAL store or argument, arithmetic or a comparison with
+  an LREAL operand, a call that returns an LREAL, ATAN2's LReal formals;
+  lreal.go). A REAL needs 9 digits and is written as it is. A start value
+  is one literal, so one that 15 digits cannot reproduce is refused.
+- **Integer ABS** is integer arithmetic (lang/ir builtins.go: computed,
+  ABS of an INT at -32768 is 32768): `ABS(<LINT>)` at 64 bits, the store
+  wraps (#1305 B2).
+- **EN/ENO** (lang/st lower_eneno.go) is written as nautilus lowers it:
+  `IF <EN> THEN <call or assignment>; ENO := TRUE; ELSE ENO := FALSE;
+  END_IF;` (eneno.go), before the statement's own hoisting, so the
+  arguments, their checks and a FUNCTION that can fault run only under
+  the gate. TIA's ENO is never wired.
+- **ATAN2** (Go's math.Atan2; TIA has none) is a generated LReal FUNCTION
+  `naut_ATAN2` (atan2.go) with Go's special cases in Go's order and
+  float64's π constants; signed zeros through LREAL_TO_LWORD.
+- **Partial access** (#1305 B3) is TIA's slice access (`.%X`, `.%B`,
+  `.%W`, `.%D`), which numbers parts from the least significant bit as
+  nautilus does (lang/st lowerPartial; bench 2026-11-27, every byte and
+  word of 16#01020304). A part of a part is flattened to one slice
+  (`w.%W1.%B0` is `w.%B2`, naut-lead ruling). TIA has no slice as wide as
+  its variable (`Dx.%D0`: "Invalid access") and no `.%L`: such a part
+  reads as the variable, or its bit pattern (`DINT_TO_DWORD`,
+  `LINT_TO_LWORD`); writing one of another type is refused. In 64-bit
+  arithmetic a part is widened as a BYTE/WORD/DWORD variable is. A shared
+  tag's byte or word write flags every bit it covers, so copy-out lands
+  only those and another task's byte of the same word survives (bench:
+  two tasks, 80 bracketed samples).
+- **FOR** is TIA's own FOR only where it provably ends on the CPU
+  (constant start, end and step that run at least two passes, end + step
+  inside the variable's type; TIA refuses to compile a constant FOR that
+  never runs, bench 11-27, and one from a value to itself is not proved),
+  run over a temp of the variable's type (`naut_for_v`) whose value the
+  variable takes first thing in the body, so body writes do not steer it;
+  after the loop the variable takes the exit value, a constant there. Any
+  other FOR is a LINT counter loop (`naut_for_c/e/r`, siemens/writer
+  forloop.go) that decides whether to continue before it steps, so it
+  never runs a pass past the end, and stores the counter, wrapped to the type, after
+  the loop. Both keep nautilus's semantics (lang/ir vm.go, #1427: bounds
+  evaluated once, the counter decides the next pass, a pass outside the
+  variable's type faults the scan like an index out of bounds, the exit
+  value is the first value that failed the test wrapped to the type, start
+  when no pass ran, step 0 faults). A loop its body EXITs sets a flag
+  (`naut_for_x`) so EXIT keeps the pass value. A LINT counter steps past
+  LINT's range by wrapping, in an order whose partial sums stay in LINT.
 - **What it does not translate yet is a writer gap,** never a rule for
   the person: the diagnostic reads "the Siemens writer doesn't translate X
-  yet (#N)", N the issue that closes it. B #1299 enums and arrays (structs and
-  their start values are written, the library is in scope); C #1300
+  yet (#N)", N the issue that closes it. B #1299 (closed: structs and
+  their start values are written, the library is in scope; enumerations
+  are written as their integer and arrays as TIA's Array with checked
+  indices, below); C #1300
   more than one task (written since C: per-task copies of shared tags);
-  D #1301 nautilus's PID (D2; the project's FUNCTIONs, FUNCTION_BLOCKs,
-  dialect blocks such as TONR and VAR CONSTANT are written since D1, STRUCT
-  pins and results as PLC data types since D1b); E #1302 SFC (an SCL state machine first; GRAPH
-  maybe later as an option, James 11-23); F #1303 STRING (TIA's holds 254
-  characters, a nautilus STRING has no length) and the string functions;
-  G #1304 TIME arithmetic, LTIME and dates (64-bit milliseconds against
-  TIA's 32-bit TIME and nanosecond LTIME); #1305 the rest (ULINT and LWORD
-  arithmetic, ATAN2, integer ABS, …). Real limits keep their own words (a
+  D #1301 (closed: the project's FUNCTIONs, FUNCTION_BLOCKs, dialect
+  blocks such as TONR and VAR CONSTANT are written since D1, STRUCT pins
+  and results as PLC data types since D1b, nautilus's PID since D2); E #1302 SFC (written since E as the ST state machine
+  nautilus runs; GRAPH maybe later as an option, James 11-23); F #1303 STRING and the string
+  functions (written since F; a WSTRING or a non-ASCII literal is still a
+  gap there), #1375 the conversions to and from STRING it cannot write yet
+  (REAL and LREAL text, TIME, bit strings, STRING_TO_BOOL); G #1304 TIME arithmetic and LTIME (written since G: LINT
+  milliseconds, a store saturated at TIA's 32-bit TIME and warned, an LTIME
+  in nanoseconds; nautilus has no date types); #1305 the rest (ULINT and LWORD
+  arithmetic, an instance of the project's block in a
+  program's VAR RETAIN, which could hold a PID, …). Real limits keep their own words (a
   task interval over 60 s, a block name collision).
 - **Coverage PR A (#789)** writes:
   - bitwise AND/OR/XOR of one integer or bit string type on the bit string
@@ -351,6 +409,193 @@ The rules:
     latch inline.
   - An untyped manifest tag takes the type a program's VAR_EXTERNAL binds
     it as, as the runtime does (it used to take its init's REAL).
+- **Coverage PR F (#1303)** writes STRING as TIA's `String` (254 bytes;
+  both count bytes). Measured offline (TIA V21) and on the bench 1510SP
+  (FW 3.1), 2026-11-25:
+  - the string functions with formal parameters (TIA refuses positional
+    ones, LEN aside); CONCAT of up to 32 inputs, a chain of CONCATs as one
+    call, since TIA refuses calls nested 8 deep (the general case is
+    #1374);
+  - a clamp only where the CPU differs: MID, DELETE and REPLACE with a
+    position below 1, INSERT with one below 0, DELETE and REPLACE with a
+    negative length give an empty string on the CPU, where nautilus clamps
+    the argument. The writer clamps it first (`MAX(IN1 := #p, IN2 := 1)`),
+    a constant at write time; a length or position wider than INT is
+    computed at 64 bits and clamped before it narrows. LEFT, RIGHT, FIND,
+    LEN, CONCAT, a position or length past the end, and empty strings
+    agree as they are;
+  - the integer conversions to STRING through `"naut_STR_LINT"` /
+    `"naut_STR_ULINT"`, which drop the `+` TIA writes before a value >= 0;
+    BOOL_TO_STRING as `SEL(G := b, IN0 := 'FALSE', IN1 := 'TRUE')`;
+  - a literal over 254 bytes is refused (TIA's limit), a non-ASCII one is
+    a gap until the code page is measured.
+- **PID (D2, #1301).** `"naut_PID"` is `siemens/writer/pid.scl`, a
+  line-by-line twin of nautilus's PID, written when a program reaches one.
+  Measured on TIA V21 and the bench 1510SP (FW 3.1), 2026-11-25:
+  - TIA refuses `DT` and `DB` as names unquoted ("The specified value "DT"
+    is invalid"); quoted, as pins and as named arguments, they compile.
+    SCL names are case-insensitive, so the twin's temps are `t_…` (a temp
+    `pv` is the pin `PV`).
+  - An FB's SCL source has no NON_RETAIN section ("The specified value
+    "NON_RETAIN" is invalid"): a multi-instance keeps its data with the
+    caller's section, and one in a RETAIN section compiles (and would be
+    kept). nautilus keeps no clock block across a restart
+    (`runtime/retainlocals.go`), so a program's `VAR RETAIN` PID is written
+    in its plain VAR section, with a comment saying why, and a project
+    block's instance in `VAR RETAIN` stays refused (it could hold a PID).
+    On the CPU a STOP to RUN (Web API mode request, no reset) started
+    every PID over, nested and moved ones included, while a `VAR RETAIN`
+    DINT in the same program kept its value.
+  - LREAL pins: with REAL ones, a program binding LREAL tags (booster-1)
+    compiled with a "sign or accuracy may be lost" warning per argument;
+    with LREAL pins it compiles 0/0, and a REAL tag reading CV gets that
+    warning instead, as any LREAL stored into a REAL does.
+  - **The trace compare** (the proof `TestPIDTwinMatchesNautilus` asks
+    for again whenever `lang/ir/builtins_pid.go` changes): a hand-written
+    SCL harness in a cyclic OB (50 ms) takes one row per scan from a DB of
+    inputs (400 scans that hit every branch: the first call, MANUAL
+    tracking and the scan into AUTO, both anti-windup freezes, DIRECT,
+    deadband, RESET, KP 0, KI 0, KD > 0, CV_MIN/CV_MAX 0/0 and swapped),
+    feeds three instances of `pid.scl`, and logs every scan's outputs into
+    an LREAL array DB, read over the Web API afterwards (the Web API's
+    text for a REAL carries 7 significant digits, too few to compare a
+    32-bit value exactly; an LREAL comes back whole). The same rows go
+    through nautilus's PID `Step` in Go. With DT given, all 400 scans were
+    equal, every output to the last bit. With DT 0, the instance measures
+    its own dt, which the harness cannot read (RUNTIME's MEM reads back
+    null over the Web API), so the replay takes the harness's own RUNTIME
+    just before the call: CV within 2.7e-4 relative, and 1.4e-3 on one
+    D_TERM near zero, the difference being the microseconds between the
+    two RUNTIME calls; SAT_HI/SAT_LO equal on every scan. An instance
+    called every third scan agreed the same way (CV within 6.5e-5), and
+    replaying it with one scan's dt instead put I_TERM off by 200%: dt is
+    the time since the instance's own last call, as in nautilus
+    (`TestPIDConditionalCallDtIsSinceLastCall`). A nautilus project
+    through the writer (`naut siemens deploy`; a PID with DT bound, one
+    nested in a user FB, one declared `VAR RETAIN`) ended with the same
+    values as `naut run` gave.
+  - Where it differs, by design: with DT 0, nautilus measures dt in whole
+    milliseconds of the host's wall clock, RUNTIME continuously. Two calls
+    of one instance less than a millisecond apart get dt 0 in nautilus (no
+    integral step, the derivative reset) and a few microseconds on the
+    CPU; a wall clock stepped forward gives nautilus one long dt, which the
+    CPU never sees. Bind DT to a task's dt-tag, as the examples do, to
+    have neither. "Bit for bit" was measured against nautilus on amd64;
+    Go may fuse a multiply and add on arm64, which moves the last bit.
+    Not measured on the CPU: NaN or Inf inputs, a KP*KI that underflows
+    to 0 in MANUAL.
+- **SFC (E, #1302).** A chart goes through `toST` like LD and FBD: its
+  ST is `sfc.TranspileWithLines`, the state machine the runtime itself
+  runs (`runtime/program.go`), so the CPU runs the same per-scan
+  evolution: transitions from the scan's starting step flags, clears
+  before sets, step timers, then actions. Every hidden slot is a plain
+  static of the program's FB under nautilus's own name (`_S_Fill_X`,
+  `_S_Fill_t`, `_q_<Step>_<Target>_<Q>_tmr`); TIA accepts the leading
+  underscore. A diagnostic names the `.sfc` line through the transpile's
+  line map. `Step.T`, MAXTIME and the timed qualifiers read a TON's `ET`
+  or `Q` before its call in the scan, which is exactly what the #1385
+  latch makes read as nautilus does. Measured on TIA V21 and the bench
+  1510SP (FW 3.1), 2026-11-25 (`siemens/writer/testdata/sfc/README.md`):
+  - the nine `lang/conformance/sfc-*` charts compile 0/0;
+  - lift-station (five tasks, the chart PumpSequence) compiles with 0
+    errors once REAL and LREAL to and from TIME, which TIA V21 lacks ("Tag
+    REAL_TO_TIME not defined"; every integer and bit-string conversion
+    with TIME compiles), go through DINT: `DINT_TO_TIME(REAL_TO_DINT(x))`.
+    Compiled only: no trace covers the conversion; that REAL_TO_DINT rounds
+    half to even, as nautilus does, is TIA's documentation. A constant
+    beyond 32-bit milliseconds is refused, a variable warned (what the CPU
+    stores then is not measured);
+  - **trace compare**: all nine in one load, each its own writer output
+    (block prefix per chart), a hand-written harness in a cyclic OB at
+    40 ms (no chart time constant, 100 ms or 50 ms, is a multiple of it,
+    so no timed transition sits on a scan boundary) drives each chart's
+    BOOL inputs from a table of 300 scans and logs step flags, BOOL, INT
+    and TIME outputs every scan; nautilus runs the same conformance
+    projects at 40 ms on the virtual clock (`acceptance`) with the same
+    inputs. All 300 scans of all nine charts were equal, TIME outputs to
+    the millisecond. The same compare shifted by one scan fails on every
+    chart, on the CPU's own log;
+  - STOP to RUN (Web API mode request, no reset), with seven charts away
+    from their initial step: every chart started over at its initial
+    step and the rerun was again equal on every scan, as nautilus starts
+    a chart over (its step flags are plain VAR);
+  - online edit: a chart held in a step, then a change to one
+    transition's condition only (the FB's VAR section unchanged): the
+    deploy loaded in RUN with neither `--reset-data` nor `--allow-stop`,
+    the step stayed active, its P1 action did not run again, and the new
+    condition took effect. Whatever adds or renames a static (a step, a
+    qualifier or timed association, a first `Step.T` read, a line added
+    above an unnamed transition, whose `_en_t<line>`/`_f_t<line>` carry
+    its line) changes the layout, so the check asks for `--reset-data` and
+    the chart restarts at its initial step, where nautilus keeps it live
+    (documented, not measured; `_en_`/`_f_` could become temps, #616).
+- **Arrays (B, #1299)** (`siemens/writer/arrays.go`). An ARRAY is TIA's
+  `Array` of the same bounds (any lower bound, several dimensions,
+  `a[i, j]`; a[i][j] on a 2-D array is merged), bounds folded as nautilus
+  folds them. The bench CPU STOPs on any index out of bounds, read or
+  write (randd/siemens-target/oob-1299), where nautilus faults the scan,
+  keeps what it wrote, counts LogicErrors and runs the next scan. naut-lead
+  ruled (11-26) a guard that mirrors the fault: an index not proved in
+  bounds (a literal inside them, or a FOR variable with a constant range
+  inside them and a body that never writes it) is computed into a LINT
+  temp and checked; out of bounds the block records the fault (flag,
+  nautilus line, block) in its own `naut_fault` (a `<prefix>Fault`: a
+  static of an FB or program, an output of an FC, cleared first thing)
+  and RETURNs. Every caller of a block that can fault (an
+  over-approximation: any index; such a block declares `naut_fault` even
+  when it checks nothing) reads the callee's fault right after the call,
+  takes it over and RETURNs, before the call's `=>` outputs, which
+  nautilus stores only when the block finishes. The task's OB reads its
+  program's `naut_fault` and counts into the task's record in
+  `<prefix>Faults` last, after the copy-out, since nautilus commits a
+  faulted scan. The fault never passes through a global (naut-lead,
+  #1394): a first version kept one flag in the faults DB, which an OB of
+  a higher priority could clear between a lower one's call and its check
+  (tiad sets no OB priority; whether TIA's defaults differ by OB number
+  is not measured), and a block run by two tasks has no one task's flag
+  to name. The checks
+  follow nautilus's order of evaluation (lang/ir vm.go): an assignment's
+  value before its target; an ELSIF's condition only in its branch; a
+  WHILE's before each pass; an FB's inputs one by one into the instance
+  (with a check past the first input the inputs become assignments to
+  the instance's pins, so a fault leaves the earlier ones copied, as in
+  nautilus); a FUNCTION that can fault into a temp, flag checked, ahead
+  of the statement. nautilus does not short-circuit, so a check lifted
+  above its statement is exact. What would move a check across something
+  nautilus does first is refused (#1305): a FUNCTION that writes a tag
+  before the check in one statement, an index in an UNTIL, an index in
+  an in-out argument (nautilus reads it twice), an in-out bound to a block
+  that can fault (nautilus copies it back only when the block finishes;
+  TIA passes it by reference), an index in an input of a TIA instruction
+  past the first. The printer refuses any index no statement checked.
+  TIA hands an FC an ARRAY input by reference, as a STRUCT, so the same
+  refusals apply. A shared array tag is copied whole; a write into an
+  element of one is refused, since nautilus lands element by element.
+- **Enumerations (B, #1299)** (`siemens/writer/enums.go`). TIA has no
+  enumerated type. An enumeration is the integer nautilus carries for it
+  (`ir.EnumDef`, an int64 value): a DInt, because nautilus's OPC UA server
+  serves every enumeration as an Int32 (`opcua/server/value.go` dataType),
+  so a client reading the tag from nautilus or from the CPU sees one type
+  (Sparkplug sends every integer as Int64, and HTTP shows the member's
+  name). A declared base (`(A, B) INT`) is ignored, since nautilus's
+  lowering does not keep it. A LInt is used only when a member's value
+  needs 64 bits, which nautilus's own Int32 cannot serve either. Each member a block names becomes a VAR
+  CONSTANT of that block, `<Enum>_<Member>`, read as `#Mode_Run`. TIA V21
+  compiles a local constant as a CASE label and as a range bound
+  (`#A..#B`), checked 2026-11-26. A variable named like the constant is
+  refused, never shadowed. Start values are the member's number, since
+  SCL declarations take a literal. A declaration with no initial value
+  starts at the type's initial member, as nautilus's does: tags,
+  statics, UDT members and temps, whose reset at the start of each call
+  uses the same number. An unqualified member that two enumerations
+  declare resolves as nautilus's lowering hints it: from an assignment's
+  target, a CASE selector, or a comparison's other side. Anywhere else
+  it is refused, with the qualified spellings to write instead.
+  `TO_<int>` of an enumeration converts its integer under the usual
+  wrapping rule. `TO_<Enum>(n)` keeps n's value, as nautilus does, so a
+  source the enumeration's integer does not hold is refused. Converting
+  an enumeration to anything other than an integer (`TO_STRING`) is
+  #1305.
 - **Known divergences, documented rather than refused:** where nautilus
   faults the scan the CPU sets ENO FALSE and carries on. Each is a
   `naut check --target siemens` (and deploy) **warning**, never silent
@@ -365,6 +610,8 @@ The rules:
   | `SHL`/`SHR`/`ROL`/`ROR` | the count N is unsigned or a constant | a negative N faults the scan | N is converted to TIA's unsigned count, beyond the width |
   | `TRUNC`, `TRUNC_<int>` (summarized per program) | the argument is a constant in range | a value beyond the integer (or NaN) faults the scan | the conversion sets ENO FALSE, the scan carries on |
   | `REAL_TO_<int>`, `TO_<int>` of a REAL (summarized per program) | the same | the same | the same |
+  | `CONCAT`, `INSERT`, `REPLACE` (summarized per program, `[siemens/string-length]`) | the operands are literals of 254 bytes or fewer in all | the result keeps every byte | the result keeps the first 254 bytes, the scan carries on |
+  | `STRING_TO_<int>`, `STRING_TO_REAL`/`LREAL` (`[siemens/string-parse]`) | never | text that is not a number (or out of range) faults the scan | the PLC silently uses 0 or a partial number (`'4x'` reads as 4, `'2,5'` as 25.0) |
 
   Only the out-of-range case differs: the rounding is the same (REAL →
   integer half to even in nautilus, as TIA documents CONVERT and ROUND;
@@ -388,7 +635,15 @@ place (`cmd/naut/siemens_input.go`), which the deploy will reuse: task
 names and the default scan as the runtime gives them, tag types by the
 runtime's rule (`type:`, else what `init:` implies), and retain where the
 runtime keeps a tag (with a `retain:` section, every setpoint and every
-`retain: true` tag; without one, none). A diagnostic with no source line
+`retain: true` tag; without one, none). A memory-only instance (#1458
+slice 17c, one-struct-model §14) is the tags DB element of its PLC data
+type, with its `set:` as the start values (`BEGIN` lines, an index counted
+from the array's own lower bound). It is in `VAR RETAIN` when every memory
+member is retained, and in plain `VAR` when none is (no `retain:` section,
+or every leaf `memory: initial`). A data block retains a PLC data type
+element whole, so an instance that mixes them is refused as a writer gap
+(#1560). A `null` element in a start value's list is left at the type's
+start value, as the runtime seeds it. A diagnostic with no source line
 (a task, a block name) is reported against the manifest. Not yet: the
 refusal of field drivers (§1's table).
 
@@ -1005,11 +1260,11 @@ The client checks each path and the agent checks again.
 | `GET /v1/sessions` | → `{sessions: [{session, project, idleSeconds}]}` |
 | `DELETE /v1/sessions/{id}` | → `{}`. Closes without saving |
 | `PUT /v1/sessions/{id}/station` | `{station, secrets}` → `{changes: [string], notes?: [string], keptDevices?: [{name, profinetName, address}]}` (P2, P5). Keeps the project's CPU or makes one (§3.3, "Which CPU an apply uses"). `notes` is what the caller should know besides the changes (a protected CPU kept its password, the Full access user made or found, devices kept as found). On the first apply to an opened or uploaded project, `changes` compares the spec with the project as found (`CpuReuse.Found`, #1272): each interface node value that differs (address, subnet mask, router, PROFINET name, a name TIA generated), the configuration protection step, and whether the access and web steps wrote anything (a user, role, right, password or web server switch); empty is "no change". A node the agent could not read counts as a change, never none |
-| `POST /v1/sessions/{id}/software` | `{group, sources, tagTables, prune, prunePrefix?, obs?: [{name, number, cycleMs}]}` → `{results: [{path, ok, messages}], blocks: [{name, kind}], obs?: [{name, action, was?, now?}], foreign: [{name, kind, number, group, dataType?}]}`. Generates blocks into the group named `group`, and a source of data types (`TYPE … END_TYPE` only) into the PLC data types' user group of the same name; `blocks` lists that group's blocks and data types (`UDT`). `foreign` lists every program block, then every data type (`dataType: true`, its group a path from the data types' root), outside the group after the import, by group path (`""`, the root, first) and then name: what a download loads besides nautilus's own, for the deploy plan (#1326). `kind` is OB, FB, FC, DB or UDT, or the block's Openness type name for one tiad has no kind for. An agent older than #1326 sends no `foreign`, which naut says in the plan rather than showing none `obs` are the cyclic interrupt OBs the agent makes first (see "Cyclic interrupt OBs" below). With `prune`, blocks and then data types in that group that no source produced are deleted; with `prunePrefix` (naut sends the block prefix), the call is refused first, naming each, when the group holds a block or data type that no source declares and whose name lacks the prefix (a customer's object there). An agent older than D1b refuses `prunePrefix` as an unknown field, and naut says to reinstall it. An import never touches a block or data type outside the group: see "Blocks outside the group" below |
+| `POST /v1/sessions/{id}/software` | `{group, sources, tagTables, prune, prunePrefix (with prune), obs?: [{name, number, cycleMs}]}` → `{results: [{path, ok, messages}], blocks: [{name, kind}], obs?: [{name, action, was?, now?}], foreign: [{name, kind, number, group, dataType?}]}`. Generates blocks into the group named `group`, and a source of data types (`TYPE … END_TYPE` only) into the PLC data types' user group of the same name; `blocks` lists that group's blocks and data types (`UDT`). `foreign` lists every program block, then every data type (`dataType: true`, its group a path from the data types' root), outside the group after the import, by group path (`""`, the root, first) and then name: what a download loads besides nautilus's own, for the deploy plan (#1326). `kind` is OB, FB, FC, DB or UDT, or the block's Openness type name for one tiad has no kind for. An agent older than #1326 sends no `foreign`, which naut says in the plan rather than showing none `obs` are the cyclic interrupt OBs the agent makes first (see "Cyclic interrupt OBs" below). With `prune`, blocks and then data types in that group that no source produced are deleted. A prune needs `prunePrefix` (naut sends the block prefix): without one (empty, or only white space) the call is refused (400 `bad_request` naming the field, nothing imported, #1586), and with one it is refused first, naming each, when the group holds a block, cyclic interrupt OB or data type that no source declares and whose name lacks the prefix (a customer's object there). An agent older than D1b refuses `prunePrefix` as an unknown field, and naut says to reinstall it; a naut older than D1b, which prunes without it, gets the 400. An import never touches a block or data type outside the group: see "Blocks outside the group" below |
 | `POST /v1/sessions/{id}/compile` | `{hardware, software}` → `{result: "success" or "warning" or "error", errors, warnings, messages: [{object, severity, text, path?}]}`. Each message is a leaf of TIA's message tree; `path` is its parents, outermost first. For an error in an SCL block, `object` is the line in the block's body (1 is the `BEGIN` line) and the block is the last parent: `{object: "4", path: ["PLC_1", "Program blocks", "nautilus", "naut_Main (FB1)"]}` (measured on TIA V21, #789) |
 | `POST /v1/sessions/{id}/download` | §3.5 (P3) |
 | `POST /v1/sessions/{id}/compare` | `{secrets?: {fullAccessPassword}, deviceAttestation?: {by, order, firmware}}` (§3.9, §3.8) → `{equal, differences: [{object, state}], blindTrust}`. An online compare. `blindTrust` is the TIA instance's (§3.8), or `null`. A project opened as found, with no spec applied yet (an adopted one), compares with its own CPU at the address the project holds; still only a target. `address` is the CPU compared with, which naut checks is the deploy's |
-| `POST /v1/sessions/{id}/fingerprint` | `{trustUnverifiedCertificate?, secrets?: {fullAccessPassword}, deviceAttestation?}` → `{address, items: [{identifier, value}], trustedBlindly, blindTrust}`. TIA's fingerprint of the session's CPU, read online and read-only (§3.8) |
+| `POST /v1/sessions/{id}/fingerprint` | `{trustUnverifiedCertificate?, secrets?: {fullAccessPassword}, deviceAttestation?}` → `{address, items: [{identifier, value}], trustedBlindly, blindTrust}`. TIA's fingerprint of the session's CPU, read online and read-only (§3.8). It never logs on: `secrets` are accepted and not used, and a CPU with access control on is refused `409 fingerprint_unavailable`, naming verify (#1336) |
 | `POST /v1/sessions/{id}/export` | `{dir, blocks: "scl" or "xml" or "", tagTables, hardware, gsdml}` → `{files: [path]}` (P6 for `gsdml`) |
 | `POST /v1/sessions/{id}/upload` | `{trustUnverifiedCertificate?, secrets?: {fullAccessPassword}}` → `{trustedBlindly, blindTrust, device, pin, cpu: {name, order, firmware}, removedAccess?: [string]}`. CPU into the session's project, for bringing a legacy CPU's program into nautilus (S2a: works). Pins the CPU's identity on first use, or checks it (§3.8). `cpu` is what a spec must name to keep the uploaded CPU. `removedAccess` names the user and role this session had made, removed first (§3.3, `cpu.accessControl`) |
 | `POST /v1/sessions/{id}/save` | `{archive?}` → `{path}`. Refused (`unclean_session`) after an apply or upload failed part-way |
@@ -1017,7 +1272,7 @@ The client checks each path and the agent checks again.
 | `POST /v1/sessions/{id}/show` | `{block}` → `{block, type, number, group}`. Opens the program block named `block` (compared without case) in TIA Portal's editor, with Openness's `ShowInEditor`. Refused (`bad_request`) unless the agent runs with `TIAD_UI=1`, before TIA is asked anything; a block the project lacks is `not_found`. It changes nothing in the project. `group` is the block's group path (`""` for the root) |
 | `GET /v1/pins`, `POST /v1/pins/{address}` | The device pins (§3.8). An upload pins the CPU on first use and must match after; every other online call (verify, compare, download, online, fingerprint) checks the pin first, on the operator's `deviceAttestation` while tiad cannot read a CPU's identity online |
 | `GET /v1/deploys[?address=]` | → `{deploys: [{id, at, session, project, address, hardware, software, source, outsideChanges?, tia, archive, attestation, deviceAttestation, keptDevices, blindTrust, outcome, status}], unreadableLines}`. The deploy record, newest first (§3.5, "The deploy record"). Never starts TIA |
-| `POST /v1/deploys/verify` | `{deploy, fingerprint?: {trustUnverifiedCertificate?}, secrets?: {fullAccessPassword}, deviceAttestation?}` → `{deploy, address, status, latest, unreadableLines, verdict, broken?, session?, differences?, blocks?, blindTrust?, changedOutside, fingerprint?, fingerprintError?, closeError?}` (a `broken` verdict has no session, differences, blocks or blind trust). Whether the CPU still runs a deploy: its archive opened in a session of its own and compared online (§3.5, "Verifying a deploy"). `verdict` is `equal`, `different` or `broken` |
+| `POST /v1/deploys/verify` | `{deploy, fingerprint?: {trustUnverifiedCertificate?}, secrets?: {fullAccessPassword}, deviceAttestation?}` → `{deploy, address, status, latest, unreadableLines, verdict, broken?, session?, differences?, blocks?, blindTrust?, changedOutside, fingerprint?, fingerprintError?, fingerprintUnavailable?, closeError?}` (a `broken` verdict has no session, differences, blocks or blind trust). Whether the CPU still runs a deploy: its archive opened in a session of its own and compared online (§3.5, "Verifying a deploy"). `verdict` is `equal`, `different` or `broken` |
 
 **Blocks outside the group (#789).** TIA's generate-from-source does not
 stop at the group it is given. On the TIA VM a source declaring
@@ -1075,8 +1330,11 @@ blocks is carried through untouched. So:
   of its import, and a deploy's record keeps it for a verify. A session
   that only opens a saved project imports nothing and checks neither;
   naut's deploy always imports first.
-- Prune deletes data types only when the caller sent `prunePrefix`
-  (naut does): an older caller's prune never deletes them.
+- A prune without `prunePrefix` is refused before anything is imported
+  (#1586): it would delete every block in the group that no source
+  declares, a customer's included. With it, prune deletes the group's
+  blocks and data types that no source declares, all of them carrying
+  the prefix.
 
 **Cyclic interrupt OBs (#789).** A nautilus task runs in a cyclic
 interrupt OB at the task's cycle, and SCL source cannot make one. Proven on
@@ -1747,12 +2005,17 @@ get a record too, just as it must get the hardware opt-in (#1180 review).
     so the instance counts it as trust. `blindTrustAfter`, in the response
     and the outcome line, is the instance's trust once the read ended,
     whether it read or failed.
+  - A CPU with access control on has no fingerprint to read (§3.8, #1336):
+    the response and the outcome line say `fingerprintUnavailable` (why,
+    naming verify) in place of `fingerprintError`. It is not an error: the
+    load stands, nothing was trusted, no password was sent, and the
+    logged-on compare after the load is the reference.
 - **Retention.** Every attempt past tiad's own refusals keeps its archive,
   including one a TIA check cancels. Nothing prunes them yet. A full disk
   refuses every download, which is safe but is an outage. Pruning is a
   follow-up (#616).
 - **The response.** A successful download returns `deploy: {id, archive,
-  source, outsideChanges?, fingerprint, fingerprintError?, downloadId?, blindTrustAfter,
+  source, outsideChanges?, fingerprint, fingerprintError?, fingerprintUnavailable?, downloadId?, blindTrustAfter,
   recorded, recordError?}`. `GET /v1/deploys` lists the records.
 
 **Verifying a deploy (D1b).** `POST /v1/deploys/verify {deploy}` answers
@@ -1790,7 +2053,10 @@ an `audit verify ...` line says what it found or why it failed.
    trust path. `downloadIdSame` and `hardwareSame` say whether those items
    are the record's (`null` when either side has none). A `DownloadId`
    that differs means the CPU was loaded since, whatever the compare says.
-   A failed read is `fingerprintError` and leaves the verdict as it is.
+   A failed read is `fingerprintError` and leaves the verdict as it is. A
+   CPU with access control on is `fingerprintUnavailable` (#1336): no
+   read, no error, and the verdict, from a compare logged on as
+   `nautilus`, is that CPU's reference.
 7. **The close.** The session is closed, as a `DELETE` closes one (a
    blindly trusting instance is then retired), and then its staging is
    removed. A close that fails keeps the session, broken, with its staging;
@@ -1843,20 +2109,56 @@ So the agent decides before anything reaches the CPU.
   verify by this agent found the CPU equal to that very deploy, its newest
   load (loaded or in doubt), within the last hour, and the journal holds no
   line the agent cannot read, and that deploy loaded this session's
-  project (another project's layout is no baseline, an equal one too; so
-  the first deploy after an adopt has none). Any download forgets that
-  verify. The verify's age is read off a monotonic clock.
+  project (another project's layout is no baseline, an equal one too).
+  Any download forgets that verify. The verify's age is read off a
+  monotonic clock.
+- **Adopt baseline (#1347).** The first deploy after an adopt has no
+  record of its own project on the CPU, so the session can hold its own
+  baseline: `POST /v1/sessions/{id}/compare {layoutBaseline: true}` reads
+  the layout of the project as opened, in the compare's own TIA work item,
+  right after the compare found it equal to the CPU. tiad takes it only
+  when the session is untouched, the compare was equal, the agent has no
+  UI (a person could change the project in TIA's window) and the CPU's
+  journal reads whole; the answer says `taken` with an id
+  (`adopted:<16 hex of the objects' hash>`), or why not, and the layout
+  check gives that reason as its `noBaseline`. Untouched is default-deny:
+  the router marks a session touched before any call under
+  `/v1/sessions/{id}` runs, failed or not, except compare and export,
+  which only read (`UntouchedRule`; a contract test walks every
+  route the agent registers, so a route added later touches it unless
+  someone puts it on that list). The baseline stands for the hour, while
+  no download reached that CPU since (a per-CPU load count every download
+  bumps, the session's own included) and the CPU's journal head is the one
+  it was taken at. It wins over the journal's baseline; the record names
+  what the gate compared with (`layoutBaseline`), and later deploys use
+  the journal as before. Measured on the TIA VM (2026-11-24): an adopted
+  project's layout reads with nothing compiled in the session, the same
+  hashes as the source project compiled, stable over reads and the
+  station apply; after nautilus's import and full compile no customer
+  object moved (8 and 308 objects), about 10 s for 308. An object archived
+  inconsistent does not export: unreadable, so changed.
+- **Read after the compile.** Blocks just imported are inconsistent until
+  the full compile, and TIA exports no inconsistent object, so a layout
+  read between import and compile finds nautilus's own blocks unreadable
+  (TIA VM, 2026-11-24). The layout check and the download's read stay
+  after the compile; never move them earlier.
 - **Scheme and TIA version.** The record names the hashing scheme
   (`attributes-v1`) and the TIA version that read it. A record of another
   scheme or another TIA version is no baseline. Any change to what is
   hashed bumps the scheme, and a TIA upgrade changes the version: either
   invalidates every recorded layout, so the next deploy to each CPU needs
   `resetData`, and the refusal says which of the two it was.
-- **Rule.** Any object whose hash moved, or that was added, removed or is
+- **Rule.** Any object whose hash moved, or that was removed or is
   unreadable, needs `resetData`; so does a download with no baseline (the
-  whole program loads, `Software`), and one that loads hardware. Only an
-  object whose hash did not move passes, which covers a body-only change.
-  Every further exemption needs its own bench row in RUN and in STOP.
+  whole program loads, `Software`), and one that loads hardware. An object
+  whose hash did not move passes, which covers a body-only change. So
+  does an added object of a kind in `AddedKeepsData` (OB, FB, FC, global
+  DB, instance DB, PLC data type, #1347): no unchanged object can use it
+  (its own hash would have moved), and a new data block holds nothing to
+  lose; each kind is there because a bench row in RUN and in STOP showed a
+  load adding it keeps the CPU's data. Any other kind added needs
+  `resetData`. Every further exemption needs its own bench row in RUN and
+  in STOP.
 - **Naming.** The data blocks that may be reset are each data block whose
   own layout changed, and each whose layout uses a changed, added or
   unreadable object, however deep, by the names its export uses (quoted
@@ -1886,7 +2188,7 @@ So the agent decides before anything reaches the CPU.
   logs `audit layout-gate-miss`. `NoAction` is never written.
 - **Tighten later (#616).** The one-hour verify window; whether a start
   value change alone keeps the data (hashed today, so it needs the
-  consent); whether an added block keeps its neighbours' data.
+  consent).
 
 ### 3.6 PROFINET's requirements (#723)
 
@@ -2177,8 +2479,9 @@ user `nautilus`:
 
 | Call | Where the password goes |
 |---|---|
-| `POST …/compare`, `…/upload`, `…/fingerprint`, `POST /v1/deploys/verify` | `secrets.fullAccessPassword` (the only secret they take) |
-| `POST …/download` | its `secrets.fullAccessPassword`, also for the compare and fingerprint read after the load |
+| `POST …/compare`, `…/upload`, `POST /v1/deploys/verify` | `secrets.fullAccessPassword` (the only secret they take) |
+| `POST …/download` | its `secrets.fullAccessPassword`, also for the compare after the load |
+| `POST …/fingerprint`, and the fingerprint read of a download or verify | nowhere: a fingerprint read never logs on (#1336, below) |
 
 When TIA asks a project user's legitimation
 (`OnlineAuthenticationConfiguration`), tiad logs on as the project user
@@ -2202,7 +2505,8 @@ glue and tiad-fake run). It answers no, naming why, when:
   one twice, since a CPU may lock a user out after failed logons.
 
 Legacy access-level passwords (`OnlinePasswordConfiguration`,
-`OnlineReadAccessPassword`) and anything tiad does not know still cancel.
+`OnlineReadAccessPassword`, which TIA's fingerprint service asks, #1336)
+and anything tiad does not know still cancel.
 Every answer and refusal is an audit line (`audit online-login`) naming the
 call, address and user, never the password; the glue logs whether the
 connection is secure and which user types the CPU offers, never the
@@ -2222,13 +2526,53 @@ may have refused the password.
 **What a blind trust costs.** The refusal after a blind trust is the safe
 side, and it has a price on a CPU that asks credentials. TIA's fingerprint
 service asks TLS trust on the bench ("certificate not matching"), and an
-upload may. A read logs on through the project's connection first, then
-trusts the service: it goes through, if the service asks no credentials of
-its own, but from then on the instance sends no password until it is
-retired. An upload asked TLS before credentials cannot do both and is
+upload may. An upload asked TLS before credentials cannot do both and is
 refused. There is no opt-in to send a password after a blind trust, by
 decision (naut-lead, 2026-11-22): a customer who needs one is a security
 call for James.
+
+**A fingerprint read never logs on (#1336).** On the bench 1510SP with
+access control on (2026-11-28), the read logged on through the project's
+connection, then TIA's fingerprint service opened a connection of its own:
+it asked TLS trust with no certificate shown ("certificate not matching"),
+then a password-only logon, `OnlineReadAccessPassword` (an
+`OnlinePasswordConfiguration`: secure communication, `SetPassword` only, no
+user name). Reading through the address of the project's own connection
+asked the same TLS question twice, and Openness offers no certificate to
+check and no store to trust one in. Answering would send the Full access
+password over a connection tiad cannot verify, which this section refuses
+everywhere. So:
+
+- a fingerprint read answers every credentials question no
+  (`LoginUse.Refusing`, `FingerprintRule.LockedWhy`), before any other
+  reason, and writes no password; the request's `secrets` are read and not
+  used;
+- a CPU tiad answered credentials for earlier in the same TIA instance
+  (`InstanceLogons.AnsweredBefore`: a download, compare or verify logged
+  on) has access control on: the read is refused before anything goes
+  online, so a TIA that kept that logon never reaches the service. That
+  holds until the instance retires, so a CPU whose access control was
+  turned off since reads again once every session is closed; the refusal
+  says so;
+- otherwise, TIA asking credentials on the project's connection, or any
+  question answered no there, stops the read before the service is
+  called; either way nothing is trusted, even with the opt-in, and the
+  call answers `409 fingerprint_unavailable`, naming verify, the locked
+  CPU's reference;
+- if the service asks a credentials question anyway (the password-only
+  logon of a CPU whose anonymous user may go online, say), it is answered
+  no, and the read is `fingerprint_unavailable` too; the trust it answered
+  before stays recorded, as for any read that failed after its opt-in;
+- the refusal holds no login, so it forgets no instance-logon evidence and
+  marks nothing answered;
+- a deploy's or a verify's read reports it as `fingerprintUnavailable`,
+  never as `fingerprintError`.
+
+A CPU with access control on can still show its fingerprint if a project
+ever needs one: a separate read-access credential, if FW 3.1 access
+control supports one, answered only to the password-only logon, so the
+Full access password never crosses that connection. Not built: research
+only.
 
 **What the fakes prove, and what they do not.** Both fakes model a CPU
 that asks credentials once a hardware load of a fullAccessUser station
@@ -2239,9 +2583,7 @@ password, and with a blind trust. tiad-fake answers through the core rule,
 so a mutant of it fails the suite. What only the bench can show: which
 configuration type the real CPU asks, whether an upload asks through the
 connection or through its own callback (`UploadPasswordConfiguration`,
-which tiad still refuses), whether TIA's fingerprint service asks
-credentials of its own after the project's connection logged on (tiad
-answers once per call, so it would refuse that read), whether TIA keeps a
+which tiad still refuses), whether TIA keeps a
 logon for later calls in the same instance, and how a refused password
 shows (the fakes ask again;
 TIA may fail going online instead, which tiad reports as a logon TIA
@@ -2336,6 +2678,64 @@ A refusal for a missing right or an older firmware names the fix.
   checks: that `WebAllowDiagnostics` grants `read_diagnostics`, the
   `filters` key, the entry order, and the answer for a language the
   project does not hold.
+
+**Serve's binding set (#789 A1).** With `--project` and no `--root`,
+`naut siemens serve` binds what siemens/writer generates for the project:
+`Output.Roots` for the blocks, `Output.Symbol` as the names it keeps (so
+the writer's bookkeeping, `<prefix><timer>_last`, stays out). A download
+can change the layout under a running serve, and the runtime's tag set is
+fixed when it is built, so the facade holds a replaceable binding set
+(driver, runtime, server). Every 15 s, and 2 s after a read or write finds
+a name gone or retyped, it reads the project and browses the CPU again; a
+different set stops the running one (its audit upkeep flushes first, so two
+servers never share the journal), builds the new one, and ends open
+`/api/stream` requests so clients reconnect. A failed or empty browse keeps
+the running set. Every write first browses the binding's parent (the
+children browse discovery uses; a `var`-mode browse has not run on a CPU)
+and fails closed: gone, unreadable, unbindable or retyped is refused
+naming the fix (a retype can change what a number means, counts to
+percent, while the client still shows the old binding); the refusal asks
+for a re-discovery, and a retry after it writes the new type. TIME reads as ms (a
+number, or an IEC literal); TIME writes are refused until the bench
+measures the JSON the CPU takes. A differing browse is adopted only when it reached every member and a
+second browse a settle later finds the same set (a CPU mid-download can
+answer half loaded); writes in flight finish before a swap; a kick that found nothing changed holds further kicks
+off for 30 s; requests during the swap get 503 with Retry-After. Serve
+passes no users file, so there are no browser sessions to lose at a swap;
+wiring one in would need the sessions carried across sets. Each set's
+server keeps its own in-memory audit ring, so `GET /api/audit` starts
+empty after a re-binding, as after a restart (follow-up: share the ring
+and the auditor's backlog across sets before `Options.Audit` is set for
+serve). If a re-binding fails and so does rebuilding the last set, Run
+returns an error and serve exits 1.
+
+**An empty DB answers 202.** The bench S7-1500 answers a children browse
+of an instance DB with no members (a program without statics) with "not
+a structure" (202). A root's 202 is an empty block only when the writer
+declares nothing in it (`Output.Declares`, `Root.Empty`); otherwise it is a
+mismatch (the CPU runs an older download): nothing is bound from it, a
+note says to deploy, and a re-discovery counts it as a partial browse. A
+DB that does not exist (200) stays an error. A member listed as a
+structure with no children (an FB instance or struct with no members)
+that answers 202 is empty too, not a failed browse. Re-discovery is
+gated on the CPU's mode (`Plc.ReadOperatingMode`): it waits while the
+CPU is not in RUN, because a layout-changing download stops the CPU and
+loads the blocks one by one (on the bench a re-discovery mid-download
+bound a half-loaded layout and corrected it 30 s later); a mode that
+cannot be read leaves it ungated.
+
+**Serve's frame and meta (#789 A1b).** For a project, serve streams what
+`naut run` streams for it. The manifest tags are runtime tags. The
+bindings below a program's root are polled but are not runtime tags: they
+reach the frame's `locals` through `server.Options.Fronted` (a server
+seam for a controller the server fronts but does not run), keyed by bare
+name with an instance or struct nested. The programs merge in
+`runtime.AllLocals` order (other tasks first, the main task last).
+`/api/meta`'s tag and local types come from the runtime `naut run` would
+build for the project (`project.Load` + `runtime.New`, not started),
+rebuilt at each reload and compared by content, so an equal program is no
+re-binding. Locals carry no quality, as under `naut run`. Without a
+project (`--root` alone) serve reports no types.
 
 **The station spec sets the CPU-side config:** the web server, a web user
 with read/write rights, the protection level, and Web API visibility on

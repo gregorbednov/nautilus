@@ -16,8 +16,10 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/joyautomation/nautilus/devbind"
 	"github.com/joyautomation/nautilus/devprofile"
 	"github.com/joyautomation/nautilus/internal/project"
+	"github.com/joyautomation/nautilus/wiring"
 )
 
 // runDevicesAdd vendors a profile into a project: profiles/<id>.yaml and
@@ -140,9 +142,14 @@ func addProfile(dir, id, from string, w io.Writer) error {
 
 // runDevicesRender prints what a project's devices: derive at load.
 func runDevicesRender(args []string, w io.Writer) int {
-	dir, ok := devicesDir("render", args)
-	if !ok {
+	fl := flag.NewFlagSet("devices render", flag.ContinueOnError)
+	wiringOnly := fl.Bool("wiring", false, "print the struct wiring the rows mean (types, wirings, instances), whichever device-commands: the project uses")
+	if err := fl.Parse(args); err != nil {
 		return 2
+	}
+	dir := "."
+	if fl.NArg() > 0 {
+		dir = fl.Arg(0)
 	}
 	m, err := project.ReadManifest(os.DirFS(dir), "")
 	if err != nil {
@@ -154,10 +161,92 @@ func runDevicesRender(args []string, w io.Writer) int {
 		fmt.Fprintf(w, "%s declares no devices:\n", project.ManifestName)
 		return 0
 	}
-	src, err := set.TypesST()
-	if err != nil {
+	if set.Members() || *wiringOnly {
+		if err := renderMembers(w, set); err != nil {
+			fmt.Fprintln(os.Stderr, "naut devices render:", err)
+			return 1
+		}
+		return 0
+	}
+	if err := renderSet(w, set, m.Drivers); err != nil {
 		fmt.Fprintln(os.Stderr, "naut devices render:", err)
 		return 1
+	}
+	return 0
+}
+
+// renderMembers prints what the rows mean as struct wiring: the types with
+// their Cmd groups, then the wirings and instances as YAML a user could paste
+// into nautilus.yaml to leave the profile. It is the same wiring the project
+// runs in device-commands: members mode.
+func renderMembers(w io.Writer, set *devbind.Set) error {
+	f, err := set.Wiring()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "# types (device-commands: members)\n\n%s\n\n# wiring (paste under wirings: and instances:, or into a wiring-files: file)\n\n", strings.TrimSpace(set.TypesSTMembers()))
+	paste, ports := splitPortWiring(f, set)
+	if err := renderWiring(w, paste); err != nil {
+		return err
+	}
+	if len(ports.Wirings) == 0 && len(ports.Instances) == 0 {
+		return nil
+	}
+	// IO-Link port devices: their source (iolink-port) is the master's port
+	// adapter, which only a devices: row's ports: set up, so they are shown,
+	// not pasted (wiring.Check refuses them written by hand).
+	fmt.Fprint(w, "\n# IO-Link port devices and their masters: produced by devices: rows with ports: (source driver iolink-port), not pasted; keep those rows\n")
+	var b strings.Builder
+	if err := renderWiring(&b, ports); err != nil {
+		return err
+	}
+	for _, line := range strings.Split(strings.TrimRight(b.String(), "\n"), "\n") {
+		fmt.Fprintf(w, "#   %s\n", line)
+	}
+	return nil
+}
+
+// splitPortWiring parts the rows' wiring into what a project can paste and
+// what only devices: rows with ports: produce: the port wirings and
+// instances, and the instances of the masters they ride (a master pasted
+// without its row would lose its ports).
+func splitPortWiring(f *wiring.File, set *devbind.Set) (paste, ports *wiring.File) {
+	paste, ports = &wiring.File{}, &wiring.File{}
+	masters, portWirings := map[string]bool{}, map[string]bool{}
+	for _, p := range set.Ports() {
+		masters[p.Master] = true
+	}
+	for _, w := range f.Wirings {
+		port := false
+		for _, src := range w.Sources {
+			port = port || src.Driver == wiring.IOLinkPort
+		}
+		if port {
+			portWirings[w.WiringName()] = true
+			ports.Wirings = append(ports.Wirings, w)
+			continue
+		}
+		paste.Wirings = append(paste.Wirings, w)
+	}
+	for _, in := range f.Instances {
+		if masters[in.Name] || portWirings[in.Wiring] {
+			ports.Instances = append(ports.Instances, in)
+			continue
+		}
+		paste.Instances = append(paste.Instances, in)
+	}
+	return paste, ports
+}
+
+// renderSet prints what a device set derives: the types, tags, derived
+// points, driver bindings and alarms. It is `naut devices render`'s body and
+// what `naut devices update` compares, so the two agree on what "produces"
+// means. drivers are the project's drivers: sections (an OPC UA device's
+// connection line names its section).
+func renderSet(w io.Writer, set *devbind.Set, drivers []project.DriverConfig) error {
+	src, err := set.TypesST()
+	if err != nil {
+		return err
 	}
 	fmt.Fprintf(w, "# types\n\n%s\n", strings.TrimSpace(src))
 
@@ -168,6 +257,16 @@ func runDevicesRender(args []string, w io.Writer) int {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.Name, t.Role, t.Type, t.Desc)
 	}
 	tw.Flush()
+
+	if rows := set.Derived(); len(rows) > 0 {
+		fmt.Fprint(w, "\n# derived (computed from a polled member, never polled)\n\n")
+		tw = tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "MEMBER\tFROM\tTRUE WHEN")
+		for _, r := range rows {
+			fmt.Fprintf(tw, "%s.%s\t%s.%s\t%s\n", r.Device, r.Name, r.Device, r.From, r.Test)
+		}
+		tw.Flush()
+	}
 
 	if set.Modbus() {
 		mm := set.ModbusManifest()
@@ -202,7 +301,7 @@ func runDevicesRender(args []string, w io.Writer) int {
 		conn := "security None, anonymous"
 		if od.Driver != "" {
 			conn = "connects as drivers: section " + od.Driver + " says"
-			for _, c := range m.Drivers {
+			for _, c := range drivers {
 				if strings.EqualFold(c.Name, od.Driver) {
 					sec := c.Security
 					if sec == "" {
@@ -229,7 +328,16 @@ func runDevicesRender(args []string, w io.Writer) int {
 		tw.Flush()
 	}
 	fmt.Fprintf(w, "\n%s.<point> bindings are the struct's members (read back); %s_<point> are the command tags.\n", "<device>", "<device>")
-	return 0
+	if rows := set.AlarmRows(); len(rows) > 0 {
+		fmt.Fprint(w, "\n# alarms (default, from the profile)\n\n")
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "TYPE\tMEMBER\tNAME\tPRIORITY\tON DELAY\tCLASS")
+		for _, a := range rows {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", a.Type, a.Member, a.Name, a.Priority, a.OnDelay, a.Class)
+		}
+		tw.Flush()
+	}
+	return nil
 }
 
 // existingCopy reports whether dir/name is already a regular file holding

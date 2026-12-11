@@ -19,6 +19,7 @@ import (
 	"github.com/joyautomation/nautilus/redfish"
 	"github.com/joyautomation/nautilus/replay"
 	"github.com/joyautomation/nautilus/server"
+	"github.com/joyautomation/nautilus/siemens/live"
 	"github.com/joyautomation/nautilus/snmp"
 	"github.com/joyautomation/nautilus/sparkplug"
 	sphost "github.com/joyautomation/nautilus/sparkplug/host"
@@ -109,6 +110,8 @@ func driverStatusRows(d nio.Driver, differs func(name string) bool) []func() ser
 		return []func() server.DriverStatus{func() server.DriverStatus { return opcuaClientStatus(drv.Health()) }}
 	case *replay.Driver:
 		return []func() server.DriverStatus{func() server.DriverStatus { return replayStatus(drv.Health()) }}
+	case *live.Driver:
+		return []func() server.DriverStatus{func() server.DriverStatus { return siemensStatus(drv.Health()) }}
 	case *profinet.DeviceDriver:
 		return []func() server.DriverStatus{func() server.DriverStatus { return profinetDeviceStatus(drv.Health()) }}
 	case *nio.Multi:
@@ -227,6 +230,9 @@ func hostStatus(st sphost.Status) server.DriverStatus {
 	detail := st.Broker
 	if group != "" {
 		detail += " · " + group
+	}
+	if st.LinkLosses > 0 {
+		detail += fmt.Sprintf(" · %d link losses", st.LinkLosses)
 	}
 	s := server.DriverStatus{
 		Kind:      "sparkplug-host",
@@ -411,11 +417,13 @@ func modbusStatus(h modbus.Health) server.DriverStatus {
 		Name: "modbus",
 	}
 	connected, parked, down, blocks, badBlocks, queued := 0, 0, 0, 0, 0, 0
+	var dropped uint64
 	var lastErr string
 	for _, src := range h.Sources {
 		blocks += src.Blocks
 		badBlocks += src.BadBlocks
 		queued += src.QueuedWrites
+		dropped += src.DroppedEvents
 		switch src.State {
 		case "connected":
 			connected++
@@ -471,6 +479,12 @@ func modbusStatus(h modbus.Health) server.DriverStatus {
 		// the moment the source reconnects and they go out.
 		s.Metrics = append(s.Metrics, server.DriverMetric{Label: "queued writes", Value: float64(queued)})
 	}
+	if dropped > 0 {
+		// Event commands written while their device was offline and dropped
+		// at the reconnect rather than sent late (modbus TagBinding.Event).
+		// It moves only on a reconnect, so it is no free-runner.
+		s.Metrics = append(s.Metrics, server.DriverMetric{Label: "late commands dropped", Value: float64(dropped)})
+	}
 
 	rows := make([]modbusSourceRow, 0, total)
 	for _, src := range h.Sources {
@@ -481,7 +495,7 @@ func modbusStatus(h modbus.Health) server.DriverStatus {
 		})
 		rows = append(rows, modbusSourceRow{
 			ID: src.ID, Addr: src.Addr, State: src.State, SinceMs: src.SinceMs,
-			Blocks: src.Blocks, BadBlocks: src.BadBlocks, QueuedWrites: src.QueuedWrites,
+			Blocks: src.Blocks, BadBlocks: src.BadBlocks, QueuedWrites: src.QueuedWrites, DroppedEvents: src.DroppedEvents,
 			RTTMs: src.RTTMs, Retries: src.Retries, Exceptions: src.Exceptions,
 		})
 	}
@@ -497,16 +511,18 @@ func modbusStatus(h modbus.Health) server.DriverStatus {
 // the flattened Devices list. Lower-camel JSON names, like every other field
 // this API puts on the wire.
 type modbusSourceRow struct {
-	ID           string  `json:"id"`
-	Addr         string  `json:"addr"`
-	State        string  `json:"state"`
-	SinceMs      int64   `json:"sinceMs,omitempty"`
-	Blocks       int     `json:"blocks"`
-	BadBlocks    int     `json:"badBlocks,omitempty"`
-	QueuedWrites int     `json:"queuedWrites,omitempty"`
-	RTTMs        float64 `json:"rttMs,omitempty"`
-	Retries      uint64  `json:"retries,omitempty"`
-	Exceptions   uint64  `json:"exceptions,omitempty"`
+	ID           string `json:"id"`
+	Addr         string `json:"addr"`
+	State        string `json:"state"`
+	SinceMs      int64  `json:"sinceMs,omitempty"`
+	Blocks       int    `json:"blocks"`
+	BadBlocks    int    `json:"badBlocks,omitempty"`
+	QueuedWrites int    `json:"queuedWrites,omitempty"`
+	// DroppedEvents: event commands dropped at a reconnect, never sent late.
+	DroppedEvents uint64  `json:"droppedEvents,omitempty"`
+	RTTMs         float64 `json:"rttMs,omitempty"`
+	Retries       uint64  `json:"retries,omitempty"`
+	Exceptions    uint64  `json:"exceptions,omitempty"`
 }
 
 // modbusSourceDetail is one source's row text. Categorical on purpose — no
@@ -577,6 +593,12 @@ func opcuaClientStatus(h opcua.Health) server.DriverStatus {
 	if h.QueuedWrites > 0 {
 		s.Metrics = append(s.Metrics, server.DriverMetric{Label: "queued writes", Value: float64(h.QueuedWrites)})
 	}
+	if h.DroppedEvents > 0 {
+		// Event commands written while the server was unreachable and
+		// dropped at the reconnect rather than sent late (opcua
+		// TagBinding.Event). It moves only on a reconnect: no free-runner.
+		s.Metrics = append(s.Metrics, server.DriverMetric{Label: "late commands dropped", Value: float64(h.DroppedEvents)})
+	}
 	s.Devices = []server.DriverDevice{{ID: h.Name, Online: h.State == "connected", Detail: opcuaClientDetail(h)}}
 	s.Extra = map[string]any{"policy": h.Policy, "mode": h.Mode, "maxNodes": h.MaxNodes, "retries": h.Retries, "readMode": h.ReadMode}
 	if len(h.RevisedMs) > 0 {
@@ -607,6 +629,9 @@ func opcuaClientDetail(h opcua.Health) string {
 func plural(n int, word string) string {
 	if n == 1 {
 		return word
+	}
+	if strings.HasSuffix(word, "s") {
+		return word + "es" // scan class → scan classes
 	}
 	return word + "s"
 }
@@ -691,6 +716,10 @@ func sparkplugStatus(st sparkplug.Status) server.DriverStatus {
 	// State machine over the real Sparkplug flags — the human sentence
 	// mirrors tentacle's store-forward banner reasoning.
 	switch {
+	case st.Standby && !st.Connected:
+		s.State = "offline"
+		s.Message = "Standby: only the redundant pair's leader holds the edge node session"
+		s.SinceMs = 0
 	case !st.Connected:
 		s.State = "error"
 		s.Message = "Broker unreachable"
@@ -871,6 +900,81 @@ func outageMetrics(outages, trips uint64) []server.DriverMetric {
 // optommpStatus is the one-row status of a groov chassis: the processor
 // and firmware, whether every bound slot holds the module the manifest
 // names, and what a scan costs.
+// siemensStatus adapts the siemens driver's health (#1500): one row for
+// the CPU. __Online is the state; RUN or STOP, and why __Run cannot be
+// read, are in the message; the counters that move every round are
+// Volatile, so a healthy driver never puts the block on a delta frame by
+// itself.
+func siemensStatus(h live.DriverHealth) server.DriverStatus {
+	s := server.DriverStatus{Kind: "siemens", Name: h.Name, Detail: h.Host, SinceMs: h.SinceMs, LastError: h.LastError}
+	mode := strings.ToUpper(h.Mode)
+	if mode == "" {
+		mode = "mode unknown"
+	}
+	switch {
+	case h.NoPassword != "":
+		s.State, s.Message = "error", h.NoPassword
+	case h.LoginRefused != "":
+		s.State, s.Message = "error", h.LoginRefused
+	case h.Online && h.WritesHeld != "" && h.Queued > 0:
+		// Commands wait for RUN (or for the mode to be read): what the
+		// program asked for is not reaching the CPU.
+		s.State = "degraded"
+		s.Message = fmt.Sprintf("%s · writes held: %s (%d queued)", mode, h.WritesHeld, h.Queued)
+	case h.Online && h.RunError != "":
+		s.State, s.Message = "degraded", h.RunError
+	case h.Online && h.Failing > 0:
+		s.State = "degraded"
+		s.Message = fmt.Sprintf("%s · %d of %d %s refused by the CPU — check the symbols", mode, h.Failing, h.Tags, plural(h.Tags, "tag"))
+	case h.Online:
+		s.State = "connected"
+		classes := "scan class"
+		if h.Classes != 1 {
+			classes = "scan classes"
+		}
+		s.Message = fmt.Sprintf("%s · reading %d %s in %d %s", mode, h.Tags, plural(h.Tags, "tag"), h.Classes, classes)
+		if h.Outputs > 0 {
+			s.Message += fmt.Sprintf(", writing %d", h.Outputs)
+		}
+		if h.WriteErrors > 0 && h.LastWriteError != "" {
+			s.State = "degraded"
+			s.Message += " · " + h.LastWriteError
+		}
+	case h.LastError != "":
+		s.State, s.Message = "error", "Not answering — retrying"
+	default:
+		s.State, s.Message = "connecting", "Connecting to "+h.Host
+	}
+	s.Metrics = []server.DriverMetric{
+		{Label: "tags", Value: float64(h.Tags), Text: fmt.Sprintf("%d / %d", h.Tags-h.Failing, h.Tags)},
+		{Label: "round ms", Value: h.LastRoundMs, Volatile: true},
+		{Label: "longest round ms", Value: h.MaxRoundMs}, // a new connection's handshake included
+		{Label: "last login ms", Value: h.LastLoginMs},
+		{Label: "polls", Value: float64(h.Polls), Volatile: true},
+		{Label: "poll errors", Value: float64(h.PollErrors)},
+		{Label: "timeouts", Value: float64(h.Timeouts)},
+		{Label: "overruns", Value: float64(h.Overruns)},
+		{Label: "reconnects", Value: float64(h.Reconnects)},
+	}
+	if h.Outputs > 0 {
+		s.Metrics = append(s.Metrics,
+			server.DriverMetric{Label: "writes", Value: float64(h.Writes), Volatile: true},
+			server.DriverMetric{Label: "write errors", Value: float64(h.WriteErrors)},
+			server.DriverMetric{Label: "queued", Value: float64(h.Queued)},
+			server.DriverMetric{Label: "reasserts", Value: float64(h.Reasserts)},
+			server.DriverMetric{Label: "longest write ms", Value: h.MaxWriteMs},
+		)
+	}
+	if h.DroppedEvents > 0 {
+		// Event commands dropped rather than sent late or twice (siemens
+		// Tag.Event). It moves only when a hold ends or a write request
+		// fails: no free-runner.
+		s.Metrics = append(s.Metrics, server.DriverMetric{Label: "late commands dropped", Value: float64(h.DroppedEvents)})
+	}
+	s.Devices = []server.DriverDevice{{ID: h.Name, Online: h.Online, Detail: mode}}
+	return s
+}
+
 func optommpStatus(h optommp.Health) server.DriverStatus {
 	s := server.DriverStatus{Kind: "optommp", Name: h.Host, LastError: h.LastError}
 	s.Detail = fmt.Sprintf("%s:%d", h.Host, h.Port)

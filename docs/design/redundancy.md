@@ -41,7 +41,7 @@ bumpless, and the measured takeover time is published instead.
   state stream keeps the two equal.
 - **`oplog`: the witness is its third peer** (decision 6). Operator intent (acks, shelves) is
   committed by a majority of A, B and the witness, as `oplog` does under Kubernetes, so an ack
-  survives a failover. The leader sequences. The witness stores the entries (kilobytes a day)
+  survives a failover. The leader sequences. The witness stores the entries (about 0.5 MB a day at a busy plant's rate, #1455)
   and follows the leader that its own vote state names.
   - **Where acks come from.** The state stream still carries alarm state for a hot takeover,
     but the log is where an ack comes from (#710 PR 3b-2c, `server/alarms_oplog.go`).
@@ -243,14 +243,14 @@ bumpless, and the measured takeover time is published instead.
   heal (§7). The guide states that bound, and the override's record names it.
 - **`naut run` under systemd** comes from #733. Install, update and rollback come from
   `tools/deploy` (#741). The pair uses both and duplicates neither.
-- **Waiting for live inputs** before the first scan after a start or a takeover is #786. That
-  issue builds it once for both: this design's takeover step and a plain start.
+- **Waiting for live inputs** before the first scan after a start or a takeover is #786, built
+  once for both: `runtime.Options.InputsWait` (2 s), asked of each driver's `io.InputsReadier`
+  (every source delivered or failed its first attempt, sticky, so a polling standby waits ~0).
 
 ## 2. Members and the manifest
 
 ```yaml
 redundancy:
-  experimental: true     # required until hot takeover (§4.2) lands
   peers:                 # the same file on both controllers
     a: ctl-a:9450
     b: ctl-b:9450
@@ -261,7 +261,8 @@ redundancy:
   stream-link: ctl-a-link:9451   # optional dedicated A–B cable (§6)
 ```
 
-- **An explicit opt-in until §4.2.** A pair needs `experimental: true`, and Load refuses one
+- **The opt-in, lifted with #710 (2026-11).** A pair no longer needs `experimental: true`
+  (still read, so older manifests load). History: a pair needed it, and Load refused one
   without it (#1028, naut-lead's call). Since S1b the state stream keeps the leader's retained
   values across a takeover, but the takeover is cold (program state restarts), and `naut run`
   says so at every start. The standing `/api/cluster` warning of the interim is gone: the
@@ -399,7 +400,10 @@ redundancy:
       leader) makes it the witness, the quickest to start (`TestRollingUpgradeAcrossAWireVersion`;
       every order measured by `TestMeasureRollingUpgrade`). No release has shipped the vote
       protocol yet; from the first that does, a version change must also read the previous
-      version's frames, so a rolling upgrade keeps a leader (naut-lead's release rule).
+      version's frames, so a rolling upgrade keeps a leader (naut-lead's release rule). The
+      no-leader alarm (#1436) depends on it too: a standby that refuses the leader's frames
+      sees no leader and pages `nautilus.pair-leaderless`. Until the rule holds, a rolling
+      upgrade across a version pages. `quorum.TestWireVersionPinned` trips on a version bump.
     - **What it costs:** only refusals. A promise to another node never ends early, and the
       restart wait covers a voter that forgot what it heard. A takeover can lose one refused
       campaign at the witness (§4.5, `R`).
@@ -1067,7 +1071,17 @@ redundancy:
   term extends the lease, and the old lease keeps running until then. Once the standby's
   promise to itself runs out, its voter grants the leader again. Without this, the pair
   runs on {leader, witness} alone and a witness blip ends a healthy lease (found by the
-  simulator, test plan F13 and F19).
+  simulator, test plan F13 and F19). **Except** a refusal at exactly the leader's term from a
+  voter that already granted this boot that term (#1120): it promised the term to this
+  leader, so it refuses for another reason (its restart wait, a promise relayed to it, a
+  floor at the term). That one re-terms only once the latest renewal has no majority. A
+  re-term needs a write at every voter, and on a slow disk the write outlasted the lease
+  while the other two still granted the old term. A witness adoption raises the floor to
+  exactly the term promised, at the leader's own voter too, which leaves no majority, so
+  it re-terms as before. The leader knows a voter promised the term only from a grant it
+  heard, so for about one write and one look after a new term (a voter whose grant of it
+  timed out on a slow disk) it still re-terms as before; closing that needs the refusal to
+  say the promise is the asker's own, a wire change (#616).
 - **Every request is named, and its grant answers only it.** A request carries a per-boot
   random nonce and an id; a grant echoes both and names the controller it was granted to. A
   grant counts only toward the request it answers: addressed to this controller, from this
@@ -1092,6 +1106,35 @@ redundancy:
   controllers started together would retry in lockstep. A campaign asks for one more than the
   highest term this controller has heard of, **including the terms its own voter was asked
   for by the other controller**, so two campaigners don't keep landing on equal terms.
+- **Asking a campaign again** (#710, the lost switchover campaign). A grant leaves a voter only
+  after its fsync, and a vote waits `lease/8` for its answer. On a disk slower than that (an
+  eMMC or SD card, or a write queued behind another), the campaign's first ask times out at
+  the candidate though the voters granted it. A new campaign would ask a new term, which needs
+  a new write, and time out again: with every write that slow no campaign could ever win,
+  failover included. A switchover lost this way left nobody leading until the old leader's
+  resign hold ran out, and the old leader led again (CI on #1372). So while no majority has
+  answered a campaign, the candidate asks **the same term** again (a new id and Seq) every
+  `lease/8`, the last at `3·lease/4` after its first send: that ask's wait ends at `7·lease/8`,
+  an eighth before the round expires (a lease from its first send). An ask at `7·lease/8` would
+  wait to the round's own end, racing its expiry, so the asks stop there (#1436; they stopped at
+  `5·lease/8` before, leaving a write between `3·lease/4` and `7·lease/8` answered to nobody). A voter that promised that term
+  to that boot grants it again with no write, at once, or once the write it already started
+  lands. A voter that has since promised another, or a higher term, refuses it as it would the
+  first ask arriving late. A grant's reply names the request it answers, and a voter promises
+  from when it took that request, so the lease runs from the send of the request each grant
+  answers (a voter's later one, if it granted two), the earlier of the two latest. A lease from the first send would be safe too, but a
+  campaign won on a late re-ask would keep too little of it: on a slow link its first renewal
+  landed after the lease (found by the simulator). A voter's promise runs a lease from the latest ask it took, so an unheard campaign
+  backs off from its **last** ask (below), and a reachable controller still gets a lease of
+  silence. The working condition (the write budget, `quorum.Config.WriteBudget`): a voter's
+  write, with any write queued ahead of it, must finish within `7·lease/8` of the campaign's
+  first send (437 ms at a 500 ms lease, 875 ms at 1 s), less the vote's round trip. Measured
+  on the loopback pair with every voter write slowed: a cold election, both controllers
+  campaigning at once or one alone, won in every run at 430 ms (500 ms lease, 10 runs each)
+  and 870 ms (1 s, 6 each), and in none at 440 ms or 880 ms, so the duel of a cold start
+  costs nothing beyond the budget. A switchover led at once in every run at 420 ms and
+  860 ms, and in 9 of 10 at 430 ms and 4 of 5 at 870 ms. A voter writes a state once: a re-ask of a promise whose write succeeded is
+  answered from that write, and only a failed write is written again (#1436).
 - **Yield to a higher term.** A failed campaign leaves the candidate's own voter promised to
   it for a lease, and that refuses the other controller. With only the two controllers
   counted (the witness down, or at an incarnation not yet adopted, or a controller that lost
@@ -1130,7 +1173,8 @@ redundancy:
   voters' promises alive with renewals it never hears answered, so nobody else can be elected.
   A leader whose lease has lapsed without a confirmed majority therefore **sends nothing to the
   voters for two leases** after its lease ended before it campaigns again. A campaign that no
-  majority even answered within a lease backs off for two leases from its send. The voters'
+  majority even answered within a lease backs off for two leases from its last ask (its send,
+  or its latest re-ask, above). The voters'
   promises run out and a reachable controller wins first. Two, not one: the standby campaigns
   up to `lease + ρ·lease + lease/4` after the last renewal it saw. A leader back after one
   lease would campaign at about the same moment, win the standby's voter with a campaign it
@@ -1423,7 +1467,7 @@ plan measures it with a pause hook in exactly that spot.
 | Redfish, SNMP, Prometheus (`hw/base.go`) | **once per batch** (`flushWrites`) | check before each command; deadline. **Done (3b-3a)**: a close mid-batch drops the rest, logged once, never put back; each queued command carries the lease's term it was computed in, and one from an earlier term (the lease lost and won again) is dropped, never sent; Redfish's socket is reset at the deadline too (linger 0 set as the request takes its connection, since net/http may close it itself), and a command unanswered by then is "outcome unknown", never sent again (#1040 review) |
 | READ/WRITE channels (#699) | **none**: fixed in #797 (#796) | deadline. **Done (3b-3b-2)**: on a pair a write is judged on one read of gate, budget and term, runs on a fenced context to its deadline, and carries the gate, so a send split into requests (Write Tag Fragmented) reads it before each one (`fence.Check` in `cip.SendUnitData`) |
 | Sparkplug host NCMD/DCMD | gated (#325) | check before each publish. **Done (3b-3b-1)**: a held or parked command is published only under the lease's term it was computed in (a term move drops them, and what the program last handed over). **Residual:** an NCMD published inside the lease reaches the broker in time, but the broker forwards it to the edge on its own timing, which nothing on this controller can fence; the edge's own comm watchdog covers that hop |
-| Sparkplug edge | **none** (#798): every replica publishes | only the leader holds the session; NDEATH on step-down. **Until #798, a pair with `sparkplug:` is refused at load** (3b-3a) |
+| Sparkplug edge | **Done (#798)**: only the leader holds the session | a supervisor in naut run starts the edge node once the leader's takeover is done and stops it (NDEATH, DISCONNECT) when the gate closes or the term moves; until then the node's publish gate (gate open in the session's term) fences every NBIRTH, DBIRTH, DDEATH and DATA and every command write, and samples nothing into store-and-forward. Own client id per member; the new leader's bdSeq skips the old leader's last (carried in the state image, format 4) |
 | PROFINET device (#790) | gate look every 200 ms | check before each RT, DCP and LLDP frame (test plan F33). **Already so** (`Config.MaySend` gates the port and every RPC socket; #790); 3b-3b-2 adds the F33 test, which closes the gate in a running AR with LLDP announcing and finds no frame of any kind after it, and the gate now carries the fence margin (3b-3a) |
 | OPC UA server Write service | refused on a standby | unchanged |
 | HTTP API writes | proxied to the leader, or refused (503) | unchanged |
@@ -1476,7 +1520,8 @@ time, so before RESIGN leaves, every such send must have ended (`fence.Drain`):
 | Modbus TCP and RTU, EtherNet/IP, OPC UA client, OptoMMP, Redfish, SNMP, Prometheus, READ/WRITE channels | counted by `fence.Begin` before each request's gate read; ended when the request returns (after its socket's reset, where it failed), on every path that drops it after `Begin` |
 | The takeover hold's safe values (#710 (b2)) | queued as commands, so drained as the driver's writes |
 | Sparkplug host NCMD/DCMD | counted before `commandsAllowed` reads the gate; a publish whose wait timed out stays counted until paho's token completes, since it may still leave from paho's queue |
-| Sparkplug edge, PROFINET device, PLCnext | refused at load under `redundancy:` (#798, #787 step 6, #832): nothing to drain. A path that lifts its refusal must count its sends first |
+| Sparkplug edge (#798) | every fenced publish counted (`fence.Enter` via `sparkplug.WithSendCount`) from before its gate read until it has left, a timed-out one until its token completes (at most `tokenLeak`); and the session ends (its NDEATH out) before the RESIGN, bounded at a quarter lease |
+| PROFINET device, PLCnext | refused at load under `redundancy:` (#787 step 6, #832): nothing to drain. A path that lifts its refusal must count its sends first |
 | Alarm notifiers | not drained (naut-lead, 2026-11-24): a page is not a field output, and a send runs to a mail or chat server's timeout, which would break the switchover's bound. Across a switchover a page may be sent twice, never lost: escalation carries across a takeover (#715 PR 1, `TestTakeoverResendLabel`, `TestTermChangeNoDuplicate`; switchover-shaped, a page leaving as the gate shuts: `TestSwitchoverPageSentTwiceNeverLost`) |
 | Sparkplug host NCMD Node Control/Rebirth | not counted: any host may ask for a rebirth (Sparkplug 3.0 §5), and it commands no field device |
 | SNMP, and a send whose gate has no lease (`budget < 0`) | counted, but bounded only by their own timeouts (a UDP datagram has no socket to reset): a slow one makes the drain unproven, and the switchover a failover |
@@ -1742,6 +1787,95 @@ its voter state (a future time is ignored).
 This reverses the guide's "process state is deliberately not replicated", **for the pair
 only**. The guide gains a section for the pair, and the Kubernetes text stays.
 
+**A box's own re-takeover (#1801).** A box that loses its lease and wins it again in a new
+term, the peer having led nothing that reached this box's file, used to load its own file:
+its last save, up to the saver's 2 s plus the lapse old. Writes it had acknowledged since,
+and the program's own retained progress since, were lost. Now:
+
+- **The flag.** A pair member's retain file has one writer, this process's retain saver: its
+  saves as leader and its carries of the peer's images. The runtime keeps, in memory only,
+  whether the file still holds this process's own last save (`ownSaved`), and the stream
+  mark that save wrote. A save that succeeds sets it, if the leadership that passed the
+  saver's guard still leads when the save lands: a save in flight across a takeover that
+  loaded the file holds a memory that takeover replaced, so it leaves the flag as it is.
+  Any carry clears it (even one refused, or one whose save fails), as do a save that fails,
+  a load that fails, and any load that is not a self-load (a takeover that loaded the file,
+  a hot takeover that installed the image's retain section over an unreadable file). A save
+  the saver refuses (not leading, or the guard below) is not a failed save and leaves it.
+- **The self-load.** A takeover with the flag set, on a file the edge read without error
+  (and no read of it failed since the last takeover: a standby's `StreamPosition`, a
+  hand-back's read), whose stream mark is the one this process's last save wrote (a
+  leader's own save writes `{term}` alone, a carry adds `seq` and `at`), goes on from
+  memory: it applies what a save of memory followed by a load would give
+  (`retainState()` encoded and decoded), without the substitute starts still being saved
+  (they are not in the table, so a start refused once the takeover gate closed, #1800, stays
+  refused), through the same load path as the file. Everything else in the takeover is as
+  before: forces dropped, frames reset, `VAR RETAIN` locals and retained global instances
+  restored, hot or cold, the log-owned alarm and substitute steps. The edge still reads the
+  file once, for the live I/O restore, and the state applied names that read's I/O
+  configuration. An encode or decode error falls back to loading the file. The takeover
+  report says `retainFromSelf` (journal entry `redundancy.takeover`), and
+  `stream.retainInMemory` warns until the saver writes, which the takeover nudges it to do
+  at once (the file is marked with the new term, so it always writes).
+- **Only a pair member's own file.** The runtime self-loads only with a takeover flush
+  registered (a quorum pair) and a `file` store. A Kubernetes Lease's ConfigMap keeps
+  loading the store: there a moved term almost always means another replica held the
+  lease, and the store can stay unchanged while it led (a save skips equal content and
+  carries no term), so "unchanged since my save" is not "nobody else led".
+- **The saver waits for the takeover of its term (both stores).** The saver (its tick,
+  `SaveRetained` and its retry over a conflict, `Run`'s last save at an orderly stop) writes
+  only while the runtime leads in the coordinator's current term. Between a lease regained
+  in a new term and the takeover for it nothing is saved, an orderly stop in that window
+  included. A lone controller, and a coordinator with no term, save as before.
+
+**Invariant.** On a pair member's own file, a takeover never applies a retained state older
+than this process's memory unless something other than this process's own save wrote the
+file since (a carry), and nothing writes the file between a lease and its takeover.
+
+**Residuals.**
+
+- **Kubernetes Lease.** Unchanged: a takeover after another replica's term loads the
+  ConfigMap, so a write acknowledged after the last save is lost then (a lapse the same
+  replica renews is a resume and keeps it). A substitute start refused at `finishStart` may
+  already be in the ConfigMap, and its cleanup save is refused once the replica no longer
+  leads, so the next takeover can make it active (#1800's residual, on #1801).
+- **A save in flight at the lapse.** One that passed the guard before the lease lapsed still
+  lands. On a pair's own file it is this process's own state; if a takeover loaded the file
+  before it landed, it does not set the flag, and the next takeover loads the file it
+  wrote. On a ConfigMap only the resourceVersion fences it.
+- **A file replaced from outside the process** (restored from a backup, edited by hand, a
+  path two boxes share) while it runs is not seen: the next own re-takeover goes on from
+  memory. Stop the controller before restoring its file.
+- **The first save period of a leadership that loaded the file.** The flag is down until
+  that leadership's first save, so a write in that window (up to 2 s) is lost at a self
+  re-takeover, as before (`TestAWriteBeforeTheFirstSaveOfALoadedLeadershipIsNotKept`).
+- **An unreadable file** at a self re-takeover stays the cold start (and the hand-back) it
+  was; a restart loads the file (the flag is per process); a hard kill or a power cut loses
+  what was not saved, as before. This is not write-through.
+
+**Writers of retained memory while not leading.** A self-load carries what memory holds, so
+anything that changes it while the runtime does not lead would ride along. Each is gated:
+
+- client writes (tag API, OPC UA, Sparkplug commands, forces, parameter import and
+  `WriteSet`) and, at the server, online edits, activations, rollbacks and SFC commands:
+  the takeover gate (#1788);
+- driver inputs and deliveries to instance members (`Tags.setMany`, the only path a
+  driver's values take into the store), `READ`/`WRITE` channels, and program logic (tags,
+  members, `VAR RETAIN`): only a scan past the gate, which a standby's, and a leader's
+  before its takeover, never are; a delivered member is never a retained one;
+- substitutes: the API refuses on a standby and before the takeover. Substitutes and alarm
+  acks/shelves on a pair: the operator-intent log applies them on the standby too, and the
+  takeover restores them from the log, the retained copy only filling what an unsynced
+  catch-up could not deliver, as it did from the file;
+- live I/O applies: kept only by a save, which a standby's is refused, so the apply is put
+  back;
+- Web Push: subscribe, the sweep, confirm and sending need `Leading()`; an unsubscribe on a
+  standby removes the row, its save is refused, and the row is restored;
+- failback suspend/resume: leader only, saved before it answers;
+- the parameter write-back's "committed" mark: its step starts only while leading; a commit
+  that ends after a lapse marks what git now holds, which is true on any leader;
+- the carry itself: clears the flag.
+
 ### 4.4 Standby field I/O, per driver
 
 | Driver | Standby default | Why |
@@ -1790,7 +1924,9 @@ for the kept I/O configuration to be re-applied: up to `DefaultTakeoverIOWait` (
 `ioGrace` (2 s), so 12 s at worst. A standby that followed the store re-applies nothing, so the
 wait is about 0 otherwise. A pair refuses live I/O applies until the state stream (its retain is
 a file), and also while the peer's build doesn't keep them (the hello's `keeps-live-io`,
-#1013). The term matters once step 4 lets a pair keep them.
+#1013). The Kubernetes Lease mode has no hello, so it refuses every live I/O apply until the next minor
+release after the first that keeps them (`leaseModeRefusesKeep`, RELEASING.md). The term
+matters once step 4 lets a pair keep them.
 
 **An I/O-health handover** (§3.2) waits for its hold-off (3 × lease) first, then hands over by
 `Release`, so `L_rem` is 0.
@@ -2274,6 +2410,35 @@ same driver contract as the simulator.
     The refuser shows it too because, while a pair is upgraded across a change of the default
     lease (standby, then leader, witness last), the refused side runs the old release, which
     shows nothing. A longer witness lease is safe; it only slows a takeover.
+  - **The no-leader alarm** (#1436, `quorum/node/leaderlessalarm.go`, `cmd/naut/pairleaderless.go`).
+    A pair with no leader scans nothing, so the alarm engine (evaluated after each scan) raises
+    and pages nothing. One alarm is the exception: `nautilus.pair-leaderless` (critical, class
+    system, in a project with alarms), on an engine of its own (`project.PairAlarm`) evaluated on
+    a 1 s wall-clock timer, never the scan, on both members whatever their role. It shares the
+    main engine's journal sink, `alarms.notify` notifiers and escalation channels; its
+    dispatcher's gate is "this member raises it now" and its term is the no-leader spell, so a
+    page queued in one spell never leaves in the next. Not acknowledged (nobody can act on the
+    plant): its pages carry no ack link or reply code, it walks every escalation level, and it
+    ends when a leader is seen. Raised from the member's no-leader report (four leases):
+    - **Once:** the member whose name sorts first raises it; the second raises it unless its
+      peer's verified hello answer (field `leaderless`, bound by InfoMAC, absent from older
+      builds) said within `cfgStale` that the first raises it and its last send went (each
+      channel kind's last attempt, `log` aside; not the dispatcher's failures-in-a-row,
+      which reset each spell). A failed or unverified hello withdraws the word. The second waits
+      `4·helloRetry` for the word, asking hellos at once. Once raised it is latched until a
+      leader is seen. A split, a down or spare first, an older first, a first whose sends fail:
+      the second pages too. Twice, never zero.
+    - **Not raised:** by an uncommissioned member, a spare, or one cut off from a peer that
+      leads: the witness's replies (probes and campaigns, every look) relay a running promise
+      to the peer, renewed without a gap for three leases. Only renewals do that; a campaign
+      that does not win holds the witness about 1.75 leases, then lets it lapse for its
+      back-off, so neither side of a duel across a cut link is silenced. Raised for a fenced
+      state and a refused lease or version.
+    - **Known costs:** a leader won and lost every few leases is a new spell and a new page
+      each time (no chatter handling). If the second-named member reaches its no-leader
+      report more than the grace before the first does (a staggered power-up with no
+      leader), both page. Notifier failures and "no policy matches" are not in the word;
+      both members share the configuration, so both are affected alike.
   - The default lease is 1 s for the pair and the witness alike (it was 2 s): measured on
     loopback and in a 30-minute soak on two ARM controllers (#710; table in the guide). At 1 s
     a stalled leader's write gate closes after about 0.67 s (up to 0.92 s by where the stall
@@ -2488,6 +2653,21 @@ returns.
 
 - **HMI.** `/api/cluster` lists every peer, and the HMI kit follows the leader. The standby
   serves a read-only view.
+- **Writes before the takeover (#1788).** A new leader holds the lease a moment before its
+  runtime takes over (the next scan tick, after the edge's waits), and the takeover loads the
+  retain store over the tags and drops the forces. Until it has run for the current term,
+  and while it still holds the lease, every write from outside the programs (tag API, OPC UA,
+  Sparkplug commands, forces, a parameter import, substitute starts, stops and
+  acknowledgements, and at the server an online edit, an activation, a rollback or an SFC
+  command) is refused with `ErrTakeoverPending`, an `ErrNotRunning`: HTTP 503 with
+  Retry-After, OPC UA `BadInvalidState`. A request is refused or taken whole: the gate is
+  asked once for all its items. A client tries again, so no write taken between the lease
+  and the takeover is answered "done" and then undone by that takeover. A write taken before
+  a lease lapse survives the same box's next takeover on a pair: that takeover goes on from
+  memory while the box's own file holds its own last save (§4.3, #1801), and nothing is
+  saved between the lease and the takeover. On a Kubernetes Lease a takeover after another
+  replica's term loads the ConfigMap, so a write not yet saved (up to the saver's 2 s) is
+  lost then. A single controller has no such gate.
 - **OPC UA server.** Non-transparent redundancy: ServerUriArray, RedundancySupport and
   ServiceLevel. The leader reports 200 or more. The standby reports less when it is in sync,
   and 1 when it is not.

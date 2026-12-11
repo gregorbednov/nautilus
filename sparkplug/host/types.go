@@ -125,6 +125,25 @@ type FieldDef struct {
 	Name     string
 	Type     string
 	ArrayLen int
+	// IECType is the IEC type the wire datatype loses (#1458 slice 14b), as
+	// the edge's iecType property says it: INT, DINT, REAL, LREAL, TIME, or
+	// an enumeration's name (then Enum lists its members). Empty keeps the
+	// Sparkplug datatype's own type, so every manifest written before it
+	// reads, and is written, unchanged. A host that decodes straight into a
+	// project's TYPE needs it: the runtime merges a value into a struct of
+	// the same leaf kinds, and TIME is another kind than the Int64 it
+	// travels as.
+	IECType string `yaml:"iectype,omitempty"`
+	// Enum lists the members of the enumeration IECType names.
+	Enum []EnumMember `yaml:"enum,omitempty"`
+	// Lower is an array's lower bound; 0 is the zero-based array.
+	Lower int `yaml:"lower,omitempty"`
+}
+
+// EnumMember is one named value of an enumerated field.
+type EnumMember struct {
+	Name  string
+	Value int64
 }
 
 // Node is one edge node in the group. The synthesized companion tags are
@@ -198,6 +217,24 @@ type Binding struct {
 	// Writable includes the tag in the output set: writes to the nautilus tag
 	// go out as NCMD (Device == "") or DCMD.
 	Writable bool
+	// MemberQuality reports the quality each template member's Quality
+	// property says under the binding's name and the member's path
+	// ("P101.Speed"), beside the binding's own (#1458 slice 14): for a
+	// struct wiring fill, whose members the runtime gives a quality each.
+	// Without it a member's word rolls up into the binding's. Set by the
+	// wiring, never by a manifest file.
+	MemberQuality bool `yaml:"-"`
+	// Command marks a member binding as a struct wiring both: leaf (#1458
+	// slice 14c), whose commands the runtime owns: it hands each new one
+	// once, naming it through ForgetOutput (io.OutputForgetter), and holds
+	// it in flight until the edge shows it or AcceptWithin passes. The host
+	// sends each such command at most once, in the first flush after it
+	// was handed and within CommandGiveUp of it, or not at all: never
+	// parked for a dark node, never requeued after a failed publish, never
+	// sent for a value the host saw change without a new command. The
+	// runtime's hold is the retry. Needs Member and Writable. Set by the
+	// wiring, never by a manifest file.
+	Command bool `yaml:"-"`
 	// Init is the generated output tag's initial value, so the tag exists
 	// from scan one. Nil means the type zero.
 	Init any
@@ -255,6 +292,12 @@ type Driver struct {
 	// nodeCfg indexes manifest nodes by edge_node_id.
 	nodeCfg map[string]Node
 
+	// in is InputsReady's bookkeeping (inputsready.go); birthWait is how
+	// long a node asked to rebirth may stay silent before it counts as
+	// failed (a test shortens it).
+	in        inputsState
+	birthWait time.Duration
+
 	// ── ADDED BY B3 (driver.go, mqtt.go); built in New, read-only after ──
 
 	// groups is the resolved subscription group list: Config.GroupIDs if set,
@@ -286,11 +329,13 @@ type Driver struct {
 	// values is the snapshot ReadInputs returns: nautilus tag name → value.
 	// Values survive death — Sparkplug's last value *is* the value.
 	values nio.Values
-	// nulled marks, per data binding, what last arrived is_null: the whole
-	// metric (path "") or a template member (its dotted path). The edge has
-	// no value for it, so the binding reads Bad, its last value held, until
-	// a real value arrives for each (#941).
-	nulled map[string]map[string]bool
+	// said is, per data binding, the edge's own word on what last arrived
+	// that is not Good: the whole metric (path "") or a template member
+	// (its dotted path). is_null with no Quality property is Bad (the edge
+	// has no value for it, its last value held, #941); a Quality property
+	// says the rest (sparkplug.QualityOf, #1458 slice 14). A path that
+	// arrives Good is dropped; one a message omits keeps its word.
+	said map[string]map[string]nio.Quality
 	// unknown counts metrics seen but not bound, keyed by their manifest
 	// line, for Discovered() and /api/drivers extra.unknown.
 	unknown map[metricKey]*discovery
@@ -359,6 +404,15 @@ type Driver struct {
 	// an output MOVED, not every scan) that re-raise never comes, and the
 	// operator's command would be lost until the tag changed again.
 	queued map[string]map[string]any
+	// fresh are the Command bindings the runtime named as a new command
+	// (ForgetOutput) since the last WriteOutputs: only those go out, once
+	// each. cmdAt is when each Command binding in pending was handed over,
+	// for CommandGiveUp.
+	fresh map[string]bool
+	cmdAt map[string]time.Time
+	// cmdDrops counts the both: commands dropped, under wmu, which never
+	// nests with mu (Status adds it into WriteDrops).
+	cmdDrops atomic.Uint64
 	// baseline arms the next WriteOutputs snapshot as a baseline: recorded
 	// into lastOut, never published.
 	baseline bool
@@ -387,6 +441,7 @@ type Driver struct {
 	// the host may be unable to see.
 	sessionDown bool
 	lastErr     error
+	lastLoss    string
 	// sessionTS is the will/birth timestamp captured once per connection
 	// attempt before CONNECT. The STATE birth must carry the byte-identical
 	// value the will carries (TCK host-topic-phid-birth-payload-timestamp).
@@ -445,6 +500,8 @@ type stats struct {
 	// node is unaddressable (not in the manifest, so there is no topic for
 	// it) or its queue is full. A write to a node that is merely dark is not
 	// a drop — it is queued (WriteQueued) and delivered on the next birth.
+	// A struct wiring both: command is never queued: one it could not send
+	// at its one chance is a drop too (Driver.cmdDrops).
 	WriteDrops uint64
 	// WriteQueued counts commands parked for a dark node, cumulatively. The
 	// gauge — how many are waiting right now — is Status.QueuedWrites.
@@ -452,6 +509,9 @@ type stats struct {
 	// WritesRefused counts array members stripped from outgoing struct
 	// commands (Status.WritesRefused).
 	WritesRefused uint64
+	// LinkLosses counts broker connections that dropped without the host
+	// choosing it (Status.LinkLosses).
+	LinkLosses uint64
 }
 
 // ── Internal seam ────────────────────────────────────────────────────────
@@ -505,8 +565,12 @@ type memberOut struct {
 	// template declares before it goes on the wire.
 	leaf *ir.Type
 	// datatype is the leaf's Sparkplug datatype NAME ("Double", "Boolean"),
-	// which the generated tag file's init: follows.
+	// which the generated tag file's init: follows, and the datatype a
+	// write goes out as.
 	datatype string
+	// enum is the leaf's enumeration (FieldDef.Enum) by member name in
+	// upper case: the runtime hands an enumerated value by name.
+	enum map[string]int64
 }
 
 // adoption is one member output's baseline, taken from the live value the
@@ -609,7 +673,8 @@ type Status struct {
 	StateOnlineMs           int64
 	Msgs, Rebirths, SeqGaps uint64
 	// WriteDrops counts commands abandoned for good (an unaddressable node,
-	// a full queue); WriteQueued counts commands parked for a dark node,
+	// a full queue, a struct wiring both: command it could not send at its
+	// one chance); WriteQueued counts commands parked for a dark node,
 	// cumulatively, and QueuedWrites is how many are waiting RIGHT NOW.
 	WriteDrops, WriteQueued uint64
 	// WritesRefused counts writes the driver will not send because Sparkplug
@@ -617,8 +682,14 @@ type Status struct {
 	// struct output's command (the template's other members still go out).
 	// An array binding itself cannot be writable — Validate refuses it.
 	WritesRefused uint64
-	QueuedWrites  int
-	Unknown       int
+	// LinkLosses counts the broker connections that dropped without the host
+	// choosing it (a stalled write on a host with a both: command included),
+	// and LastLinkLoss says why the latest one went, so a flapping link
+	// shows. Each is also logged at Warn with its reason.
+	LinkLosses   uint64
+	LastLinkLoss string
+	QueuedWrites int
+	Unknown      int
 	// Degraded is set when the discovery policy is DiscoveryStrict and an
 	// unmanifested metric has been seen — /api/drivers reports the driver
 	// "degraded" for it (docs/design/sparkplug-host.md §5).

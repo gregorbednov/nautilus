@@ -10,7 +10,7 @@
 //   http, https                    -> src/web/http.ts       (the SSE stream -> engine stream)
 //   vscode-languageclient/node     -> src/web/languageclient.ts (naut lsp in the engine)
 //   path                           -> path-browserify
-//   fs, os, net, zlib, crypto, module, esbuild, svelte/compiler -> src/web/stub.ts
+//   fs, os, net, readline, zlib, crypto, module, esbuild, svelte/compiler -> src/web/stub.ts
 //     (only real-machine features use them, and those are off: IS_WEB)
 //
 //   node esbuild.web.mjs [--watch]
@@ -30,7 +30,7 @@ const swaps = {
   "vscode-languageclient/node": web("languageclient.ts"),
   "path": require.resolve("path-browserify"),
 };
-const stubbed = ["fs", "fs/promises", "os", "net", "zlib", "crypto", "module", "esbuild", "svelte/compiler", "util", "stream", "events", "url"];
+const stubbed = ["fs", "fs/promises", "os", "net", "zlib", "crypto", "module", "esbuild", "svelte/compiler", "util", "stream", "events", "url", "readline"];
 
 /** @type {esbuild.Plugin} */
 const browserSwaps = {

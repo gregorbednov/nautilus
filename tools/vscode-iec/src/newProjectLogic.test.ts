@@ -85,3 +85,10 @@ test("parentFolderProblem: only an existing directory is accepted", () => {
   assert.equal(parentFolderProblem("file"), "that is a file, not a folder");
   assert.equal(parentFolderProblem("missing"), "no such folder");
 });
+
+test("CJ1 IEC scaffolding and import use the common manifest workflow", () => {
+  const options = {model: "CJ1M CPU21", timerMode: "bcd", iec: "ld"};
+  assert.deepEqual(cj1ProjectArgs("sample", options).slice(-4), ["-iec", "ld", "--", "sample"]);
+  assert.deepEqual(cj1ProjectArgs("sample", {...options, imported: {source: "project.cxt", settings: "settings.json"}}),
+    ["omron", "import-iec", "-model", "CJ1M CPU21", "-timer-mode", "bcd", "-settings", "settings.json", "--", "project.cxt", "sample"]);
+});

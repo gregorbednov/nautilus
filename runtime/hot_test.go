@@ -121,7 +121,7 @@ type hotRig struct {
 	flush func() (*HotImage, error)
 }
 
-func newHotRig(t *testing.T, leadMain, stbyMain string) *hotRig {
+func newHotRig(t *testing.T, leadMain, stbyMain string, mods ...func(*Options)) *hotRig {
 	t.Helper()
 	r := &hotRig{
 		lc:    &imgClock{t: time.Unix(1_700_000_000, 0)},
@@ -130,10 +130,16 @@ func newHotRig(t *testing.T, leadMain, stbyMain string) *hotRig {
 		store: &failStore{},
 	}
 	var err error
-	if r.lead, err = New(hotOptions(r.lc, leadMain, &memStore{}, nil)); err != nil {
+	opts := func(o Options) Options {
+		for _, m := range mods {
+			m(&o)
+		}
+		return o
+	}
+	if r.lead, err = New(opts(hotOptions(r.lc, leadMain, &memStore{}, nil))); err != nil {
 		t.Fatal(err)
 	}
-	if r.stby, err = New(hotOptions(r.sc, stbyMain, r.store, r.coord)); err != nil {
+	if r.stby, err = New(opts(hotOptions(r.sc, stbyMain, r.store, r.coord))); err != nil {
 		t.Fatal(err)
 	}
 	r.sh = r.stby.NewShadow()
@@ -278,6 +284,11 @@ func TestHotTakeoverGoesOnFromTheImage(t *testing.T) {
 	rep := r.takeOver(t)
 	if !rep.Hot || rep.Reason != "" || !rep.Image {
 		t.Fatalf("takeover: %+v, want hot", rep)
+	}
+	// LedAt is when the takeover was done, after the install (a pair
+	// measures the time to leading from it), never its start.
+	if !rep.LedAt.After(rep.At) {
+		t.Errorf("LedAt %v is not after the takeover's start %v", rep.LedAt, rep.At)
 	}
 	sp := r.stby.TaskProgram(MainTaskName)
 	if et := fbSlot(t, sp, "tmr", "ET").I; et != leadET+700 {
@@ -577,5 +588,45 @@ func TestHotTakeoverOfAMultiRateImage(t *testing.T) {
 	}
 	if rep.OldestFrameAge != 407*time.Millisecond {
 		t.Errorf("oldest task state %v at the install, want 407ms: aux's copy, 107 ms before the image was taken, plus its 300 ms age", rep.OldestFrameAge)
+	}
+}
+
+// #1655: an instance and a structure that start at a structured
+// initializer go on from the image on a hot takeover, the initialized
+// preset with them; the image is applied into the standby's own frame, so
+// the program's initial value is untouched and a new frame starts at it.
+func TestHotTakeoverOfAnInitializedInstance(t *testing.T) {
+	const src = `TYPE Pt : STRUCT X : REAL; Y : REAL := 2.0; END_STRUCT; END_TYPE
+PROGRAM Main
+VAR c : CTU := (PV := 2); p : Pt := (X := 1.5); tog : BOOL; END_VAR
+tog := NOT tog;
+c(CU := tog);
+p.X := p.X + 1.0;
+END_PROGRAM`
+	r := newHotRig(t, src, src)
+	r.stream(t, 10)
+	leadCV := fbSlot(t, r.lead.TaskProgram(MainTaskName), "c", "CV").I
+	if leadCV < 4 {
+		t.Fatalf("leader CV %d after 10 scans, want 5", leadCV)
+	}
+	if rep := r.takeOver(t); !rep.Hot {
+		t.Fatalf("takeover: %+v, want hot", rep)
+	}
+	sp := r.stby.TaskProgram(MainTaskName)
+	if pv := fbSlot(t, sp, "c", "PV").I; pv != 2 {
+		t.Errorf("c.PV %d after the takeover, want the initializer's 2", pv)
+	}
+	if cv := fbSlot(t, sp, "c", "CV").I; cv < leadCV {
+		t.Errorf("c.CV %d, want it to go on from the image's %d", cv, leadCV)
+	}
+	if x := local(t, sp, "p").Fld[0].F; x < 11.5 {
+		t.Errorf("p.X %v, want it to go on from the image (1.5 + one per scan)", x)
+	}
+	fresh := ir.NewFrame(sp.prog)
+	if cv, pv := fbVal(t, fresh, sp, "c", "CV"), fbVal(t, fresh, sp, "c", "PV"); cv.I != 0 || pv.I != 2 {
+		t.Errorf("a new frame's c: CV %d PV %d, want 0 and 2; the image reached the program's initial value", cv.I, pv.I)
+	}
+	if p := fresh.Slots[slotOf(t, sp, "p")]; p.Fld[0].F != 1.5 || p.Fld[1].F != 2.0 {
+		t.Errorf("a new frame's p = %v, want X 1.5 and Y 2", p.Fld)
 	}
 }

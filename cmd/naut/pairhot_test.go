@@ -43,9 +43,9 @@ redundancy:
     a: %s
     b: %s
   witness: %s
-  lease: 500ms
+  lease: %s
   hot-max-age: 10s
-`, a, b, w))},
+`, a, b, w, pairLease))},
 		"main.st":   &fstest.MapFile{Data: []byte(hotPairMain)},
 		"chart.sfc": &fstest.MapFile{Data: []byte(hotPairChart)},
 	}
@@ -96,7 +96,7 @@ func (r *pairRig) shadowed(t *testing.T, lead string) {
 	after := r.streamStatus(lead).Seq
 	pairWait(t, "the standby to apply the leader's next image", 5*time.Second, func() bool {
 		s := r.streamStatus(other(lead))
-		return s != nil && s.State == "in-sync" && s.Seq > after
+		return s != nil && s.State == "in-sync" && afterNow(s.Seq, after)
 	})
 }
 
@@ -212,9 +212,9 @@ func TestPairColdTakeoverOnAnotherBuild(t *testing.T) {
 	r.shadowed(t, lead)
 	// A standby on another build acknowledges nothing: a takeover would
 	// be cold, so the leader's PEER_READY() stays FALSE (#710 (b);
-	// ack_other_build turns it red), also right after it reconnects with
-	// the ack its earlier boot made (ack_kept_across_reconnect).
-	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+	// ack_other_build turns it red). Right after it reconnects, the ack its
+	// earlier boot made is dropped too: TestAReconnectDropsTheEarlierAcknowledgement.
+	for end := time.Now().Add(3 * pairLease); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		if r.nodes[lead].rt.PeerReady() {
 			t.Fatal("PEER_READY TRUE with a standby on another build")
 		}

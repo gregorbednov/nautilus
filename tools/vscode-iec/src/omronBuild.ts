@@ -6,8 +6,13 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { cliCommand, cliExecOptions } from "./cli";
+import { errorAwareChannel, showError } from "./errorPopup";
 
-const execCLI = promisify(execFile);
+// This module is also loaded by the web extension. Only native commands
+// use the Node process runner, so wait until one of them is invoked.
+function execCLI(file: string, args: string[], options: ReturnType<typeof cliExecOptions>) {
+  return promisify(execFile)(file, args, options);
+}
 
 async function saveProjectInputs(root: vscode.Uri, names: string[]): Promise<void> {
   for (const doc of vscode.workspace.textDocuments) {
@@ -33,7 +38,7 @@ function parseProjectJSON(name: string, bytes: Uint8Array) {
 
 function pickCJ1Folder() {
   const roots = vscode.workspace.workspaceFolders ?? [];
-  return roots.length === 1 ? roots[0] : vscode.window.showWorkspaceFolderPick({ placeHolder: "Choose the folder containing cj1.json" });
+  return roots.length === 1 ? roots[0] : vscode.window.showWorkspaceFolderPick({ placeHolder: "Choose the Omron CJ1 project folder" });
 }
 
 const programOnly = "Download and leave in PROGRAM";
@@ -57,6 +62,8 @@ export function endpointError(input: string): string | undefined {
       Number(match[2]) >= 1 && Number(match[2]) <= 65535) return;
   return "Enter an IPv4 address or bracketed IPv6 address and a port (e.g. 192.0.2.10:9600).";
 }
+
+export const omronEndpointHint = "For IEC projects, set target.omron.endpoint in nautilus.yaml to prefill this field.";
 
 interface CJ1Status {
   cpu: { model: string; version: string; raw: string };
@@ -86,30 +93,78 @@ async function pickUM(prompts: DownloadPrompts, title: string) {
   return files?.[0];
 }
 
-export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: vscode.OutputChannel, prompts: DownloadPrompts = vscode.window): Promise<void> {
-  if (!vscode.workspace.isTrusted) throw new Error("Omron downloads require a trusted workspace.");
-  const manifestURI = vscode.Uri.joinPath(root.uri, "cj1.json");
-  await saveProjectInputs(root.uri, ["cj1.json"]);
+type CJ1DownloadCandidate = {
+  model: string;
+  imageSHA256: string;
+  endpoint?: string;
+} | {
+  model: string;
+  legacy: { manifestBytes: Uint8Array; source: Uint8Array; settings: Uint8Array };
+};
+
+async function isOmronIECProject(root: vscode.Uri): Promise<boolean> {
+  const entries = await vscode.workspace.fs.readDirectory(root);
+  const hasFile = (file: string) => entries.some(([name, type]) => name === file && (type & vscode.FileType.File) !== 0);
+  return !hasFile("cj1.json") && hasFile("nautilus.yaml");
+}
+
+async function saveOmronIECInputs(root: vscode.Uri): Promise<void> {
+  const inputs = vscode.workspace.textDocuments.flatMap(doc => {
+    if (doc.uri.scheme !== root.scheme || doc.uri.authority !== root.authority) return [];
+    const relative = path.relative(root.fsPath, doc.uri.fsPath);
+    return relative && !path.isAbsolute(relative) && !relative.split(path.sep).includes("..") &&
+      /\.(st|ld|fbd|json|ya?ml)$/i.test(relative) ? [relative] : [];
+  });
+  await saveProjectInputs(root, inputs);
+}
+
+async function prepareCJ1Download(cli: string, root: vscode.Uri): Promise<CJ1DownloadCandidate> {
+  if (await isOmronIECProject(root)) {
+    await saveOmronIECInputs(root);
+    const { stdout } = await promisify(execFile)(cli, ["omron", "prepare-download", root.fsPath], cliExecOptions({ timeoutMs: 60_000 }));
+    const proof = JSON.parse(stdout);
+    if (!Object.prototype.hasOwnProperty.call(modelNames, proof.model) ||
+        typeof proof.imageSHA256 !== "string" || !/^[a-f0-9]{64}$/.test(proof.imageSHA256)) {
+      throw new Error("Omron IEC download preparation did not return a supported CPU model and image checksum.");
+    }
+    return { model: proof.model, imageSHA256: proof.imageSHA256, endpoint: proof.endpoint };
+  }
+
+  const manifestURI = vscode.Uri.joinPath(root, "cj1.json");
+  await saveProjectInputs(root, ["cj1.json"]);
   const manifestBytes = await vscode.workspace.fs.readFile(manifestURI);
   const manifest = parseProjectJSON("cj1.json", manifestBytes);
   if (manifest.sourceFormat !== undefined && manifest.sourceFormat !== "") {
     throw new Error("Omron download requires a CXT ladder project.");
   }
-  if (!Object.prototype.hasOwnProperty.call(modelNames, manifest.model)) throw new Error("Choose a supported CJ1 model in cj1.json.");
-  await saveProjectInputs(root.uri, ["program.cxt", "settings.json"]);
+  await saveProjectInputs(root, ["program.cxt", "settings.json"]);
   const [source, settings] = await Promise.all(["program.cxt", "settings.json"].map(name =>
-    vscode.workspace.fs.readFile(vscode.Uri.joinPath(root.uri, name))));
+    vscode.workspace.fs.readFile(vscode.Uri.joinPath(root, name))));
+  if (!Object.prototype.hasOwnProperty.call(modelNames, manifest.model)) throw new Error("Choose a supported CJ1 model in cj1.json.");
+  return { model: manifest.model, legacy: { manifestBytes, source, settings } };
+}
+
+export async function downloadCJ1Project(root: Pick<vscode.WorkspaceFolder, "uri" | "name">, output: vscode.OutputChannel, prompts: DownloadPrompts = vscode.window): Promise<void> {
+  if (!vscode.workspace.isTrusted) throw new Error("Omron downloads require a trusted workspace.");
+  const cli = cliCommand();
+  const candidate = await prepareCJ1Download(cli, root.uri);
 
   const mode = await prompts.showQuickPick([programOnly, testRun], { title: "Omron CJ1 Download" });
   if (!mode) return;
   const endpoint = (await prompts.showInputBox({
-    title: "Omron CJ1 Target", prompt: "Direct FINS/TCP IP address and port", validateInput: endpointError,
+    title: "Omron CJ1 Target",
+    prompt: `Direct FINS/TCP IP address and port. ${omronEndpointHint}`,
+    placeHolder: "192.0.2.10:9600",
+    value: "imageSHA256" in candidate ? candidate.endpoint : undefined,
+    validateInput: endpointError,
   }))?.trim();
   if (!endpoint || endpointError(endpoint)) return;
 
   const compiled = "Compare compiled bytes";
   const saved = "Use a saved new4 resident UM";
-  const referenceMode = await prompts.showQuickPick([compiled, saved], { title: "Omron CJ1 Readback Reference" });
+  const referenceMode = "legacy" in candidate
+    ? await prompts.showQuickPick([compiled, saved], { title: "Omron CJ1 Readback Reference" })
+    : compiled;
   if (!referenceMode) return;
   const reference = referenceMode === saved ? await pickUM(prompts, "Select the verified new4 resident UM") : undefined;
   if (referenceMode === saved && !reference) return;
@@ -130,11 +185,10 @@ export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: v
     reference && vscode.workspace.fs.readFile(reference), original && vscode.workspace.fs.readFile(original),
   ]);
 
-  const cli = cliCommand();
-  const { stdout: targetJSON } = await execCLI(cli, ["omron", "status", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
+  const { stdout: targetJSON } = await promisify(execFile)(cli, ["omron", "status", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
   const target: CJ1Status = JSON.parse(targetJSON);
-  if (target.cpu?.model !== modelNames[manifest.model] || !target.cpu.raw || !target.status?.raw) {
-    throw new Error(`CPU at ${endpoint} reports ${target.cpu?.model ?? "unknown"}; project targets ${manifest.model}.`);
+  if (target.cpu?.model !== modelNames[candidate.model] || !target.cpu.raw || !target.status?.raw) {
+    throw new Error(`CPU at ${endpoint} reports ${target.cpu?.model ?? "unknown"}; project targets ${candidate.model}.`);
   }
   const state = target.status;
   if (state.mode !== 0 || (state.status & 1) !== 0 || state.fatal !== 0 || state.nonFatal !== 0) {
@@ -145,6 +199,7 @@ export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: v
   const version = target.cpu.version?.split("\0").filter(Boolean).join(" / ");
   const detail = [
     `Project: ${root.name}`,
+    ...("imageSHA256" in candidate ? [`Image SHA-256: ${candidate.imageSHA256}`] : []),
     `Controller: ${target.cpu.model}${version ? " (" + version + ")" : ""} at ${endpoint}`,
     mode === testRun
       ? `This replaces the PLC program, starts RUN and restores ${original!.fsPath} in PROGRAM. Confirm the bench is isolated before starting.`
@@ -160,13 +215,18 @@ export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: v
     output.appendLine(`${mode} at ${endpoint}\nJournal: ${path.join(job, "journal")}`);
     const targetFile = path.join(job, "target.json");
     const args = ["omron", "download", "-project", "-endpoint", endpoint, "-target", targetFile, "-journal", path.join(job, "journal"), "-execute"];
-    // Pass only the saved bytes that were selected before the operator confirmed.
-    await Promise.all([
-      fs.writeFile(path.join(job, "cj1.json"), manifestBytes, { flag: "wx" }),
-      fs.writeFile(path.join(job, "program.cxt"), source, { flag: "wx" }),
-      fs.writeFile(path.join(job, "settings.json"), settings, { flag: "wx" }),
-      fs.writeFile(targetFile, targetJSON, { flag: "wx" }),
-    ]);
+    await fs.writeFile(targetFile, targetJSON, { flag: "wx" });
+    if ("legacy" in candidate) {
+      const { manifestBytes, source, settings } = candidate.legacy;
+      await Promise.all([
+        fs.writeFile(path.join(job, "cj1.json"), manifestBytes, { flag: "wx" }),
+        fs.writeFile(path.join(job, "program.cxt"), source, { flag: "wx" }),
+        fs.writeFile(path.join(job, "settings.json"), settings, { flag: "wx" }),
+      ]);
+    } else {
+      // The CLI recompiles locally and rejects a changed image before dialing.
+      args.push("-expected-image-sha256", candidate.imageSHA256);
+    }
     if (referenceBytes) {
       const file = path.join(job, "resident-reference.um");
       await fs.writeFile(file, referenceBytes, { flag: "wx" });
@@ -177,13 +237,13 @@ export async function downloadCJ1Project(root: vscode.WorkspaceFolder, output: v
       await fs.writeFile(file, originalBytes, { flag: "wx" });
       args.push("-run", "-check-task-flags", taskCount, "-return-original", "-expected-original", file);
     }
-    args.push(job);
+    args.push("legacy" in candidate ? job : root.uri.fsPath);
 
     let stdout: string;
     try {
       // The CLI bounds network exchanges and owns trial recovery. A VS Code
       // process timeout could interrupt a restore in progress.
-      ({ stdout } = await execCLI(cli, args, cliExecOptions({ timeoutMs: 0 })));
+      ({ stdout } = await promisify(execFile)(cli, args, cliExecOptions({ timeoutMs: 0 })));
     } catch (error) {
       const failure = error as Error & { stdout?: string; stderr?: string };
       if (failure.stdout) {
@@ -233,7 +293,7 @@ export async function setCJ1Mode(output: vscode.OutputChannel, currentEndpoint?:
   if (!endpoint || endpointError(endpoint)) return;
 
   const cli = cliCommand();
-  const { stdout: snapshot } = await execCLI(cli, ["omron", "status", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
+  const { stdout: snapshot } = await promisify(execFile)(cli, ["omron", "status", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
   const target: CJ1Status = JSON.parse(snapshot);
   const current = modeName(target.status?.mode);
   if (!Object.values(modelNames).includes(target.cpu?.model) || !target.cpu.raw || !target.status?.raw || !current) {
@@ -265,7 +325,7 @@ ${effect}`;
       await fs.writeFile(targetFile, snapshot, { flag: "wx", mode: 0o600 });
       output.show(true);
       output.appendLine(`${target.cpu.model} at ${endpoint}: ${current} → ${mode}`);
-      const { stdout } = await execCLI(cli, ["omron", "set-mode", "-endpoint", endpoint, "-target", targetFile, "-execute", mode], cliExecOptions());
+      const { stdout } = await promisify(execFile)(cli, ["omron", "set-mode", "-endpoint", endpoint, "-target", targetFile, "-execute", mode], cliExecOptions());
       const report: CJ1ModeChange = JSON.parse(stdout);
       if (report.before?.status?.mode !== cpuModes[current] || report.after?.status?.mode !== cpuModes[mode] || report.changed !== true) {
         throw new Error("The CLI did not confirm the requested CPU mode. Read CPU Status before trying again.");
@@ -284,40 +344,46 @@ function reportCJ1Error(output: vscode.OutputChannel, error: unknown): void {
   const message = failure?.stderr?.trim() || (error instanceof Error ? error.message : String(error));
   output.show(true);
   output.appendLine(message);
-  void vscode.window.showErrorMessage(message);
+  void showError(message);
+}
+
+async function saveLegacyCJ1BuildInputs(root: vscode.Uri): Promise<void> {
+  await saveProjectInputs(root, ["cj1.json"]);
+  const manifest = await readProjectJSON(root, "cj1.json");
+  if (manifest.sourceFormat === "st-il") {
+    await saveProjectInputs(root, ["program.json", "settings.json"]);
+    const program = await readProjectJSON(root, "program.json");
+    const names: string[] = [];
+    for (const def of program.definitions ?? []) {
+      if (typeof def?.name !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(def.name)) {
+        throw new Error("program.json contains an invalid ST definition name");
+      }
+      names.push(def.name + ".st");
+    }
+    await saveProjectInputs(root, names);
+  } else if (manifest.sourceFormat === undefined) {
+    await saveProjectInputs(root, ["program.cxt", "settings.json"]);
+  }
 }
 
 export function registerCJ1Build(currentEndpoint: () => string | undefined): vscode.Disposable {
-  const output = vscode.window.createOutputChannel("Nautilus CJ1");
+  const output = errorAwareChannel("Nautilus CJ1");
   const command = vscode.commands.registerCommand("nautilus.omron.buildProject", async () => {
     const root = await pickCJ1Folder();
     if (!root) return;
     output.show(true);
     try {
-      await saveProjectInputs(root.uri, ["cj1.json"]);
-      const manifest = await readProjectJSON(root.uri, "cj1.json");
-      if (manifest.sourceFormat === "st-il") {
-        await saveProjectInputs(root.uri, ["program.json", "settings.json"]);
-        const program = await readProjectJSON(root.uri, "program.json");
-        const names: string[] = [];
-        for (const def of program.definitions ?? []) {
-          if (typeof def?.name !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(def.name)) {
-            throw new Error("program.json contains an invalid ST definition name");
-          }
-          names.push(def.name + ".st");
-        }
-        await saveProjectInputs(root.uri, names);
-      } else if (manifest.sourceFormat === undefined) {
-        await saveProjectInputs(root.uri, ["program.cxt", "settings.json"]);
+      if (await isOmronIECProject(root.uri)) {
+        await saveOmronIECInputs(root.uri);
+      } else {
+        await saveLegacyCJ1BuildInputs(root.uri);
       }
-      const {stdout} = await promisify(execFile)(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
+      const {stdout} = await execCLI(cliCommand(), ["omron", "build-project", root.uri.fsPath], cliExecOptions({timeoutMs: 60_000}));
       output.appendLine(stdout.trim());
       const report = JSON.parse(stdout);
       void vscode.window.showInformationMessage(`Built ${report.model}: ${report.output}`);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      output.appendLine(message);
-      void vscode.window.showErrorMessage(message);
+      reportCJ1Error(output, error);
     }
   });
   let changingController = false;
@@ -335,8 +401,11 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
       changingController = false;
     }
   };
-  const download = vscode.commands.registerCommand("nautilus.omron.downloadProject", () => controllerCommand(async () => {
-    const root = await pickCJ1Folder();
+  // Keep the old command ID for keybindings and automation.
+  const download = vscode.commands.registerCommand("nautilus.omron.downloadProject", (projectDir?: vscode.Uri) => controllerCommand(async () => {
+    const root = projectDir instanceof vscode.Uri
+      ? { uri: projectDir, name: path.basename(projectDir.fsPath) }
+      : await pickCJ1Folder();
     if (root) await downloadCJ1Project(root, output);
   }));
   const mode = vscode.commands.registerCommand("nautilus.omron.setMode", () =>
@@ -347,7 +416,7 @@ export function registerCJ1Build(currentEndpoint: () => string | undefined): vsc
     if (!endpoint) return;
     output.show(true);
     try {
-      const {stdout} = await promisify(execFile)(cliCommand(), ["omron", "status", "-diagnostic", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
+      const {stdout} = await execCLI(cliCommand(), ["omron", "status", "-diagnostic", "-transport", "tcp", "-endpoint", endpoint], cliExecOptions());
       const report = JSON.parse(stdout);
       const mode = modeName(report.status.mode) ?? `Unknown mode ${report.status.mode}`;
       const hex = (value: number) => value.toString(16).toUpperCase().padStart(4, "0");

@@ -22,6 +22,7 @@ func omronGraph(args []string) error {
 	flags := flag.NewFlagSet("omron graph", flag.ContinueOnError)
 	resource := flags.String("resource", "Resource[0]", "CXP/CXT resource path")
 	encoding := flags.String("encoding", "auto", "CXT text encoding")
+	project := flags.String("project", "", "CJ1 project directory for the instruction catalog")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -46,14 +47,20 @@ func omronGraph(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *project != "" {
+		if profile, err := omronCommandProfile(*project); err == nil {
+			model.Instructions, _ = editorOmronForms(profile)
+		}
+	}
 	return json.NewEncoder(os.Stdout).Encode(model)
 }
 
 type omronLadderGraph struct {
 	*ld.Model
-	Omron omronWatchModel      `json:"omron"`
-	CXT   map[int]omronCXTRung `json:"cxt,omitempty"`
-	FBs   *omronFBInventory    `json:"omronFBs,omitempty"`
+	Omron        omronWatchModel         `json:"omron"`
+	CXT          map[int]omronCXTRung    `json:"cxt,omitempty"`
+	FBs          *omronFBInventory       `json:"omronFBs,omitempty"`
+	Instructions []codec.InstructionForm `json:"omronInstructions,omitempty"`
 }
 
 func omronLadderModel(doc *cxp.Document, resource string) (*omronLadderGraph, error) {
@@ -75,15 +82,25 @@ func omronLadderModel(doc *cxp.Document, resource string) (*omronLadderGraph, er
 		}
 		scope := fmt.Sprintf("TK%d", task.Number-256)
 		watch.readSymbols(doc, task.Path, scope)
+		endRow := -1
 		for _, section := range program.Sections {
 			heading := fmt.Sprintf("TK%d · %s · %s", task.Number-256, task.Name, section.Name)
 			model.Comments = append(model.Comments, ld.Comment{Line: section.Line, EndLine: section.Line, Text: heading})
 			for i, source := range section.Rungs {
+				if len(source.Instructions) != 0 || len(source.Graphic) != 0 {
+					endRow = -1
+				}
 				name := fmt.Sprintf("TK%d · %s · R%d", task.Number-256, section.Name, i)
 				rows, err := omronLadderRung(doc, program.Path, source)
 				if err != nil {
 					if editable {
-						model.CXT[source.Line] = omronRungEditor(source, nil)
+						entry := omronRungEditor(source, nil)
+						model.CXT[source.Line] = entry
+						if entry.Mnemonics != nil {
+							model.Rungs = append(model.Rungs, ld.Rung{Name: name, Scope: scope, Line: source.Line, EndLine: source.Line,
+								Elements: []ld.Element{{Kind: "fn", Fn: "IL", Text: strings.Join(*entry.Mnemonics, " · ")}}})
+							continue
+						}
 					}
 					lines := []string{name + " — diagram unavailable: " + err.Error()}
 					if source.Comment != "" {
@@ -115,7 +132,13 @@ func omronLadderModel(doc *cxp.Document, resource string) (*omronLadderGraph, er
 					model.CXT[rows[0].Line] = entry
 				}
 				model.Rungs = append(model.Rungs, rows...)
+				if omronRungHasEnd(source.Instructions) {
+					endRow = len(model.Rungs) - 1
+				}
 			}
+		}
+		if endRow >= 0 {
+			model.Rungs[endRow].Terminal = true
 		}
 	}
 	return model, nil
@@ -240,17 +263,26 @@ func omronLadderRung(doc *cxp.Document, program string, source cxp.Rung) ([]ld.R
 			}
 			*top() = append(*top(), ld.Element{Kind: "fn", Fn: mnemonic, Text: sourceInstruction.Text})
 			afterOutput = false
-		case "TIM", "TIMH", "TIMH(015)", "MOV", "MOV(021)":
+		case "TIM", "TIMX", "TIMX(550)", "TIMH", "TIMH(015)", "TIMHX", "TIMHX(551)", "MOV", "MOV(021)", "CMP", "CMP(020)":
 			if len(stack) != 1 || len(words) != 3 {
 				return fail()
 			}
 			element := ld.Element{Kind: "fn", Fn: mnemonic, Text: sourceInstruction.Text}
 			if strings.HasPrefix(mnemonic, "TIM") {
-				element.Ref = "T" + words[1]
+				element.Ref = "T" + strings.TrimPrefix(strings.ToUpper(words[1]), "T")
 			}
 			*top() = append(*top(), element)
 			afterOutput = true
-		case "END", "END(001)":
+		case "CNT", "CNTX", "CNTX(546)":
+			if len(stack) != 2 || len(words) != 3 {
+				return fail()
+			}
+			count := append(stack[0], ld.Element{Kind: "fn", Fn: "Count", Text: "Count"})
+			reset := append(stack[1], ld.Element{Kind: "fn", Fn: "Reset", Text: "Reset"})
+			stack = [][]ld.Element{{{Kind: "branch", Legs: [][]ld.Element{count, reset}},
+				{Kind: "fn", Fn: mnemonic, Ref: "C" + strings.TrimPrefix(strings.ToUpper(words[1]), "C"), Text: sourceInstruction.Text}}}
+			afterOutput = true
+		case "END", "END(001)", "END(1)":
 			if len(words) != 1 || i != len(source.Instructions)-1 || (i > 0 && (!afterOutput || len(stack) != 1)) {
 				return fail()
 			}
@@ -285,10 +317,18 @@ type omronCXTRung struct {
 	Editable  bool         `json:"editable"`
 	Deletable bool         `json:"deletable"`
 	FB        *omronFBEdit `json:"fb,omitempty"`
+	Mnemonics *[]string    `json:"mnemonics,omitempty"`
 }
 
 func omronRungEditor(source cxp.Rung, rows []ld.Rung) omronCXTRung {
 	result := omronCXTRung{Path: source.Path, Deletable: !omronRungContainsEnd(source.Instructions)}
+	if len(source.Graphic) == 0 {
+		lines := make([]string, 0, len(source.Instructions))
+		for _, instruction := range source.Instructions {
+			lines = append(lines, instruction.Text)
+		}
+		result.Mnemonics = &lines
+	}
 	if len(rows) != 0 && omronRungHasEnd(source.Instructions) {
 		rows = rows[:len(rows)-1]
 	}
@@ -374,7 +414,7 @@ func omronRungMnemonics(rung ld.Rung) (string, error) {
 type omronLadderEditRequest struct {
 	Source     string       `json:"source"`
 	Path       string       `json:"path"`
-	Text       string       `json:"-"`
+	Text       string       `json:"text"`
 	Op         *ld.EditOp   `json:"op"`
 	FB         *omronFBEdit `json:"fb,omitempty"`
 	ProjectDir string       `json:"projectDir,omitempty"`
@@ -444,7 +484,8 @@ func omronLadderTextEdit(request omronLadderEditRequest) (ld.TextEdit, error) {
 	if len(source.Graphic) != 0 {
 		return edit, errors.New("select a textual ladder rung")
 	}
-	if request.Op != nil {
+	native := request.Op != nil && request.Op.Type == "replaceMnemonics"
+	if request.Op != nil && !native {
 		op := *request.Op
 		rows, err := omronLadderRung(doc, programPath, *source)
 		if err != nil {
@@ -506,8 +547,10 @@ func omronLadderTextEdit(request omronLadderEditRequest) (ld.TextEdit, error) {
 	if omronRungHasEnd(source.Instructions) != omronRungHasEnd(updated.Instructions) {
 		return edit, errors.New("keep the task's END instruction in its original rung")
 	}
-	if _, err = omronLadderRung(doc, programPath, updated); err != nil {
-		return edit, fmt.Errorf("cannot draw edited rung: %w", err)
+	if !native {
+		if _, err := omronLadderRung(doc, programPath, updated); err != nil {
+			return edit, fmt.Errorf("cannot draw edited rung: %w", err)
+		}
 	}
 
 	var field cxp.Field
@@ -541,6 +584,19 @@ func omronLadderTextEdit(request omronLadderEditRequest) (ld.TextEdit, error) {
 	}
 
 	replacement = strings.ReplaceAll(replacement, "\n", eol)
+	if native {
+		profile, err := omronCommandProfile(request.ProjectDir)
+		if err != nil {
+			return edit, err
+		}
+		candidate, err := cxp.ReadEncoding([]byte(omronSourceWithEdit(lines, line, end, replacement)), "utf-8")
+		if err != nil {
+			return edit, err
+		}
+		if _, err := compiler.CompileCXPMixedProgramBody(profile, candidate, programPath, false); err != nil {
+			return edit, err
+		}
+	}
 	return omronCheckedSourceEdit(lines, line, end, replacement, programPath)
 }
 
@@ -653,7 +709,7 @@ func omronRungHasEnd(instructions []cxp.Instruction) bool {
 		return false
 	}
 	last := strings.ToUpper(instructions[len(instructions)-1].Text)
-	return last == "END" || last == "END(001)"
+	return last == "END" || last == "END(001)" || last == "END(1)"
 }
 
 func omronRungContainsEnd(instructions []cxp.Instruction) bool {

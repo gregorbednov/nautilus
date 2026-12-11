@@ -131,6 +131,10 @@ func CompileCXPFBDefinitionBody(profile codec.Profile, doc *cxp.Document, path s
 			return nil, fmt.Errorf("%w: %s line %d: In Out BOOL body requires CJ1H-H CPU65, explicit unit version 4.0 and BCD", ErrFBAllocation, path, v.Line)
 		}
 	}
+	return compileScalarFBBody(profile, source)
+}
+
+func compileScalarFBBody(profile codec.Profile, source *cxp.FBDefinitionSource) (*FBDefinitionBody, error) {
 	allocation, err := PlanOfflineFBAllocation(source.Variables)
 	if err != nil {
 		return nil, err
@@ -165,5 +169,5 @@ func CompileCXPFBDefinitionBody(profile codec.Profile, doc *cxp.Document, path s
 			body.Words = append(body.Words, words...)
 		}
 	}
-	return &FBDefinitionBody{Definition: path, Allocation: allocation, Body: body}, nil
+	return &FBDefinitionBody{Definition: source.Path, Allocation: allocation, Body: body}, nil
 }

@@ -1,0 +1,58 @@
+# Run the informational macOS E2E nightly on main. Track failures and
+# three consecutive nights without a test start in separate rolling issues.
+# By hand: Actions → macos-e2e-nightly → Run workflow.
+name: macos-e2e-nightly
+on:
+  schedule:
+    - cron: '23 6 * * *' # daily, 06:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-e2e-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  e2e:
+    name: VS Code extension — CLI discovery e2e (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run: {working-directory: tools/vscode-iec, shell: bash}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.25'}
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - uses: actions/cache@v4
+        with:
+          path: tools/vscode-iec/.vscode-test/vscode-*
+          key: vscode-download-${{ runner.os }}-${{ hashFiles('tools/vscode-iec/package-lock.json') }}
+      - run: npm ci
+      - name: Build the diagram exporter
+        run: npm --prefix webview-ui ci && npm --prefix webview-ui run build:export
+      - run: npm run compile && node --test out/cliResolve.test.js out/cliInstall.test.js
+      - name: Run macOS CLI-discovery E2E
+        timeout-minutes: 12
+        run: npm run test:e2e
+  issue:
+    name: Rolling issue
+    needs: e2e
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/macos-e2e-issue.sh

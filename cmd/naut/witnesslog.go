@@ -98,7 +98,7 @@ func (wl *witnessLogs) open(cluster string) (*witnessLog, int, error) {
 	base := filepath.Join(wl.dir, cluster+".oplog")
 	file, mark := base+".jsonl", base+".mark"
 	self := "witness"
-	n, err := oplog.New(oplog.Options{
+	lo := oplog.Options{
 		// Symbolic: the witness never calls a peer, and three of them keep
 		// it from ever being standalone (which would sequence alone).
 		Self: self, Peers: []string{"a", "b", self},
@@ -111,10 +111,19 @@ func (wl *witnessLogs) open(cluster string) (*witnessLog, int, error) {
 		Sender: func(r *http.Request, name, _ string) bool {
 			return node.SenderOK(r, cluster, name, "log_sender_unbound")
 		},
+		// The witness never leads, so never sequences a proposal; were one
+		// to reach it, it takes none (auth batch, #1568).
+		Proposer: func(*http.Request, string) bool { return false },
 		// No runtime applies the witness's copy: a newer log history
 		// supersedes it in place (#1029 3c-3c-2a).
 		ResetInPlace: !mutNaut("witness_supersede_waits"),
-	})
+		// Compaction (#1455): the witness never leads, so it decides
+		// nothing; its rules version says it can take a compacted log and
+		// its installs, which the leader's gate waits for.
+		CompactRules: logCompactRules("witness_compaction_off"),
+	}
+	testLogOptions("witness", &lo)
+	n, err := oplog.New(lo)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("the cluster's operator-intent log: %w", err)
 	}

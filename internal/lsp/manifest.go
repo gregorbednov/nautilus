@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +62,9 @@ type manifestEntry struct {
 	// programs are checked against the Logix writer's rules as they are
 	// typed, the same rules `naut check` runs for such a project.
 	logix bool
+	// logixQuiet: the Logix warning rules check: disable: switches off.
+	logixQuiet map[string]bool
+	omron      bool
 	// structure is the manifest's check: settings for the diagram
 	// structure warnings (lang/lint), the ones naut check uses.
 	structure *lint.Config // nil: the defaults (no good read yet)
@@ -141,6 +145,18 @@ func findManifest(path string) (string, bool) {
 // graph` hands the manifest's tags to the ladder editor, so a retag to a
 // tag the file doesn't declare can offer the declaration.
 func ProjectTags(path string) []ProjectTag { return projectTags(path) }
+
+// OmronProject returns the manifest directory for an Omron IEC source.
+func OmronProject(file string) string {
+	if file == "" {
+		return ""
+	}
+	mpath, ok := findManifest(file)
+	if ok && manifestAt(mpath).omron {
+		return filepath.Dir(mpath)
+	}
+	return ""
+}
 
 // projectTags returns the tags declared by the manifest governing path, or
 // nil when there is no manifest (a bare .st file outside a project, which
@@ -225,8 +241,16 @@ func manifestDiagnostics(mpath string, e *manifestEntry, decls map[string]tagDec
 		out[uri] = append(out[uri], Diagnostic{Range: r, Severity: SeverityError, Source: "nautilus", Message: msg})
 	}
 	if e.readErr != nil {
-		file, r := readErrPlace(mpath, files, e.readErr)
-		add(file, r, e.readErr.Error())
+		// Several problems at once (a wiring's, joined): each on its own
+		// line, not all of them on the first one's.
+		errs := []error{e.readErr}
+		if j, ok := e.readErr.(interface{ Unwrap() []error }); ok && len(j.Unwrap()) > 1 {
+			errs = j.Unwrap()
+		}
+		for _, err := range errs {
+			file, r := readErrPlace(mpath, files, err)
+			add(file, r, err.Error())
+		}
 	}
 	for _, b := range e.badTags {
 		file, r := mpath, fileLineRange(mpath, 1)
@@ -240,16 +264,19 @@ func manifestDiagnostics(mpath string, e *manifestEntry, decls map[string]tagDec
 
 var yamlLineRe = regexp.MustCompile(`\bline (\d+)\b`)
 
+// fileLineRe is the line a "<file>:<line>: msg" error names after its file.
+var fileLineRe = regexp.MustCompile(`^(\d+): `)
+
 // readErrPlace places an error reading the manifest: on the file it names
 // (the manifest, or one of its tag-files, by project-relative path) at the
 // line a YAML error gives, else on the manifest's first line.
 func readErrPlace(mpath string, files []string, err error) (string, Range) {
 	msg := err.Error()
-	file := ""
+	file, prefix := "", ""
 	for _, f := range append([]string{mpath}, files...) {
 		rel, rerr := filepath.Rel(filepath.Dir(mpath), f)
 		if rerr == nil && strings.HasPrefix(msg, filepath.ToSlash(rel)+":") {
-			file = f
+			file, prefix = f, filepath.ToSlash(rel)+":"
 			break
 		}
 	}
@@ -257,6 +284,12 @@ func readErrPlace(mpath string, files []string, err error) (string, Range) {
 		return mpath, fileLineRange(mpath, 1)
 	}
 	line := 1
+	// "nautilus.yaml:13: ...": a wiring problem names its line so (#1458).
+	if m := fileLineRe.FindStringSubmatch(strings.TrimPrefix(msg, prefix)); m != nil {
+		if n, cerr := strconv.Atoi(m[1]); cerr == nil && n >= 1 {
+			return file, fileLineRange(file, n)
+		}
+	}
 	if m := yamlLineRe.FindStringSubmatch(msg); m != nil {
 		if n, cerr := strconv.Atoi(m[1]); cerr == nil && n >= 1 {
 			line = n
@@ -421,6 +454,14 @@ func logixTarget(path string) bool {
 	return e != nil && e.logix
 }
 
+// logixQuiet is the Logix warning rules path's project switches off.
+func logixQuiet(path string) map[string]bool {
+	if e := manifestFor(path); e != nil {
+		return e.logixQuiet
+	}
+	return nil
+}
+
 func manifestFor(path string) *manifestEntry {
 	mpath, ok := findManifest(path)
 	if !ok {
@@ -465,7 +506,10 @@ func manifestAt(mpath string) *manifestEntry {
 	delete(manifests.failed, mpath)
 	structure, _ := m.Check.Structure() // ReadManifest refused a bad one
 	e := &manifestEntry{mod: modOf(mpath, files), files: files, tags: tags, defs: defs, badTags: bad,
-		logix: m.Target != nil && m.Target.Logix != nil, structure: &structure}
+		logix:      m.Target != nil && m.Target.Logix != nil,
+		omron:      goruntime.GOOS != "js" && m.Target != nil && m.Target.Omron != nil && strings.EqualFold(m.Dialect, "omron"),
+		logixQuiet: m.Check.TargetDisabled("logix"),
+		structure:  &structure}
 	e.unread = unreadOf(decls, defs)
 	e.diags = manifestDiagnostics(mpath, e, decls, files)
 	manifests.entries[mpath] = e
@@ -533,6 +577,7 @@ func readTags(mpath string) ([]ProjectTag, []runtime.TagDef, []badTag, []string,
 		}
 		defs, _ = project.TagDefs(&project.Manifest{Tags: good, Tasks: m.Tasks})
 	}
+	defs = project.WithSubstituteCompanions(m, defs)
 	files := make([]string, 0, len(m.TagFiles))
 	for _, f := range m.TagFiles {
 		files = append(files, filepath.Join(dir, filepath.FromSlash(f)))

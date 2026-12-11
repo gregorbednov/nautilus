@@ -195,9 +195,15 @@ type Parameter struct {
 	DataType    string
 	Dimension   int
 	Usage       string // "Input" | "Output" | "InOut"
+	TagType     string // "Base" | "Alias" (an alias of a local tag)
 	Required    bool
 	Visible     bool
 	Description string
+	// Default is the parameter's <DefaultData Format="Decorated"> as
+	// parseDecorated gives it (nil when the export carries none). A new
+	// instance starts at it, so an instance whose stored value differs
+	// from it has configuration worth carrying.
+	Default any
 }
 
 // Tag is one <Tag>, controller- or program-scoped.
@@ -262,6 +268,9 @@ type Routine struct {
 	Rungs       []Rung
 	Text        string
 	Raw         []byte
+	// TestEditsRaw is the body's pending test edits (OnlineEditType
+	// "TestEdits"), nil when there are none. Raw stays the original.
+	TestEditsRaw []byte
 	// Owner is the program or AOI the routine belongs to.
 	Owner string
 	Line  int // 1-based line of <Routine> in the source
@@ -550,16 +559,25 @@ func parseAOI(dec *xml.Decoder, se xml.StartElement, lines *lineIndex) (*AddOnIn
 					DataType:  attr(se, "DataType"),
 					Dimension: atoi(attr(se, "Dimension")),
 					Usage:     attr(se, "Usage"),
+					TagType:   attr(se, "TagType"),
 					Required:  attr(se, "Required") == "true",
 					Visible:   attr(se, "Visible") == "true",
 				}
 				err := walk(dec, func(se xml.StartElement) error {
-					if se.Name.Local != "Description" {
-						return skip(dec)
+					switch se.Name.Local {
+					case "Description":
+						txt, err := text(dec, se)
+						p.Description = txt
+						return err
+					case "DefaultData":
+						if attr(se, "Format") != "Decorated" {
+							return skip(dec)
+						}
+						v, err := parseDecorated(dec)
+						p.Default = v
+						return err
 					}
-					txt, err := text(dec, se)
-					p.Description = txt
-					return err
+					return skip(dec)
 				})
 				aoi.Parameters = append(aoi.Parameters, p)
 				return err
@@ -725,7 +743,7 @@ func parseRoutines(dec *xml.Decoder, owner string, lines *lineIndex) ([]*Routine
 					if se.Name.Local != "Line" {
 						return skip(dec)
 					}
-					txt, err := text(dec, se)
+					txt, err := lineText(dec, se)
 					b.WriteString(txt)
 					b.WriteString("\n")
 					return err
@@ -736,8 +754,20 @@ func parseRoutines(dec *xml.Decoder, owner string, lines *lineIndex) ([]*Routine
 				// FBD and SFC bodies are kept verbatim rather than
 				// dropped: modelling them is future work, losing them
 				// silently would not be.
+				//
+				// A routine with pending test edits carries its body twice,
+				// OnlineEditType "Original" and "TestEdits". The controller
+				// runs the original unless edits are being tested, so Raw is
+				// the original and the test edits wait in TestEditsRaw.
 				raw, err := rawElement(dec, se)
-				r.Raw = raw
+				if attr(se, "OnlineEditType") == "TestEdits" {
+					r.TestEditsRaw = raw
+					if r.Raw == nil {
+						r.Raw = raw // until (unless) an original follows
+					}
+				} else {
+					r.Raw = raw
+				}
 				return err
 			}
 		})
@@ -881,13 +911,15 @@ func decodeASCII(s string) string {
 			b.WriteByte('\r')
 		case 'T', 't':
 			b.WriteByte('\t')
-		case 'L', 'l':
+		case 'L', 'l': // line feed, as st.UnquoteString reads it
+			b.WriteByte('\n')
+		case 'P', 'p': // page: form feed
 			b.WriteByte('\f')
-		case 'P', 'p':
-			b.WriteByte('\v')
 		default:
 			if i+1 < len(s) {
 				if n, err := strconv.ParseUint(s[i:i+2], 16, 8); err == nil {
+					// A Logix STRING is SINTs: $hh is the byte hh, as a
+					// live read of the tag gives it (eip/logix decode).
 					b.WriteByte(byte(n))
 					i++
 					continue
@@ -1003,6 +1035,34 @@ func skip(dec *xml.Decoder) error {
 		}
 	}
 	return nil
+}
+
+// lineText is text for one <Line> of ST: the export puts the CDATA on a
+// line of its own, so the newlines around it are formatting, but the
+// spaces at its start are the author's indentation and are kept.
+func lineText(dec *xml.Decoder, se xml.StartElement) (string, error) {
+	var b strings.Builder
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return "", io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return "", err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+		case xml.EndElement:
+			depth--
+		case xml.CharData:
+			if depth == 1 {
+				b.Write(t)
+			}
+		}
+	}
+	return strings.TrimRight(strings.TrimLeft(b.String(), "\r\n"), " \t\r\n"), nil
 }
 
 // text consumes the element currently open and returns its character data,

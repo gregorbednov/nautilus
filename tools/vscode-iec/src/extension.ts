@@ -11,7 +11,11 @@
 //      CodeMirror inline-values idea, ported to VS Code.
 
 import * as vscode from "vscode";
+import { errorAwareChannel, errorRing, showError } from "./errorPopup";
+import { registerProblemReport } from "./problemReport";
 import {
+  CloseAction,
+  ErrorHandler,
   LanguageClient,
   LanguageClientOptions,
   ServerOptions,
@@ -20,9 +24,11 @@ import { FbMonitorLenses, LiveValues } from "./liveValues";
 import { LiveValuesView } from "./liveValuesView";
 import { fireTransition, setActiveStep } from "./sfcCommands";
 import { OnlineEdit } from "./onlineEdit";
+import { downloadProgramToController } from "./programDownload";
 import { LogixDeploy } from "./logixDeploy";
 import { broadcastSyncState, FbdEditorProvider, FbdPreview } from "./fbdPreview";
-import { ldGraph, LdEditorProvider, LdPreview } from "./ldPreview";
+import { LdEditorProvider, LdPreview } from "./ldPreview";
+import { registerLogixView } from "./logixView";
 import { SfcEditorProvider, SfcPreview } from "./sfcPreview";
 import { registerDiagramExport } from "./diagramExport";
 import { registerDiagramCommands } from "./diagramCommands";
@@ -35,8 +41,9 @@ import { registerComponentPreview } from "./componentPreview";
 import { registerPagePreview } from "./pagePreview";
 import { registerCopyKitComponentCommand } from "./copyKitComponent";
 import { registerNewProjectCommand } from "./newProject";
-import { endpointError, registerCJ1Build } from "./omronBuild";
-import { omronSourceKey, type OmronWatchModel } from "./omronWatch";
+import { registerOmronCatalog } from "./omronCatalog";
+import { registerCJ1Build } from "./omronBuild";
+import { connectOmronController } from "./omronConnect";
 import { AcceptanceTests } from "./acceptanceTests";
 import {
   addCliToPathCommand,
@@ -102,40 +109,6 @@ function wireTestState(context: vscode.ExtensionContext): void {
   );
 }
 
-async function connectOmronController(values: LiveValues): Promise<void> {
-  if (!vscode.workspace.isTrusted) {
-    void notifyWarning("Omron monitoring requires a trusted workspace.");
-    return;
-  }
-  const [source] = await vscode.window.showOpenDialog({
-    title: "Choose the saved Omron CXT for Live Values",
-    defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri,
-    filters: { "Omron ladder projects": ["cxt", "CXT"] },
-  }) ?? [];
-  if (!source) return;
-  try {
-    const bytes = await vscode.workspace.fs.readFile(source);
-    const { model, error } = await ldGraph(bytes, source.path);
-    const omron = (model as { omron?: OmronWatchModel } | undefined)?.omron;
-    if (error || !omron?.bindings.length || !omron.rows?.length || omron.error) {
-      throw new Error(error ?? omron?.error ?? "The selected project has no readable Omron bindings.");
-    }
-    const endpoint = (await vscode.window.showInputBox({
-      title: "Omron CJ1 Live Values",
-      prompt: "Read-only FINS/TCP IP address and port",
-      placeHolder: "192.0.2.10:9600",
-      value: values.omronEndpoint,
-      validateInput: endpointError,
-    }))?.trim();
-    if (!endpoint || endpointError(endpoint)) return;
-    values.followOmron(endpoint, omron, omronSourceKey(source, bytes));
-    if (!values.snapshot().enabled) values.toggle();
-    await vscode.commands.executeCommand("nautilusLiveValues.focus");
-  } catch (error) {
-    void notifyWarning(error instanceof Error ? error.message : String(error));
-  }
-}
-
 let client: LanguageClient | undefined;
 // One channel for the whole session: a LanguageClient makes its own when none
 // is given, and stop() does not dispose it, so each restart leaked one (#137).
@@ -146,6 +119,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Before anything resolves the CLI: the managed install's directory is
   // part of the search.
   initCli(context);
+  // First, so an error popup from anything below can offer "Report…".
+  if (!IS_WEB) registerProblemReport(context);
   // Where the origins the user lets their token go to are remembered.
   initApiAuth(context);
   // Real-machine features (a test harness writing files, installing the
@@ -201,11 +176,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Rockwell L5X exports render through the same ladder editor.
   context.subscriptions.push(ldEditor.register(LdEditorProvider.l5xViewType));
   context.subscriptions.push(ldEditor.register(LdEditorProvider.omronViewType));
+  // The Logix tree and per-routine panels for an L5X (needs the CLI).
+  if (!IS_WEB) registerLogixView(context, live);
   context.subscriptions.push(new SfcEditorProvider(context, live).register());
   // Title-bar hops between the text and the diagram editor.
   context.subscriptions.push(registerDiagramCommands());
   registerHmiAndProjectTools(context);
-  if (!IS_WEB) context.subscriptions.push(registerCJ1Build(() => live?.omronEndpoint));
+  if (!IS_WEB) context.subscriptions.push(registerOmronCatalog(),
+    registerCJ1Build(() => live?.omronEndpoint));
 
   // Getting Started walkthrough: its own command (also reachable from the
   // Command Palette any time, not just on a fresh install), and the
@@ -355,11 +333,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("nautilus.forces.show", () => live?.showForces()),
     vscode.commands.registerCommand("nautilus.sfc.setStep", (arg?: string) => live && setActiveStep(live, arg)),
     vscode.commands.registerCommand("nautilus.sfc.fireTransition", (arg?: string) => live && fireTransition(live, arg)),
-    vscode.commands.registerCommand("nautilus.program.download", () => online.download()),
+    vscode.commands.registerCommand("nautilus.program.download", (arg?: unknown) =>
+      IS_WEB ? online.download() : downloadProgramToController(target => online.download(target), arg)),
     vscode.commands.registerCommand("nautilus.program.diff", () => online.diff()),
     vscode.commands.registerCommand("nautilus.program.rollback", () => online.rollback()),
     vscode.commands.registerCommand("nautilus.program.pull", () => online.pull()),
-    vscode.commands.registerCommand("nautilus.logix.onlineEdit", () => logix?.onlineEdit()),
+    vscode.commands.registerCommand("nautilus.logix.onlineEdit", (target?: unknown) =>
+      logix?.onlineEdit(target instanceof vscode.Uri ? target : undefined)),
     vscode.commands.registerCommand("nautilus.logix.download", () => logix?.download()),
     vscode.commands.registerCommand("nautilus.installCli", () => installCliCommand()),
     vscode.commands.registerCommand("nautilus.showCliInfo", () => showCliInfo()),
@@ -456,9 +436,23 @@ async function startLanguageClient(context: vscode.ExtensionContext): Promise<vo
     command: cliPath,
     args: ["lsp"],
   };
-  outputChannel ??= vscode.window.createOutputChannel("nautilus Structured Text");
+  outputChannel ??= errorAwareChannel("nautilus Structured Text");
+  // vscode-languageclient's own restart policy, except that its "crashed,
+  // will not be restarted" popup comes through showError, with Report.
+  let restartPolicy: ErrorHandler | undefined;
+  const errorHandler: ErrorHandler = {
+    error: (error, message, count) => restartPolicy!.error(error, message, count),
+    closed: async () => {
+      const r = await restartPolicy!.closed();
+      errorRing.channelLine("nautilus Structured Text", "the language server (naut lsp) crashed");
+      if (r.action !== CloseAction.DoNotRestart || r.handled) return r;
+      void showError(r.message ?? "nautilus: the language server (naut lsp) crashed and was not restarted.");
+      return { ...r, handled: true };
+    },
+  };
   const clientOptions: LanguageClientOptions = {
     outputChannel,
+    errorHandler,
     documentSelector: [
       { language: "iec-st" },
       { language: "iec-fbd" },
@@ -486,6 +480,7 @@ async function startLanguageClient(context: vscode.ExtensionContext): Promise<vo
     serverOptions,
     clientOptions
   );
+  restartPolicy = client.createDefaultErrorHandler();
 
   try {
     await client.start();

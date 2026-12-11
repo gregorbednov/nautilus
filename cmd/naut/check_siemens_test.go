@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -56,8 +57,8 @@ func TestCheckPassesAGoodSiemensStation(t *testing.T) {
 
 var goodSiemensManifest = strings.NewReplacer("AGENT", "http://127.0.0.1:8190", "NAME", "plc-1").Replace(siemensCheckManifest)
 
-// A construct the SCL writer refuses (an array, on line 2).
-const siemensRefusedProgram = "PROGRAM main\nVAR k : ARRAY[1..2] OF REAL; END_VAR\nVAR x : REAL; END_VAR\nx := Level * k[1];\nEND_PROGRAM\n"
+// A construct the SCL writer refuses (an array of timers, on line 2).
+const siemensRefusedProgram = "PROGRAM main\nVAR k : ARRAY[1..2] OF TON; END_VAR\nVAR x : REAL; END_VAR\nx := Level;\nEND_PROGRAM\n"
 
 // TestCheckSiemensTargetRunsTheWritersRules: a project with a
 // target.siemens section is checked against the writer without a flag,
@@ -67,7 +68,7 @@ func TestCheckSiemensTargetRunsTheWritersRules(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit %d, want 1:\n%s", code, out)
 	}
-	if !strings.Contains(out, "main.st:2:1: siemens target: k: the Siemens writer doesn't translate arrays yet (#1299) [siemens/type]") {
+	if !strings.Contains(out, "main.st:2:1: siemens target: k: the Siemens writer doesn't translate an array of function block instances yet (#1305) [siemens/type]") {
 		t.Fatalf("no writer diagnostic at main.st:2:\n%s", out)
 	}
 }
@@ -182,7 +183,7 @@ tags:
 		"Label":  {Name: "Label", Type: "STRING", Init: "'a$$N$'b'"},
 	}
 	for name, w := range want {
-		if got[name] != w {
+		if !reflect.DeepEqual(got[name], w) {
 			t.Errorf("%s = %+v, want %+v", name, got[name], w)
 		}
 	}
@@ -242,7 +243,7 @@ func TestSiemensWriterInputTypesUntypedTagsAsTheLogicBindsThem(t *testing.T) {
 		"Level": {Name: "Level", Type: "REAL"},
 		"Free":  {Name: "Free", Type: "REAL", Init: "0.0"},
 	} {
-		if got[name] != w {
+		if !reflect.DeepEqual(got[name], w) {
 			t.Errorf("%s = %+v, want %+v", name, got[name], w)
 		}
 	}
@@ -419,5 +420,69 @@ func TestCheckSiemensTargetSummarizesConversions(t *testing.T) {
 	}
 	if strings.Contains(out, "main.st:5:1") {
 		t.Errorf("the constant 2.5 warned:\n%s", out)
+	}
+}
+
+// TestCheckSiemensTargetSummarizesTimeStores (#1304): TIME stores the CPU
+// saturates at its 32-bit range are one summary line per program, worded
+// for what differs (nautilus keeps counting), not as REAL conversions.
+func TestCheckSiemensTargetSummarizesTimeStores(t *testing.T) {
+	prog := "PROGRAM main\nVAR a, b : TIME; n : INT; END_VAR\na := a + b;\nb := TO_TIME(n + 1);\na := b;\nEND_PROGRAM\n"
+	files := map[string]string{"nautilus.yaml": goodSiemensManifest, "main.st": prog}
+	out, code := checkIn(t, files)
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	want := "main.st: warning: siemens target: 2 TIME or LTIME stores can differ on Siemens if the value passes the CPU's range (TIME: 32-bit milliseconds, about 24.8 days either way) (nautilus keeps counting; the CPU holds it at the end of its range): see the Siemens target guide; -v lists them [siemens/time-range]"
+	if !strings.Contains(out, want) || strings.Contains(out, "REAL → integer") {
+		t.Errorf("want %q (and no REAL conversion line) in\n%s", want, out)
+	}
+}
+
+// TestCheckSiemensTargetDisable (#1815 review R1): check: disable:
+// switches a Siemens warning off; naming a Siemens error, which nothing
+// switches off, is itself an error.
+func TestCheckSiemensTargetDisable(t *testing.T) {
+	prog := "PROGRAM main\nVAR a, b : TIME; END_VAR\na := a + b;\nEND_PROGRAM\n"
+	out, code := checkIn(t, map[string]string{"nautilus.yaml": goodSiemensManifest + "check:\n  disable: [siemens/time-range]\n", "main.st": prog})
+	if code != 0 || strings.Contains(out, "siemens/time-range") {
+		t.Errorf("disabled: exit %d, still warned:\n%s", code, out)
+	}
+	out, code = checkIn(t, map[string]string{"nautilus.yaml": goodSiemensManifest + "check:\n  disable: [siemens/time]\n", "main.st": prog})
+	if code == 0 || !strings.Contains(out, "check.disable: siemens/time is not a Siemens target warning") || !strings.Contains(out, "[siemens/time-range]") {
+		t.Errorf("an error disabled: exit %d:\n%s", code, out)
+	}
+}
+
+// TestCheckSiemensTargetSummarizesStringGrowth: string results that may
+// pass TIA's 254 bytes are one summary line per program too (#1303), and
+// a STRING_TO_ number of bad text keeps its own line.
+func TestCheckSiemensTargetSummarizesStringGrowth(t *testing.T) {
+	prog := "PROGRAM main\nVAR s, t : STRING; i : INT; END_VAR\ns := CONCAT(s, t);\nt := INSERT(t, s, 2);\ns := CONCAT('a', 'b');\ni := STRING_TO_INT(s);\nEND_PROGRAM\n"
+	files := map[string]string{"nautilus.yaml": goodSiemensManifest, "main.st": prog}
+	out, code := checkIn(t, files)
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	for _, want := range []string{
+		"main.st: warning: siemens target: 2 string results can differ on Siemens if they grow past 254 bytes (TIA keeps the first 254 bytes; nautilus keeps them all): see the Siemens target guide; -v lists them [siemens/string-length]",
+		"main.st:6:1: warning: siemens target: STRING_TO_INT can differ if the text is not a plain decimal number in INT's range: nautilus stops the program (the scan faults); the PLC silently uses 0 or a partial number ('4x' reads as 4) and carries on [siemens/string-parse]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	dir := writeProject(t, files)
+	out, code = capture(t, func() int { return runCheck([]string{"-v", dir}) })
+	if code != 0 {
+		t.Fatalf("-v exit %d:\n%s", code, out)
+	}
+	for _, want := range []string{"main.st:3:1: warning: siemens target: CONCAT here can differ", "main.st:4:1: warning: siemens target: INSERT here can differ"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("-v: missing %q in\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "main.st:5:1") {
+		t.Errorf("CONCAT of two short literals warned:\n%s", out)
 	}
 }

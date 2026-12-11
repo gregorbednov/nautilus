@@ -17,7 +17,8 @@ you would rather none of it did.
 ## JavaScript errors, to a server we run
 
 When a page or the [playground](/playground/) throws an uncaught JavaScript
-error, your browser sends a short report to our own error-monitoring server
+error, or the playground's engine fails to start or stops, your browser sends
+a short report to our own error-monitoring server
 at `errors.joyautomation.com` (GlitchTip), so we hear about breakage before
 you have to tell us. No third party receives it.
 
@@ -29,7 +30,13 @@ you have to tell us. No third party receives it.
 - the address of the page **without** its query string or `#` fragment, so the
   path only (a saved playground project's id is replaced too);
 - your browser and operating system name and version;
-- the site's build, and whether the error came from the docs or the playground.
+- the site's build, and whether the error came from the docs or the playground;
+- for the playground's engine, which of three things happened: it failed to
+  start, it stopped, or its screen builder failed. When it stopped, the report
+  keeps the cause only when Go's runtime wrote it (an index out of range, say),
+  never a message that could name something in your project. A link that names
+  no project, or one that cannot be loaded, is never reported: what you typed
+  stays yours.
 
 **A report never contains:**
 
@@ -53,3 +60,11 @@ in the repository, with tests that fail if a report ever carries more.
 The playground itself runs entirely in your browser. Nothing you build in it
 leaves the browser unless you press Share, which saves the project on this site
 so a link can open it.
+
+## The `naut` command line
+
+`naut` and the controllers it builds send no telemetry and no error reports
+of their own. `naut report` makes a
+problem report on your machine, with your project's names replaced, and
+sends nothing: you read it, then send it yourself, as a GitHub issue or by
+e-mail. See [Report a problem](/guides/problem-reports/).

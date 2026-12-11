@@ -24,7 +24,10 @@ driver:
 tag-files: [tags/modbus.yaml]
 ```
 
-`manifest:` is the only required key — a project missing it fails
+`manifest:` is the only required key, unless the bindings come from
+elsewhere: an [I/O list](/guides/io-list/) (`io.yaml`, a project's field
+signals across racks and devices, each under the tag programs use),
+`devices:` rows or struct wiring. A project with none of them fails
 `naut check`, not `naut run`, so a bad config never reaches the
 field. `New` **never dials**: it decodes the manifest, validates every
 cross-reference and format, and computes the block-read plan offline, so
@@ -59,7 +62,7 @@ instances:
   - {id: TC_A, type: temp-controller, host: 192.168.10.10, unit-id: 1, enable-tag: CFG_HeatersOn, desc: zone A loop}
   - {id: TC_B, type: temp-controller, host: 192.168.10.10, unit-id: 2, enable-tag: CFG_HeatersOn, desc: zone B loop}
   - {id: GAS,  type: analyser,        host: 192.168.10.51, unit-id: 4, desc: stack analyser}
-  - {id: SIM,  type: analyser,        host: 127.0.0.1, port: 5020, unit-id: 4, desc: the bench simulator}
+  - {id: SIM,  type: analyser,        host: 127.0.0.1, port: 5020, unit-id: 5, desc: the bench simulator}
 ```
 
 A device type may set `port:` (default 502) and an instance overrides it; an
@@ -116,6 +119,9 @@ into as few block reads as the protocol allows:
 ```sh
 naut modbus import --map devices.yaml --plan
 ```
+
+For a fuller map than the two-channel one above (four channels, a flow
+register and a drive output), it prints:
 
 ```
 source GAS: 2 blocks
@@ -180,6 +186,71 @@ sources:
 garbage whose magnitude still looks plausible, flip `wordorder` first —
 `naut modbus browse` settles it in seconds by printing every candidate
 format side by side.
+
+## Several sources on one host: one connection
+
+:::note[Not in a release yet]
+Sharing one connection per host and port is on `main` and ships in v0.24. In v0.23 releases every source opens its own connection.
+:::
+
+Sources whose `host` and `port` match share **one TCP connection**, however
+many unit ids they use. That is how a protocol gateway or a small device with a
+limited connection table wants to be talked to: put each unit behind it in its
+own source and they take turns on the one socket. The host is compared lower-cased
+as you spelled it, so `localhost` and `127.0.0.1` are two connections. Sources
+in different `drivers:` entries do not share one; `naut check` warns when two
+entries use one host.
+
+One **device** (one `host`, `port` and unit id) is polled by one `drivers:`
+entry. Two entries on one device would open two connections to it and could
+both write it, and the device keeps whichever write came last, so `naut check`,
+`naut run` and a live I/O apply refuse it with an error naming both drivers,
+both sources and the device. This holds whatever the sources come from: a
+`manifest:` file, a wiring instance or an I/O list module. Poll the device from
+one of them: for two manifest files, move the second source's tags into the
+first source and remove the second; otherwise remove one (the source, the
+instance or the module) and carry its points on the other. Moving a wiring
+instance or a module onto the other entry is not enough: that entry already
+polls the device, and one entry refuses a second instance or module on it.
+If a gateway fronts two devices, give each its own unit id. Within one entry,
+two manifest sources on one device are allowed: word and byte order are per
+source, so a meter with mixed word order is read as two sources, and they share
+the entry's one connection. Keep writes to one address in one source.
+
+A kept live I/O change that a deploy has partly replaced is checked the same
+way when it is restored: a kept device that would land on a device another
+entry polls does not come back, and is reported with the reason.
+
+Each source keeps its own unit id, word and byte order, `maxblock`, `enable:`
+and `timeout`. What changes when a connection carries several units:
+
+- **A unit that stops answering is that unit's outage, not the connection's.**
+  A request that gets no reply by its `timeout` counts like a gateway's 0x0B
+  for that unit (its `__Online` goes false after three in a row, so a dead
+  unit shows offline after about nine seconds rather than one). The
+  connection is dropped only when every unit on it has stopped answering, or
+  on a reset or a broken frame; then every source on it goes offline and
+  counts one outage, and the connection is redialled once.
+- **Reads wait for nothing; writes wait for a clear line.** A write is not sent
+  while a request that got no reply may still be answered late. A read
+  sent in that time and left unanswered is sent again once the line clears,
+  ahead of waiting writes, so the wait is about one `timeout` plus the request in
+  flight. While it waits, its tags go Stale.
+- **A button press that cannot get the line is dropped, not sent late.** An
+  `event:` command waits at most one `timeout`; past that it is dropped. The log
+  says `press dropped, line busy` once for each press, with its source and
+  tag, and the device row's `droppedEvents` counts it (the driver status shows
+  `late commands dropped`). The operator presses again.
+- **A source that stopped answering polls once per `retrymin`** (doubling to
+  `retrymax`) rather than every scan, and its writes wait until it answers.
+- **`retrymin` and `retrymax` belong to the connection.** Set the same on every
+  source of one host; `naut check` warns, naming both sources, when they differ
+  (the connection uses the smaller). It also warns when a `rewrite:` period is
+  shorter than another source's `timeout` on the same connection, and, on a
+  redundant pair, when a neighbour's `timeout` is longer than the pair's send
+  budget.
+- **One device given by two rows** is refused by the I/O change check as "one device wired
+  twice" when both rows write one register.
 
 ## The `__Online` companion and `enable:`
 
@@ -354,6 +425,15 @@ registers since is left alone. Not so for a `rewrite:` binding: it
 re-asserts its last commanded value on connect and on every period, so it
 overwrites the other master's value anyway.
 
+An **event** command is the exception: a BOOL struct-wiring member with
+`event: true` (a reset, a start pulse) raised while the source is down is
+dropped when the source reconnects, never sent late. A Start pressed while
+the device could not be reached must not fire minutes later. The drop is
+logged once per command per outage, naming it, and counted as
+`droppedEvents` on the device row. Press it again once the device answers.
+Its release (FALSE) still goes out on the reconnect, so a device that
+took the press before the link broke is never left asserted.
+
 **An exception to a write depends on whether the write ran.** When the
 device itself refuses a write (0x02 illegal data address, 0x03 illegal
 data value, or any exception other than the three below), the write is
@@ -426,11 +506,13 @@ is exception-marked. The driver state climbs `connecting` → `error`
 (nothing answers) → `degraded` (a source dark, or any block refused) →
 `connected`, plus `waiting` when every source is parked by its enable tag.
 Metrics: `sources` (`connected / total`), `blocks`, `reads`, `writes`,
-`errors`, and `queued writes` when any command is parked.
+`errors`, `queued writes` when any command is parked, and
+`late commands dropped` once an event command has been dropped at a
+reconnect.
 
 `Extra["sources"]` carries the structured twin of the rows — `id`, `addr`,
 `state` (`connected | connecting | error | parked`), `sinceMs`, `blocks`,
-`badBlocks`, `queuedWrites`, `rttMs` (an EWMA of request round-trip),
+`badBlocks`, `queuedWrites`, `droppedEvents`, `rttMs` (an EWMA of request round-trip),
 `retries`, `exceptions`. That is the shape `DriverStatusPanel` and
 `DriverStatusCard` already render for an `eip` driver, so a Modbus project's
 comms status needs zero HMI changes.
@@ -457,7 +539,7 @@ polls the same plan `--plan` printed.
 the bench) and see every address raw and decoded:
 
 ```sh
-naut modbus browse --host 127.0.0.1 --port 5020 --unit 4 --from 0 --count 8
+naut modbus browse --host 127.0.0.1 --port 5020 --unit 5 --from 0 --count 8
 naut modbus browse --host 192.168.10.51 --unit 4 --word-order little --format float32 --count 8
 ```
 
@@ -505,17 +587,17 @@ which is exactly what makes it unroutable next to another driver.
 With a `redundancy:` section, the driver's write gate is wired to leadership
 — commands leave the driver only on the leader, and a `SetWriteGate` func
 can compose a "logic healthy" signal into the same condition. Leadership
-is checked again when queued commands go out: a replica that lost it
+is checked again when queued commands go out: a controller that lost it
 during an outage drops what it queued, and so do the writes a broken
 flush put back. It is checked again before each write of a flush, so a
 long flush through a slow gateway stops sending once the gate closes.
 
 **When the gate reopens, every output goes out again.** While it was
-closed another replica may have led and written the same registers, so
-nothing this replica sent before is trusted to still be there. On the
+closed another controller may have led and written the same registers, so
+nothing this controller sent before is trusted to still be there. On the
 first scan after the driver sees the gate reopen, every output is sent
 once with the program's current value, including one that has not changed
-since this replica last led. A replica that regains leadership pushes
+since this controller last led. A controller that regains leadership pushes
 because it took over; a gate that reopens without a takeover (logic
 healthy again) pushes because the driver asks the runtime for the outputs
 when it sees the gate reopen. Commands the gate dropped go out in the same
@@ -523,13 +605,13 @@ push. Until that push, a `rewrite:` binding re-asserts nothing, so the
 value from the previous term is never sent: the keep-alive restarts with
 the program's value.
 
-**A replica that has been a standby has no baseline.** Once the driver has
-seen the write gate closed, the start-up baseline is off: a replica that
+**A controller that has been a standby has no baseline.** Once the driver has
+seen the write gate closed, the start-up baseline is off: a controller that
 starts as a standby commands every output with its first push as leader,
-as the new primary of a hot-standby PLC pair drives its outputs at once. A
+as the new active controller of a hot-standby PLC pair drives its outputs at once. A
 plain start, leader from the first scan and never gated, keeps the
 baseline: `naut run` starts the driver only after the redundancy elector
-has made its first decision, so a replica that acquires the lease at once
+has made its first decision, so a controller that acquires the lease at once
 never sees the gate closed. A driver restarted after it saw the gate
 closed is still a standby. A standby's reconnect re-asserts no `rewrite:`
 binding.
@@ -554,10 +636,10 @@ source is parked.
 
 **A closed gate stops the `rewrite:` re-asserts too, by design.** A device
 whose keep-alive word goes quiet trips its own fail-safe, which is exactly
-what must happen when this replica is not the leader or its logic is
+what must happen when this controller is not the leader or its logic is
 faulted. A hung controller that kept refreshing a stale command would mask
 the fault instead, leaving the device happily executing a setpoint nobody
-computes any more. Reads are unaffected on both replicas.
+computes any more. Reads are unaffected on both controllers.
 
 **A hung scan closes the gate, with or without `redundancy:`.** `naut run`
 gates the driver on live scans in every project. When one scan has been in

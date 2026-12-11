@@ -334,7 +334,7 @@ func TestAgentsTextFollowsTheProject(t *testing.T) {
 			t.Errorf("an ST-only project carries %q", gone)
 		}
 	}
-	for _, stub := range []string{"## Ladder (`.ld`) (not used in this project yet)", "## Operator screens (not used in this project yet)"} {
+	for _, stub := range []string{"## Ladder (`.ld`) (not used in this project yet)", "## Operator screens (not used in this project yet)", "## Field devices (`devices:` and `profiles/`) (not used in this project yet)"} {
 		if !strings.Contains(text, stub) {
 			t.Errorf("no stub %q for a section left out", stub)
 		}
@@ -378,8 +378,21 @@ func TestAgentsFeaturesFollowTheFiles(t *testing.T) {
 	}
 	write("c.fbd")
 	write("d.sfc")
+	write("other.yaml") // only a file in profiles/ is a device profile
+	if got := agentsFeaturesFor(dir); got != (agentsFeatures{ST: true, LD: true, FBD: true, SFC: true, Screens: true}) {
+		t.Errorf("every kind of program file: %+v", got)
+	}
+	write("profiles/x.yaml")
+	if got := agentsFeaturesFor(dir); got != (agentsFeatures{ST: true, LD: true, FBD: true, SFC: true, Screens: true, Devices: true}) {
+		t.Errorf("every kind of program file, with a device profile: %+v", got)
+	}
+	write("io.yaml")
+	if got := agentsFeaturesFor(dir); got != (agentsFeatures{ST: true, LD: true, FBD: true, SFC: true, Screens: true, Devices: true, IO: true}) {
+		t.Errorf("every kind of file, with a device profile and an I/O list: %+v", got)
+	}
+	write("requirements.yaml")
 	if got := agentsFeaturesFor(dir); got != agentsAll {
-		t.Errorf("every kind of file: %+v", got)
+		t.Errorf("every kind of file, with a device profile, an I/O list and requirements: %+v", got)
 	}
 
 	// The loader lower-cases extensions, so Main.ST and Loop.FBD count.
@@ -444,5 +457,83 @@ func TestAgentsStaleWhenTheProjectGrowsASection(t *testing.T) {
 	raw, _ := os.ReadFile(filepath.Join(dir, agentsFileName))
 	if !strings.Contains(string(raw), "RUNG fillcmd") || !strings.Contains(string(raw), "CommandButton") {
 		t.Error("the refreshed guidance does not carry the ladder and screens sections")
+	}
+}
+
+// A project with device profiles is told to write them from the manual and
+// to run lint; every other project gets a stub (#717 PR 6).
+func TestAgentsDevicesSectionTeachesLint(t *testing.T) {
+	with := agentsText(agentsFeatures{ST: true, Devices: true})
+	for _, want := range []string{"naut devices lint profiles/", "unverified: true", "from the manual's state machine"} {
+		if !strings.Contains(with, want) {
+			t.Errorf("a project with profiles/ is not told %q", want)
+		}
+	}
+	without := agentsText(agentsFeatures{ST: true})
+	if strings.Contains(without, "naut devices lint") {
+		t.Error("a project with no profiles carries the device section")
+	}
+}
+
+// A project with an I/O list is told its rules, including that a row cannot
+// bind a struct member yet (#1706 slice 1b); every other project gets a stub.
+// The io.yaml it shows loads in a project, binds, and checks with no
+// warning, so an agent that copies it starts from a list that works.
+func TestAgentsIOSection(t *testing.T) {
+	with := agentsText(agentsFeatures{ST: true, IO: true})
+	for _, want := range []string{"io-list: io.yaml", "bind: false", "unverified: true", "IO020", "member of a struct tag", "Never declare\n  the same tag again"} {
+		if !strings.Contains(with, want) {
+			t.Errorf("a project with io.yaml is not told %q", want)
+		}
+	}
+	if without := agentsText(agentsFeatures{ST: true}); strings.Contains(without, "io-list: io.yaml") || !strings.Contains(without, "The I/O list (`io.yaml`) (not used in this project yet)") {
+		t.Error("a project with no io.yaml carries the I/O list section, or no stub for it")
+	}
+
+	var list string
+	for _, b := range fencedBlocks(embeddedText("agents/io.md")) {
+		if strings.HasPrefix(strings.TrimSpace(b), "modules:") {
+			list = b
+		}
+	}
+	if list == "" {
+		t.Fatal("io.md shows no io.yaml")
+	}
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"io.yaml":    list,
+		"plant.yaml": "equipment:\n  - { id: WetWell }\n  - { id: P101 }\n",
+		"main.st":    "PROGRAM Main\nP101_RunCmd := LIT101_Level > 50.0 AND NOT LSHH101 AND NOT P101_Running;\nEND_PROGRAM\n",
+		"nautilus.yaml": "name: io\ntasks: [{ program: main.st, scan: 100ms }]\nplant: plant.yaml\n" +
+			"drivers: [{ type: modbus }]\nio-list: io.yaml\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, code := capture(t, func() int { return runCheck([]string{dir}) })
+	if code != 0 || strings.Contains(out, "warning") || !strings.Contains(out, "io list: 4 signals declared and bound on 2 modules") {
+		t.Errorf("naut check on io.md's list (exit %d) must pass with no warning:\n%s", code, out)
+	}
+}
+
+// Every project's guidance, whatever it uses, tells the agent to record
+// spec gaps in QUESTIONS.md and to build the safe reading of a safety
+// function (agents-unclear-spec).
+func TestAgentsUnclearSpecSection(t *testing.T) {
+	for name, f := range map[string]agentsFeatures{"st only": {ST: true}, "all": agentsAll} {
+		text := agentsText(f)
+		for _, want := range []string{
+			"## When the specification is unclear",
+			"`- [<req or tag>] question | Assumed: ...`",
+			"build the safe reading",
+			"time limit and ends by itself",
+			"fails to the safe state",
+			"`QUESTIONS.md`",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s guidance lacks %q", name, want)
+			}
+		}
 	}
 }

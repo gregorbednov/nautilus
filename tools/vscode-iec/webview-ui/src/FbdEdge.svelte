@@ -5,6 +5,7 @@
 	// colors ride a class on the group.
 	import { getBezierPath, type EdgeProps } from '@xyflow/svelte';
 	import { postOp } from './vscodeApi';
+	import { live } from './liveState.svelte';
 	import { diag } from './diagState.svelte';
 
 	let {
@@ -29,6 +30,7 @@
 			status?: string;
 		};
 		lane?: number;
+		power?: () => boolean;
 		editable: boolean;
 		showWireLabel: boolean;
 	});
@@ -89,7 +91,7 @@
 	}
 </script>
 
-<g class="fbd-edge {d.e.status ?? ''}" data-kind="edge" data-id="{d.e.from}->{d.e.to}:{d.e.toPin ?? ''}" class:feedback={d.e.feedback || backward}>
+<g class="fbd-edge {d.e.status ?? ''}" data-kind="edge" data-id="{d.e.from}->{d.e.to}:{d.e.toPin ?? ''}" class:feedback={d.e.feedback || backward} class:powered={live.fresh && d.power?.() === true}>
 	<!-- wide invisible twin of the wire: the click/selection target -->
 	<path class="interaction" d={path} fill="none" stroke="transparent" stroke-width="11" />
 	<path class="wirepath" d={path} fill="none" />
@@ -121,6 +123,9 @@
 <style>
 	.fbd-edge {
 		--wire: var(--nx-ink);
+	}
+	.fbd-edge.powered {
+		--wire: var(--nx-ok);
 	}
 	.fbd-edge.added {
 		--wire: var(--nx-added);

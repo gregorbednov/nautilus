@@ -32,7 +32,8 @@ type Metric struct {
 	// Properties are the metric's Sparkplug properties (a PropertySet), in
 	// wire order. A birth carries the tag's documentation here under the
 	// keys hosts look for (PropEngUnit, PropDocumentation); data messages
-	// carry none.
+	// carry no documentation. An instance member that is not Good carries
+	// its Quality, birth and data alike (quality.go).
 	Properties []Property
 
 	// decodeErr is why a received array's bytes_value could not be unpacked
@@ -43,7 +44,9 @@ type Metric struct {
 }
 
 // Property is one entry of a metric's PropertySet: a key and a scalar value
-// (bool | int64 | float64 | string).
+// (bool | int32 | int64 | float64 | string). An int32 goes on the wire typed
+// Int32 and an int64 typed Int64: a host may insist on the width, as
+// Ignition's MQTT Engine does for Quality (quality.go).
 type Property struct {
 	Key   string
 	Value any
@@ -81,6 +84,19 @@ type Template struct {
 	TemplateRef  string
 	Version      string
 	Metrics      []Metric
+	// Parameters are a definition's Template parameters (Sparkplug 3.0
+	// §6.4.14): a name, a datatype and a default. An instance carries the
+	// same names with its own values. Value is bool | int32 | int64 |
+	// float64 | string; nil is a parameter with no value.
+	Parameters []Parameter
+}
+
+// Parameter is one Template parameter: Datatype is Boolean, Int32, Int64,
+// Float, Double or String, Value the matching Go value.
+type Parameter struct {
+	Name     string
+	Datatype spb.DataType
+	Value    any
 }
 
 // Payload is a friendly NBIRTH/NDATA/etc. payload. OmitSeq drops the seq field
@@ -228,6 +244,11 @@ func encodeProperties(props []Property) (*spb.Payload_PropertySet, error) {
 		case bool:
 			pv.Type = proto.Uint32(uint32(spb.DataType_Boolean))
 			pv.Value = &spb.Payload_PropertyValue_BooleanValue{BooleanValue: v}
+		case int32:
+			// int_value carries the two's complement: -2147483132 is
+			// 0x80000204 on the wire, and a host reads it back as Int32.
+			pv.Type = proto.Uint32(uint32(spb.DataType_Int32))
+			pv.Value = &spb.Payload_PropertyValue_IntValue{IntValue: uint32(v)}
 		case int64:
 			pv.Type = proto.Uint32(uint32(spb.DataType_Int64))
 			pv.Value = &spb.Payload_PropertyValue_LongValue{LongValue: uint64(v)}
@@ -248,7 +269,8 @@ func encodeProperties(props []Property) (*spb.Payload_PropertySet, error) {
 
 // decodeProperties reads a PropertySet back into key/value pairs. Nested
 // property sets and lists have no scalar reading and are skipped; a null
-// value decodes as a key with a nil value.
+// value decodes as a key with a nil value. An Int32 decodes as int32, every
+// other integer as int64.
 func decodeProperties(ps *spb.Payload_PropertySet) []Property {
 	if ps == nil || len(ps.GetKeys()) == 0 {
 		return nil
@@ -265,7 +287,14 @@ func decodeProperties(ps *spb.Payload_PropertySet) []Property {
 		case *spb.Payload_PropertyValue_BooleanValue:
 			p.Value = v.BooleanValue
 		case *spb.Payload_PropertyValue_IntValue:
-			p.Value = intValue(spb.DataType(pv.GetType()), v.IntValue)
+			if spb.DataType(pv.GetType()) == spb.DataType_Int32 {
+				// Kept an int32, so a decoded payload re-encodes it typed
+				// Int32 (the store-and-forward journal does just that), as
+				// a host may insist on (quality.go).
+				p.Value = int32(v.IntValue)
+			} else {
+				p.Value = intValue(spb.DataType(pv.GetType()), v.IntValue)
+			}
 		case *spb.Payload_PropertyValue_LongValue:
 			p.Value = int64(v.LongValue)
 		case *spb.Payload_PropertyValue_FloatValue:
@@ -305,7 +334,77 @@ func encodeTemplate(t *Template, ts uint64) (*spb.Payload_Template, error) {
 		}
 		et.Metrics = append(et.Metrics, em)
 	}
+	for _, p := range t.Parameters {
+		ep, err := encodeParameter(p)
+		if err != nil {
+			return nil, err
+		}
+		et.Parameters = append(et.Parameters, ep)
+	}
 	return et, nil
+}
+
+// encodeParameter writes one Template parameter, its value in the oneof
+// field its datatype names.
+func encodeParameter(p Parameter) (*spb.Payload_Template_Parameter, error) {
+	ep := &spb.Payload_Template_Parameter{Name: proto.String(p.Name), Type: proto.Uint32(uint32(p.Datatype))}
+	if p.Value == nil {
+		return ep, nil
+	}
+	switch p.Datatype {
+	case spb.DataType_Boolean:
+		b, ok := p.Value.(bool)
+		if !ok {
+			return nil, fmt.Errorf("parameter %q: %w", p.Name, typeErr("bool", p.Value))
+		}
+		ep.Value = &spb.Payload_Template_Parameter_BooleanValue{BooleanValue: b}
+	case spb.DataType_Int32:
+		i, ok := p.Value.(int32)
+		if !ok {
+			return nil, fmt.Errorf("parameter %q: %w", p.Name, typeErr("int32", p.Value))
+		}
+		ep.Value = &spb.Payload_Template_Parameter_IntValue{IntValue: uint32(i)}
+	case spb.DataType_Int64:
+		i, ok := p.Value.(int64)
+		if !ok {
+			return nil, fmt.Errorf("parameter %q: %w", p.Name, typeErr("int64", p.Value))
+		}
+		ep.Value = &spb.Payload_Template_Parameter_LongValue{LongValue: uint64(i)}
+	case spb.DataType_Double:
+		f, ok := p.Value.(float64)
+		if !ok {
+			return nil, fmt.Errorf("parameter %q: %w", p.Name, typeErr("float64", p.Value))
+		}
+		ep.Value = &spb.Payload_Template_Parameter_DoubleValue{DoubleValue: f}
+	case spb.DataType_String:
+		str, ok := p.Value.(string)
+		if !ok {
+			return nil, fmt.Errorf("parameter %q: %w", p.Name, typeErr("string", p.Value))
+		}
+		ep.Value = &spb.Payload_Template_Parameter_StringValue{StringValue: str}
+	default:
+		return nil, fmt.Errorf("parameter %q: datatype %v is not a parameter type", p.Name, p.Datatype)
+	}
+	return ep, nil
+}
+
+func decodeParameter(p *spb.Payload_Template_Parameter) Parameter {
+	out := Parameter{Name: p.GetName(), Datatype: spb.DataType(p.GetType())}
+	switch v := p.GetValue().(type) {
+	case *spb.Payload_Template_Parameter_BooleanValue:
+		out.Value = v.BooleanValue
+	case *spb.Payload_Template_Parameter_IntValue:
+		out.Value = int32(v.IntValue)
+	case *spb.Payload_Template_Parameter_LongValue:
+		out.Value = int64(v.LongValue)
+	case *spb.Payload_Template_Parameter_FloatValue:
+		out.Value = float64(v.FloatValue)
+	case *spb.Payload_Template_Parameter_DoubleValue:
+		out.Value = v.DoubleValue
+	case *spb.Payload_Template_Parameter_StringValue:
+		out.Value = v.StringValue
+	}
+	return out
 }
 
 // intValue reads the 32-bit int_value field the way its datatype means it
@@ -368,6 +467,9 @@ func decodeTemplate(t *spb.Payload_Template) *Template {
 	}
 	for _, m := range t.GetMetrics() {
 		out.Metrics = append(out.Metrics, decodeMetric(m))
+	}
+	for _, p := range t.GetParameters() {
+		out.Parameters = append(out.Parameters, decodeParameter(p))
 	}
 	return out
 }

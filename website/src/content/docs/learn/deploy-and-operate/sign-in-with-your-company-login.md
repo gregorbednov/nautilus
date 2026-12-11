@@ -145,7 +145,7 @@ it), and then, if 8080 is taken, the port it moved to:
 
 ```text
 auth: OIDC sign-in at http://localhost:8180/realms/plant: register the redirect URI http://<the address you open the controller at>/auth/oidc/callback with the provider (...)
-nautilus · signin — hmi (the project's mimics, 3 pages, built in 3s) + tag API on http://localhost:8080 — Ctrl+C to stop
+nautilus · signin — hmi (the project's mimics, 7 pages, built in 3s) + tag API on http://localhost:8080 — Ctrl+C to stop
 ```
 
 ## 3. Sign in
@@ -315,8 +315,10 @@ what is checked.
 - **Signing out is not signing out of the company login.** On a shared screen the
   next person who presses *Sign in* may come straight back in as the last one while
   the company session lasts. Sign out at the provider too, or keep its sessions short.
-- **A redundant pair** cannot use this yet: the controller refuses `auth.oidc`
-  together with `redundancy:`, and says so.
+- **On a redundant pair** set `NAUTILUS_OIDC_SECRET` on both controllers and
+  register both controllers' callback addresses at the provider. A person stays
+  signed in when the other controller takes over if they use one address for the
+  pair; see [the auth guide](/guides/auth/#a-redundant-pair).
 
 ## Next
 

@@ -125,6 +125,13 @@ func (r *Runtime) reserveStart(addr string, req SubstituteRequest) (*pendingStar
 	defer r.subMu.Unlock()
 	t := r.tags
 	t.mu.RLock()
+	// A pair's takeover still to run (#1788): the table it loads would
+	// replace this start. Asked again in finishStart, under the lock the
+	// start is applied under.
+	if err := t.notTakenOverLocked(); err != nil {
+		t.mu.RUnlock()
+		return nil, fmt.Errorf("substitute %s: %w", addr, err)
+	}
 	root, path, tv, err := t.resolveForceAddr(addr)
 	var sv ir.Value
 	if err == nil {
@@ -184,6 +191,9 @@ func (r *Runtime) finishStart(p *pendingStart, serr error) (Substitution, error)
 	case r.standby():
 		return Substitution{}, fmt.Errorf("%w: this replica lost the lease during the save", ErrSubstituteNotSaved)
 	}
+	if err := t.notTakenOverLocked(); err != nil {
+		return Substitution{}, err // a new term began during the save; its takeover is still to run (#1788)
+	}
 	e := subEntry{
 		Substitution: Substitution{
 			ID: p.re.ID, By: p.re.By, AckOnStart: p.re.AckOnStart, RequestID: p.re.RequestID,
@@ -211,8 +221,8 @@ func (r *Runtime) ValidateStart(addr string, v any) error {
 	if _, _, whole := r.tags.lookupName(addr); whole {
 		root = addr
 	}
-	if !r.isInput(root) {
-		return fmt.Errorf("substitute %s: only a driver-bound input can be substituted", addr)
+	if !r.substitutableAt(addr, root) {
+		return fmt.Errorf("substitute %s: only a driver-bound input, or a member an instance reads from a device, can be substituted", addr)
 	}
 	if !r.substitutable(root) {
 		return fmt.Errorf("substitute %s: %s is not substitutable (no substitutes: rule names it), so it has no %s flag for the logic to interlock on", addr, root, SubstitutedSuffix)

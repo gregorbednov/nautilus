@@ -131,8 +131,28 @@ func rules(u universe) []rule {
 		},
 		{
 			from: []string{"modbus", "eip", "optommp", "plcnext", "profinet", "hw", "snmp", "redfish", "prom", "replay", "sparkplug/host"},
-			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "cmd", "devbind", "devprofile", "iolink"},
-			why:  "drivers sit behind io.Driver and the tag file; the protocol side of the map never reaches back into the runtime side, nor knows the device library or the IO-Link layer above it",
+			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "cmd", "devbind", "devprofile", "iolink", "wiring", "wirebind", "internal/iolist", "iobind"},
+			why:  "drivers sit behind io.Driver and the tag file; the protocol side of the map never reaches back into the runtime side, nor knows the device library, the IO-Link layer, struct wiring or the I/O list above it",
+		},
+		{
+			from: []string{"lang/plcopen"},
+			to:   u.allBut(),
+			why:  "the PLCopen TC6 reader is a leaf over the standard library: it keeps the document faithful and knows no nautilus model",
+		},
+		{
+			from: []string{"codesys/importer"},
+			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "cmd"},
+			why:  "the CODESYS importer is an anti-corruption layer like the Logix and Siemens ones; the CLI composes it",
+		},
+		{
+			from: []string{"siemens/live"},
+			to:   u.allBut("io", "siemens/webapi"),
+			why:  "the Siemens live data path is a field driver (#1500): the Web API's values and the poller sit behind io.Driver and reach the CPU only through the Web API client; siemens/facade composes it for naut siemens serve, never the reverse",
+		},
+		{
+			from: []string{"omron/compiler", "omron/codec", "omron/cxp", "omron/il", "omron/um"},
+			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "cmd", "omron/fins", "omron/commission"},
+			why:  "the Omron target consumes language input and emits offline controller artifacts; transport and project composition live above the compiler",
 		},
 		{
 			from: []string{"siemens/station", "siemens/tiad", "siemens/webapi", "siemens/writer", "siemens/importer"},
@@ -141,7 +161,7 @@ func rules(u universe) []rule {
 		},
 		{
 			from: []string{"server"},
-			to:   []string{"modbus", "eip", "optommp", "plcnext", "profinet", "hw", "snmp", "redfish", "prom", "replay", "sparkplug", "logix", "siemens", "internal/project"},
+			to:   []string{"modbus", "eip", "optommp", "plcnext", "profinet", "hw", "snmp", "redfish", "prom", "replay", "sparkplug", "logix", "siemens", "internal/project", "wiring", "wirebind", "internal/iolist", "iobind"},
 			why:  "the operator surface serves a runtime and alarms; it knows no protocol and is composed by the manifest, not the reverse",
 		},
 		{
@@ -153,6 +173,46 @@ func rules(u universe) []rule {
 			from: []string{"internal/plant"},
 			to:   u.allBut(),
 			why:  "the plant model is a published language like the profile format: the manifest, the HMI build and the CLI read it, and it reads none of them (a row's tag or device is resolved by the manifest)",
+		},
+		{
+			from: []string{"wiring"},
+			to:   u.allBut("lang/ir", "lang/st"),
+			why:  "the struct wiring format is a published language like the profile format: the manifest, the device library and the CLI read it, and it reads none of them (a driver, a type's members and a tag are resolved by the manifest through hooks)",
+		},
+		{
+			from: []string{"wirebind"},
+			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "virtdev", "cmd"},
+			why:  "wirebind derives each driver's manifest and the adapter that delivers an instance as one struct, as devbind does; the manifest composes it, so it never reaches into the runtime side",
+		},
+		{
+			from: []string{"internal/iolist"},
+			to:   u.allBut(),
+			why:  "the I/O list format is a published language like the plant model: the manifest, iobind and the CLI read it, and it reads none of them (a row's equipment, tag and driver are resolved by the manifest)",
+		},
+		{
+			from: []string{"internal/reqs"},
+			to:   u.allBut(),
+			why:  "the requirements file is a published language like the plant model: the manifest, the CLI and the eval read it, and it reads none of them (the plant ids, tags, alarms and tests are resolved by the CLI and handed in)",
+		},
+		{
+			from: []string{"internal/docs"},
+			to:   u.allBut("internal/plant", "internal/iolist", "internal/reqs"),
+			why:  "the rendered documents (#1705 part 5) are made from the plant, the I/O list and the requirements file, which the CLI reads and hands in; they know no manifest, runtime, alarm or test runner",
+		},
+		{
+			from: u.allBut("cmd", "internal/docs"),
+			to:   []string{"internal/docs"},
+			why:  "only the CLI renders documents (naut docs), so nothing that runs on a controller or in the playground links them",
+		},
+		{
+			from: []string{"iobind"},
+			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "virtdev", "cmd"},
+			why:  "iobind derives an I/O list's tags and each driver's manifest additions from resolved inputs, as devbind does; the manifest composes it, so it never reaches into the runtime side",
+		},
+		{
+			from: []string{"internal/assetpages"},
+			to:   []string{"runtime", "server", "alarm", "acceptance", "internal/project", "internal/lsp", "cmd", "internal/iolist", "iobind"},
+			why:  "the asset pages are made from what they are handed (a plant, the device rows, the I/O list's signals as assetpages.Signal), so the CLI and the playground build the same pages; they never read the manifest or the list",
 		},
 		{
 			from: []string{"iolink/iodd"},
@@ -173,6 +233,16 @@ func rules(u universe) []rule {
 			from: u.allBut("cmd", "auth/oidc"),
 			to:   []string{"auth/oidc"},
 			why:  "only the CLI wires OIDC sign-in (naut run hands auth/oidc to the server through internal/oidcseam), so nothing else links go-oidc and x/oauth2",
+		},
+		{
+			from: []string{"internal/report"},
+			to:   u.allBut(),
+			why:  "the problem report (#1600) is a leaf: the CLI hands it the names to take out, so it knows no manifest, store or driver",
+		},
+		{
+			from: u.allBut("cmd", "internal/report"),
+			to:   []string{"internal/report"},
+			why:  "only the CLI makes a problem report (naut report), so nothing that runs on a controller links it",
 		},
 		{
 			from: []string{"internal/oidcseam"},
@@ -298,7 +368,7 @@ func TestContextMap(t *testing.T) {
 // stdlibOnly are packages that import nothing outside the standard library,
 // not even a third-party module: the audit journal's integrity rests on it
 // (docs/design/identity-audit.md §4).
-var stdlibOnly = []string{"audit", "internal/oidcseam", "internal/pairkey", "alarm/acklink"}
+var stdlibOnly = []string{"audit", "internal/oidcseam", "internal/pairkey", "alarm/acklink", "internal/report"}
 
 // moduleAllowed are the packages that may import, beyond the standard
 // library, only the named module path prefixes: auth/users takes argon2id
@@ -369,8 +439,13 @@ var (
 		module + "/auth/users",         // the user store (argon2, blake2b)
 		"golang.org/x/crypto/argon2",
 		"golang.org/x/crypto/blake2b",
-		module + "/notes",    // operator notes store
-		module + "/checkout", // the I/O checkout (#719): controller-only, mounted by cmd/naut
+		module + "/notes",           // operator notes store
+		module + "/oplog",           // the replicated operator log (notes, shift log, alarm intent); the playground keeps those local: server/oplog_js.go
+		module + "/checkout",        // the I/O checkout (#719): controller-only, mounted by cmd/naut
+		module + "/internal/report", // naut report (#1600): the CLI's, never the playground's
+		module + "/internal/nbfins", // FINS/UDP for native NB operator screens
+		module + "/siemens/live",    // the siemens field driver (#1500); the playground simulates it (project_js.go)
+		module + "/siemens/webapi",  // ... and its Web API client
 		"html/template",
 		"github.com/lib/pq", // the Postgres driver
 		"database/sql",
@@ -380,10 +455,12 @@ var (
 		// must not carry again (startHMI calls nautilusHMIBuild, in JavaScript).
 		module + "/internal/hmibuild",
 		"github.com/evanw/esbuild",
+		// The Logix target (the L5X writer, importer, deploy): the editor's
+		// Logix diagnostics are native only (internal/lsp/logix.go is !js).
+		module + "/logix",
 	}
 	// wasmLeaks: today's leaks and who removes them. Keep it shrinking.
 	wasmLeaks = map[string]string{
-		module + "/internal/webpush":  "server/push.go (server seams)",
 		module + "/auth/users":        "server/{authorize,signin,server}.go (server seams)",
 		"golang.org/x/crypto/argon2":  "via auth/users",
 		"golang.org/x/crypto/blake2b": "via auth/users",
@@ -509,6 +586,28 @@ func TestStdlibOnlyPackages(t *testing.T) {
 			if std != "true" && imp != module+"/"+pkg {
 				t.Errorf("%s depends on %s: it imports only the standard library (docs/design/context-map.md §2)", pkg, imp)
 			}
+		}
+	}
+}
+
+// TestReportCannotReachTheNetwork: a problem report is only ever sent by a
+// person (#1600: "controllers never call out"). Its package cannot open a
+// connection or start a program, so `naut report` sends nothing itself.
+func TestReportCannotReachTheNetwork(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOMOD").Output()
+	if err != nil {
+		t.Fatalf("go env GOMOD: %v", err)
+	}
+	cmd := exec.Command("go", "list", "-deps", "-f", "{{.ImportPath}}", "./internal/report")
+	cmd.Dir = filepath.Dir(strings.TrimSpace(string(out)))
+	listed, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list -deps ./internal/report: %v", err)
+	}
+	for _, imp := range strings.Split(strings.TrimSpace(string(listed)), "\n") {
+		switch imp {
+		case "net", "net/http", "net/smtp", "net/rpc", "crypto/tls", "os/exec":
+			t.Errorf("internal/report depends on %s: a report is built here and sent only by a person (docs/design/context-map.md §2)", imp)
 		}
 	}
 }

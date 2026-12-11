@@ -98,12 +98,12 @@ func failure(where Diagnostic, code, message string, cause error) error {
 // instruction or reorders a rung. END is optional for a selected body fragment;
 // if present it must be terminal. Interlocks must close within this selection.
 func CompileRungs(profile codec.Profile, rungs []Rung) (*Body, error) {
-	return compileRungs(profile, rungs, nil)
+	return compileRungs(profile, rungs, nil, "")
 }
 
 type resolveInstruction func(il.Instruction, Diagnostic) (il.Instruction, []BindingUse, error)
 
-func compileRungs(profile codec.Profile, rungs []Rung, resolve resolveInstruction) (*Body, error) {
+func compileRungs(profile codec.Profile, rungs []Rung, resolve resolveInstruction, program string) (*Body, error) {
 	if _, err := codec.EncodeInstruction(profile, il.Instruction{Mnemonic: "NOP"}); err != nil {
 		return nil, failure(Diagnostic{}, "profile", err.Error(), err)
 	}
@@ -229,10 +229,34 @@ func compileRungs(profile codec.Profile, rungs []Rung, resolve resolveInstructio
 	if interlocks != 0 {
 		return nil, failure(firstIL, "il-unclosed", "IL region has no ILC in selected body", ErrStructure)
 	}
+	if program != "" {
+		if err := body.finishProgram(profile, program); err != nil {
+			return nil, err
+		}
+	}
 	if len(body.Words) == 0 {
 		return nil, failure(last, "empty-body", "no instructions to compile", ErrStructure)
 	}
 	return body, nil
+}
+
+func (body *Body) finishProgram(profile codec.Profile, program string) error {
+	if body.HasEnd {
+		return nil
+	}
+	words, err := codec.EncodeInstruction(profile, il.Instruction{Mnemonic: "END"})
+	if err != nil {
+		return failure(Diagnostic{Rung: program}, "instruction", err.Error(), err)
+	}
+	if len(body.Words) > MaxInstructions-len(words) {
+		return failure(Diagnostic{Rung: program}, "source-limit", "program body exceeds word limit", ErrSourceLimit)
+	}
+	body.Generated = append(body.Generated, GeneratedSpan{
+		Kind: "program-end", Section: program, OffsetWords: len(body.Words), LengthWords: len(words),
+	})
+	body.Words = append(body.Words, words...)
+	body.HasEnd = true
+	return nil
 }
 
 type rungFlow struct {

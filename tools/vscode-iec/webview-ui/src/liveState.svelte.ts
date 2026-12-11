@@ -20,6 +20,7 @@ export const live = $state({
 	seen: false,
 	enabled: false,
 	fresh: false,
+	readOnly: false,
 	// The controller is starting (the playground compiling the project):
 	// no frames yet, but not offline either.
 	starting: false,
@@ -65,6 +66,7 @@ function joinBounds(): void {
 export function setLive(frame: {
 	enabled: boolean;
 	fresh: boolean;
+	readOnly?: boolean;
 	starting?: boolean;
 	values: Record<string, unknown>;
 	forced?: Record<string, unknown>;
@@ -75,6 +77,7 @@ export function setLive(frame: {
 	live.seen = true;
 	live.enabled = frame.enabled;
 	live.fresh = frame.fresh;
+	live.readOnly = !!frame.readOnly;
 	live.starting = !!frame.starting;
 	live.values = frame.values;
 	live.forced = frame.forced ?? {};
@@ -162,6 +165,7 @@ export function liveValue(label: string, scope?: string): unknown {
  * the scan (writes create tags; reads of never-written tags error). Only
  * meaningful for VAR_EXTERNAL names; callers gate on the section. */
 export function liveMissing(name: string): boolean {
+	if (live.readOnly) return false;
 	return live.enabled && live.fresh && !(name.split(/[.[]/)[0].toLowerCase() in live.values);
 }
 

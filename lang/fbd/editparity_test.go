@@ -343,7 +343,7 @@ FBD
 END_FBD
 END_PROGRAM`
 	out := apply(t, src, mustOp(t, src, EditOp{Type: "duplicate",
-		Nodes: []string{"c:Out", "b:c.Out", "b:c.Out.1", "v:Ki", "k:0"}}))
+		Nodes: []string{"c:Out", "b:c.Out", "b:c.Out.1", "v:Ki", "k:c.Out.0"}}))
 	if !strings.Contains(out, "Out_copy := LIMIT(0.0, MUL(_, _, _), 100.0)\n") {
 		t.Errorf("coil + inline block copy garbled:\n%s", out)
 	}
@@ -357,11 +357,69 @@ END_PROGRAM`
 // refusing the whole batch; a batch of only those still reports.
 func TestEditDeleteBatchRideAlong(t *testing.T) {
 	out := apply(t, paritySrc, mustOp(t, paritySrc, EditOp{Type: "deleteNode",
-		Nodes: []string{"v:Start", "b:w.seal", "c:Run", "k:0", "b:w.hot", "c:Hot"}}))
+		Nodes: []string{"v:Start", "b:w.seal", "c:Run", "k:w.hot.1", "b:w.hot", "c:Hot"}}))
 	if strings.Contains(out, ":=") || strings.Contains(out, "OR(") {
 		t.Errorf("statements survived the batched delete:\n%s", out)
 	}
 	if _, err := ApplyEdit(paritySrc, EditOp{Type: "deleteNode", Nodes: []string{"v:Start"}}); err == nil {
 		t.Error("a lone input chip delete must still be refused")
+	}
+}
+
+func TestDuplicateStandaloneLiteral(t *testing.T) {
+	src := "PROGRAM Main\nFBD\n  t1 : TON(IN := Gate, PT := T#1s)\nEND_FBD\nEND_PROGRAM\n"
+	copy := apply(t, src, mustOp(t, src, EditOp{Type: "duplicate", Nodes: []string{"k:f.t1.PT"}}))
+	if !strings.Contains(copy, "constant1 = T#1s") || !strings.Contains(copy, "PT := T#1s") {
+		t.Fatalf("literal copy should leave the original in place:\n%s", copy)
+	}
+	graph, err := Graph(copy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copied string
+	for _, node := range graph.Nodes {
+		if node.Wire == "constant1" && node.Kind == "input" && strings.EqualFold(node.Label, "T#1s") {
+			copied = node.ID
+		}
+	}
+	if copied != "k:w.constant1" {
+		t.Fatalf("pasted constant has no stable source chip: %q", copied)
+	}
+	wired := apply(t, copy, mustOp(t, copy, EditOp{Type: "rewire", Source: copied, To: "f:t1", ToPin: "PT"}))
+	if !strings.Contains(wired, "PT := constant1") {
+		t.Fatalf("pasted constant is not wireable:\n%s", wired)
+	}
+	st, err := Transpile(wired)
+	if err != nil || !strings.Contains(st, "PT := T#1s") {
+		t.Fatalf("wire did not lower to the literal: %v\n%s", err, st)
+	}
+}
+
+func TestDuplicateNativeTimer(t *testing.T) {
+	src := "PROGRAM Main\nFBD\n  CALL CJ1_TIM(Gate, 7, 10); Lamp := Gate\nEND_FBD\nEND_PROGRAM\n"
+	graph, err := Graph(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var timer string
+	for _, node := range graph.Nodes {
+		if node.Call == "CJ1_TIM" {
+			timer = node.ID
+		}
+	}
+	if timer == "" {
+		t.Fatal("missing native timer")
+	}
+	out := apply(t, src, mustOp(t, src, EditOp{Type: "duplicate", Nodes: []string{timer}}))
+	if !strings.Contains(out, "CALL CJ1_TIM(_, _, 10);") || strings.Count(out, "Lamp := Gate") != 1 {
+		t.Fatalf("copy should open the input and timer slot, preserve the preset, and copy only the timer:\n%s", out)
+	}
+	if _, err := Graph(out); err != nil {
+		t.Fatal(err)
+	}
+	deleted := apply(t, src, mustOp(t, src, EditOp{Type: "deleteNode", Node: timer}))
+	moved := apply(t, deleted, mustOp(t, deleted, EditOp{Type: "duplicate", Nodes: []string{timer}, Text: src, KeepRefs: true}))
+	if strings.Count(moved, "CALL CJ1_TIM(Gate, 7, 10);") != 1 || strings.Count(moved, "Lamp := Gate") != 1 {
+		t.Fatalf("cut/paste should move exactly one call with its original slot:\n%s", moved)
 	}
 }

@@ -62,7 +62,7 @@ func (nl *netlist) prepareExec() error {
 	nl.execFirst = map[string]int{}
 	callOf := map[string]int{}
 	for i, n := range nl.nodes {
-		if n.isCall {
+		if n.isCall && !n.native {
 			callOf[n.inst] = i
 		}
 	}
@@ -234,7 +234,7 @@ func (nl *netlist) emitCoil(n node, enoDone map[string]bool) (string, error) {
 func (nl *netlist) order() ([]int, error) {
 	callOf := map[string]int{} // inst -> node index of its call
 	for i, n := range nl.nodes {
-		if n.isCall {
+		if n.isCall && !n.native {
 			callOf[n.inst] = i
 		}
 	}
@@ -363,7 +363,11 @@ func (nl *netlist) emitCall(n node) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		args = append(args, fmt.Sprintf("%s := %s", a.pin, e))
+		if nativeInstructions && n.native {
+			args = append(args, e)
+		} else {
+			args = append(args, fmt.Sprintf("%s := %s", a.pin, e))
+		}
 	}
 	if hidden {
 		args = append(args, "ENO => "+n.inst+"__ENO")

@@ -12,6 +12,7 @@
 // per-document into VS Code's editor lifecycle.
 
 import * as vscode from "vscode";
+import { showError } from "./errorPopup";
 import { nautCompose } from "./compose";
 import { followActiveDoc } from "./previewFollow";
 import { cliCommand, cliExecOptions, cliMissingMessage, isMissing } from "./cli";
@@ -26,6 +27,7 @@ import { handleDiagramLiveMessage } from "./diagramSelection";
 import { gateWebview } from "./webviewReady";
 import { findReferencesFromDiagram, isXrefMessage, onProjectTagsChange, postDescriptions } from "./diagramXref";
 import { apiFetch } from "./apiFetch";
+import { IS_WEB } from "./platform";
 
 /** Mirror of lang/fbd.Model — see lang/fbd/graph.go for the contract. */
 export type FbdModel = {
@@ -57,11 +59,13 @@ export type FbdEdge = {
 export type FbdEditOp = {
   type:
     | "setLiteral"
+    | "setPinLiteral"
     | "toggleNot"
     | "rewire"
     | "rename"
     | "deleteNode"
     | "insertStatement"
+    | "insertCJ1"
     | "setLayout"
     | "clearLayout"
     | "disconnect"
@@ -85,6 +89,8 @@ export type FbdEditOp = {
   source?: string;
   sourcePin?: string;
   text?: string;
+  mnemonic?: string;
+  args?: string;
   x?: number;
   y?: number;
   entries?: { node: string; x: number; y: number }[];
@@ -246,7 +252,7 @@ async function openPouSource(doc: vscode.TextDocument, pou: string): Promise<voi
   const re = new RegExp(String.raw`^[ \t]*FUNCTION_BLOCK[ \t]+` + pou + String.raw`\b`, "im");
   const composed = await nautCompose(doc.uri);
   if ("error" in composed) {
-    void vscode.window.showErrorMessage(composed.error);
+    void showError(composed.error);
     return;
   }
   const root = vscode.Uri.file(composed.ok.root);
@@ -310,7 +316,7 @@ async function postModel(webview: vscode.Webview, doc: vscode.TextDocument): Pro
   } else {
     // `source` rides along for the clipboard: a copy snapshots the text its
     // node ids resolve against, so a cut (or another file) can still paste.
-    void webview.postMessage({ type: "model", model: res.model, title: docTitle(doc), source });
+    void webview.postMessage({ type: "model", model: res.model, title: docTitle(doc), source, resource: doc.uri.toString(), desktopLiteralEdits: !IS_WEB });
     postDiagnostics(webview, doc);
     void postDescriptions(webview, doc);
   }
@@ -319,11 +325,11 @@ async function postModel(webview: vscode.Webview, doc: vscode.TextDocument): Pro
 /** Feed live controller values into the diagram for the webview's lifetime.
  * The same stream that drives text-editor pills fans out here, so the
  * diagram obeys the identical enable toggle and freshness window. */
-export function attachLiveValues(live: LiveValues | undefined, panel: vscode.WebviewPanel): void {
+export function attachLiveValues(live: LiveValues | undefined, panel: vscode.WebviewPanel, resource: () => vscode.Uri | undefined = () => undefined): void {
   if (!live) return;
   const sub = live.addConsumer((frame) => {
     void panel.webview.postMessage({ type: "liveValues", ...frame });
-  });
+  }, resource);
   panel.onDidDispose(() => sub.dispose());
 }
 
@@ -433,12 +439,12 @@ export class FbdPreview implements vscode.Disposable {
     const doc = await this.activeFbdDoc();
     if (!doc) return;
     if (doc.uri.scheme !== "file") {
-      void vscode.window.showErrorMessage("nautilus: FBD diff needs a file on disk");
+      void showError("nautilus: FBD diff needs a file on disk");
       return;
     }
     const baseSrc = await gitShowHead(doc.uri.fsPath);
     if (baseSrc === undefined) {
-      void vscode.window.showErrorMessage(
+      void showError(
         `nautilus: ${path.basename(doc.uri.fsPath)} has no committed version (not in git HEAD)`
       );
       return;
@@ -455,7 +461,7 @@ export class FbdPreview implements vscode.Disposable {
     const info = await fetchControllerProgram(doc.getText());
     if (!info) return;
     if (info.language !== "fbd") {
-      void vscode.window.showErrorMessage(
+      void showError(
         `nautilus: the controller runs this program as ${info.language ?? "st"} — use "Diff Program with Controller" for the text diff`
       );
       return;
@@ -475,7 +481,7 @@ export class FbdPreview implements vscode.Disposable {
     const doc = await this.activeFbdDoc();
     if (!doc) return;
     if (doc.uri.scheme !== "file") {
-      void vscode.window.showErrorMessage("nautilus: FBD diff needs a file on disk");
+      void showError("nautilus: FBD diff needs a file on disk");
       return;
     }
     const pair = await pickRevisions(doc.uri.fsPath);
@@ -534,7 +540,7 @@ export class FbdPreview implements vscode.Disposable {
     // The preview panel may have focus; fall back to the tracked document.
     const tracked = await sourceDocument(this.docUri);
     if (tracked) return tracked;
-    void vscode.window.showErrorMessage("nautilus: open a .fbd file first");
+    void showError("nautilus: open a .fbd file first");
     return undefined;
   }
 
@@ -555,7 +561,7 @@ export class FbdPreview implements vscode.Disposable {
     if ("error" in res) {
       this.post({ type: "error", message: res.error, title: docTitle(doc) });
     } else {
-      this.post({ type: "model", model: res.model, title: docTitle(doc), source });
+      this.post({ type: "model", model: res.model, title: docTitle(doc), source, resource: doc.uri.toString(), desktopLiteralEdits: !IS_WEB });
       postDiagnostics(this.panel.webview, doc);
       void postDescriptions(this.panel.webview, doc);
     }
@@ -610,7 +616,7 @@ export class FbdPreview implements vscode.Disposable {
     this.panel.webview.html = buildWebviewHtml(this.panel.webview, this.context.extensionUri, {
       forwardKeys: true,
     });
-    attachLiveValues(this.live, this.panel);
+    attachLiveValues(this.live, this.panel, () => this.docUri);
     const sync = addSyncTarget(this.panel.webview, () => this.docUri);
     this.panel.onDidDispose(() => sync.dispose());
   }
@@ -683,7 +689,7 @@ export class FbdEditorProvider implements vscode.CustomTextEditorProvider {
       diagSub.dispose();
       syncSub.dispose();
     });
-    attachLiveValues(this.live, panel);
+    attachLiveValues(this.live, panel, () => document.uri);
 
     await postModel(panel.webview, document);
   }
@@ -708,7 +714,7 @@ export async function fetchControllerProgram(localSrc: string): Promise<ProgramI
     if (!res.ok) throw new Error(res.statusText);
     return (await res.json()) as ProgramInfo;
   } catch {
-    void vscode.window.showErrorMessage(`nautilus: no controller at ${url}`);
+    void showError(`nautilus: no controller at ${url}`);
     return undefined;
   }
 }

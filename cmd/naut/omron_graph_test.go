@@ -98,7 +98,7 @@ func TestOmronLadderEditStarter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(graph.Rungs) != 1 || graph.CXT[graph.Rungs[0].Line].Path != rung {
+	if len(graph.Rungs) != 1 || !graph.Rungs[0].Terminal || graph.CXT[graph.Rungs[0].Line].Path != rung {
 		t.Fatalf("starter END rung has no editing target: %+v", graph.CXT)
 	}
 
@@ -120,7 +120,7 @@ func TestOmronLadderEditStarter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(graph.Rungs) != 2 || graph.Rungs[1].Elements[0].Fn != "END" {
+	if len(graph.Rungs) != 2 || graph.Rungs[0].Terminal || !graph.Rungs[1].Terminal || graph.Rungs[1].Elements[0].Fn != "END" {
 		t.Fatalf("expected logic followed by the terminal instruction: %+v", graph.Rungs)
 	}
 	form := graph.CXT[graph.Rungs[0].Line]
@@ -259,5 +259,38 @@ func TestOmronLadderDeleteReadOnlyRung(t *testing.T) {
 				t.Fatalf("deletion changed the surrounding CXT:\n%s", got)
 			}
 		})
+	}
+}
+
+// Keep this shared ladder helper in the omron*_test.go set built on Windows.
+// applyLdEdits applies `naut ld edit`'s 1-based, end-exclusive edits,
+// last first (they never overlap).
+func applyLdEdits(src string, edits []ld.TextEdit) string {
+	lines := strings.Split(src, "\n")
+	for i := len(edits) - 1; i >= 0; i-- {
+		e := edits[i]
+		head := lines[e.Line-1][:e.Col-1]
+		tail := ""
+		if e.EndLine-1 < len(lines) {
+			tail = lines[e.EndLine-1][e.EndCol-1:]
+		}
+		merged := strings.Split(head+e.NewText+tail, "\n")
+		rest := []string{}
+		if e.EndLine < len(lines) {
+			rest = lines[e.EndLine:]
+		}
+		lines = append(append(append([]string{}, lines[:e.Line-1]...), merged...), rest...)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestOmronLadderAppliesEditsAtOriginalOffsets(t *testing.T) {
+	source := "RUNG A B\r\nEND\r\n"
+	edits := []ld.TextEdit{
+		{Line: 1, Col: 6, EndLine: 1, EndCol: 7, NewText: "Ready"},
+		{Line: 1, Col: 8, EndLine: 1, EndCol: 9, NewText: "Run"},
+	}
+	if got, want := applyLdEdits(source, edits), "RUNG Ready Run\r\nEND\r\n"; got != want {
+		t.Fatalf("edited source = %q, want %q", got, want)
 	}
 }

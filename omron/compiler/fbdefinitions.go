@@ -42,19 +42,28 @@ func CompileCXPFBDefinitionSection(profile codec.Profile, doc *cxp.Document, res
 		}
 		seen[number] = true
 	}
-	result := &FBDefinitionSection{Resource: resource, Definitions: []*FBDefinition{}, Words: make([]uint32, 4), Records: []FBDefinitionRecordSpan{}}
-	result.Words[0] = uint32(len(sources))
+	definitions := make([]*FBDefinition, 0, len(sources))
 	for _, source := range sources {
 		definition, err := CompileCXPFBDefinition(profile, doc, source.Path, numbers[source.Name])
 		if err != nil {
 			return nil, err
 		}
+		definitions = append(definitions, definition)
+	}
+	return makeFBDefinitionSection(resource, definitions)
+}
+
+func makeFBDefinitionSection(resource string, definitions []*FBDefinition) (*FBDefinitionSection, error) {
+	result := &FBDefinitionSection{Resource: resource, Definitions: definitions, Words: []uint32{}, Records: []FBDefinitionRecordSpan{}}
+	if len(definitions) != 0 {
+		result.Words = []uint32{uint32(len(definitions)), 0, 0, 0}
+	}
+	for _, definition := range definitions {
 		if len(result.Words) > MaxInstructions-len(definition.RecordWords) {
 			return nil, ErrSourceLimit
 		}
-		result.Records = append(result.Records, FBDefinitionRecordSpan{Definition: source.Path, OffsetWords: len(result.Words), LengthWords: len(definition.RecordWords)})
+		result.Records = append(result.Records, FBDefinitionRecordSpan{Definition: definition.Definition, OffsetWords: len(result.Words), LengthWords: len(definition.RecordWords)})
 		result.Words = append(result.Words, definition.RecordWords...)
-		result.Definitions = append(result.Definitions, definition)
 	}
 	return result, nil
 }

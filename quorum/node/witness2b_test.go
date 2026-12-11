@@ -36,9 +36,12 @@ func TestLoopbackAWitnessReplyCountsOnlyUnderItsIncarnation(t *testing.T) {
 	// The witness's certificate now names another incarnation than its
 	// replies carry.
 	c.witCertLie.Store(1)
-	for _, id := range []quorum.NodeID{"a", "b"} {
-		c.elector(id).CloseIdle()
-	}
+	// A restart drops every connection at the witness's end. CloseIdle
+	// alone left one that was in use at that moment (#1120, CI on #1401):
+	// it kept the old certificate, the counted one, so nothing closed it
+	// and the controllers never met the other.
+	c.stopWitness()
+	c.startWitness()
 	time.Sleep(6 * c.lease)
 	if age := heard(); age >= 0 && age < 4*c.lease {
 		t.Errorf("%s heard the witness %v ago under a certificate naming witness@%d: its reply counted", who, age, inc+1)
@@ -111,10 +114,27 @@ func TestLoopbackAnUnboundWitnessRefusalRaisesNothing(t *testing.T) {
 	c.stopWitness()
 	c.setLease(WitnessID, loopLease/2)
 	c.startWitness()
+	lie := time.Now()
 	for _, id := range []quorum.NodeID{"a", "b"} {
 		c.elector(id).CloseIdle()
 	}
-	c.steady(who, 6)
+	if raceOn {
+		// With the witness uncounted the leader rests on its peer's vote
+		// alone, and under -race on a loaded runner four renewals in a row
+		// can miss their lease/8 (#1120: CI run 45912113980, calls back 30
+		// to 110 ms past their deadline). A lapse is allowed here; what the
+		// test is for is the lease reports, checked below either way. The
+		// pair must still lead.
+		time.Sleep(leases(6))
+		c.waitLeader(leases(20))
+	} else {
+		c.steady(who, 6)
+	}
+	// The refusals the test is about reached both controllers, more than
+	// once each (a raise follows its refusal at once, long before the next).
+	c.waitFor("the witness to refuse both controllers' votes by its lease, under the uncounted certificate", leases(20), func() bool {
+		return c.leaseRefusals("a", lie) >= 2 && c.leaseRefusals("b", lie) >= 2
+	})
 	for _, id := range []quorum.NodeID{"a", "b"} {
 		c.noLeaseReports(id, from[id])
 	}
@@ -125,6 +145,75 @@ func TestLoopbackAnUnboundWitnessRefusalRaisesNothing(t *testing.T) {
 	for _, id := range []quorum.NodeID{"a", "b"} {
 		c.waitLease(id, WitnessID, false, "longer than this witness's")
 	}
+}
+
+// A refusal by status under an uncounted witness certificate closes the
+// kept connections too (#1120, the unbound refusal): it has no reply to
+// bind, and a kept connection would keep that certificate for as long as
+// the witness only refuses, so the controller would never hear the
+// refusal under the right one. A refusal under witness@0 and a body that
+// is not the witness's reply close them the same way. At most once a
+// lease (the client is shared with the peer's votes, and a witness at
+// another incarnation refuses every vote until an operator acts), and
+// never on no answer at all (a timeout: no certificate to drop).
+func TestAnUnboundWitnessRefusalClosesTheConnections(t *testing.T) {
+	newE := func(now *quorum.Instant) (*Elector, *closeSpy) {
+		spy := &closeSpy{}
+		e := &Elector{o: Options{Witness: WitnessID, Lease: loopLease}, log: slog.Default(), now: func() quorum.Instant { return *now },
+			call: caller{tls: true, client: &http.Client{Transport: spy}}}
+		e.adopted.Store(7)
+		return e, spy
+	}
+	lease409 := &statusError{code: http.StatusConflict, reason: "lease"}
+	for _, c := range []struct {
+		name string
+		cn   string
+		body []byte
+		err  error
+	}{
+		{"a 409 lease under another incarnation", "witness@8", nil, lease409},
+		{"a 409 term-jump under witness@0", "witness@0", nil, &statusError{code: http.StatusConflict, reason: "term-jump"}},
+		{"a body that is not a reply", "witness@8", []byte("not a reply"), nil},
+	} {
+		now := quorum.Instant(0)
+		e, spy := newE(&now)
+		e.unboundWitnessReply(WitnessID, c.cn, c.body, c.err)
+		if spy.closed != 1 {
+			t.Errorf("%s: %d closes, want 1", c.name, spy.closed)
+		}
+	}
+
+	now := quorum.Instant(0)
+	e, spy := newE(&now)
+	e.unboundWitnessReply(WitnessID, "", nil, context.DeadlineExceeded)
+	if spy.closed != 0 {
+		t.Fatalf("no answer (a timeout): %d closes, want none", spy.closed)
+	}
+	e.unboundWitnessReply(WitnessID, "witness@8", nil, lease409)
+	now = now.Add(loopLease - time.Millisecond)
+	e.unboundWitnessReply(WitnessID, "witness@8", nil, lease409)
+	if spy.closed != 1 {
+		t.Fatalf("two refusals inside a lease: %d closes, want 1", spy.closed)
+	}
+	now = now.Add(time.Millisecond)
+	e.unboundWitnessReply(WitnessID, "witness@8", nil, lease409)
+	if spy.closed != 2 {
+		t.Fatalf("a refusal a lease after the close: %d closes, want 2", spy.closed)
+	}
+}
+
+// leaseRefusals counts id's votes to the witness, sent since, that it
+// refused by its lease (a 409 "lease").
+func (c *cluster) leaseRefusals(id quorum.NodeID, since time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, v := range c.votes {
+		if v.from == id && v.to == WitnessID && v.done && !v.at.Before(since) && strings.HasPrefix(v.verdict, "409 lease") {
+			n++
+		}
+	}
+	return n
 }
 
 // closeSpy counts CloseIdleConnections.
@@ -153,5 +242,23 @@ func TestARefusedWitnessReplyClosesTheConnections(t *testing.T) {
 	}
 	if e.witnessBound(WitnessID, "witness@8", quorum.Reply{Incarnation: 7}) || spy.closed != 2 {
 		t.Fatalf("a reply under another incarnation's certificate: closes %d", spy.closed)
+	}
+}
+
+// A witness reply counts only when it carries the incarnation its
+// certificate names (#710 2b), even when that certificate is the adopted
+// incarnation's: the adoption check (witnessOpOK) reads the certificate
+// alone, so this is the case only the binding refuses. (The loopback test
+// above, a certificate naming another incarnation than the adopted one,
+// is refused by the adoption check too, #1096.)
+func TestAReplyCarryingAnotherIncarnationThanItsCertificateDoesNotCount(t *testing.T) {
+	spy := &closeSpy{}
+	e := &Elector{o: Options{Witness: WitnessID}, log: slog.Default(), call: caller{tls: true, client: &http.Client{Transport: spy}}}
+	e.adopted.Store(7)
+	if e.witnessReplyCounts(WitnessID, "witness@7", quorum.Reply{From: WitnessID, To: "b", Incarnation: 8}) {
+		t.Fatal("a reply carrying incarnation 8 under the adopted witness@7's certificate counted")
+	}
+	if !e.witnessReplyCounts(WitnessID, "witness@7", quorum.Reply{From: WitnessID, To: "b", Incarnation: 7}) {
+		t.Fatal("a bound reply from the adopted incarnation does not count")
 	}
 }

@@ -3,6 +3,7 @@ package st
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -63,6 +64,19 @@ type LowerOpts struct {
 	// an undeclared identifier that names another program's variable say
 	// that programs share only tags (#327). See PeerProgram.
 	Peers []PeerProgram
+	// Written, when set, gives the program body WRITTEN(<path>), the
+	// expression stage's built-in (#1458; one-struct-model §10): the call
+	// lowers to the id Written returns for the path, which the host answers
+	// through ir.LeafWritten, and the argument is never read as a value.
+	// Only the expr: members' compile sets it, so WRITTEN is no name a
+	// program loses: a FUNCTION, block or tag of that name is refused only
+	// by an expression that calls WRITTEN. FUNCTION and block bodies never
+	// have it.
+	Written func(path string) (int, error)
+	// Accepted, when set, gives the program body ACCEPTED(<path>), the
+	// expression stage's other built-in (one-struct-model §8): as Written,
+	// answered through ir.LeafAccepted, for a both: leaf.
+	Accepted func(path string) (int, error)
 }
 
 // Lower converts a parsed ST program into typed IR.
@@ -138,6 +152,7 @@ func LowerWithOpts(prog *Program, opts LowerOpts) (*ir.Program, error) {
 	}
 
 	l := newLowerer(prog, combined)
+	l.isProgram = prog.Name != ""
 	l.userFuncs = combinedFuncs
 	l.implicitGlobals = opts.ImplicitGlobals
 	l.tagTypes = opts.TagTypes
@@ -149,6 +164,8 @@ func LowerWithOpts(prog *Program, opts LowerOpts) (*ir.Program, error) {
 	}
 	l.peers = opts.Peers
 	l.warn = dedupWarn(opts.Warn)
+	l.written = opts.Written
+	l.accepted = opts.Accepted
 	// Seed the file's TYPE table with any the caller supplies (a separately
 	// compiled library), then resolve this file's own TYPE block. Both are
 	// in scope for the POUs below — a FUNCTION_BLOCK pin may name a UDT.
@@ -182,6 +199,18 @@ func LowerWithOpts(prog *Program, opts LowerOpts) (*ir.Program, error) {
 			return nil, err
 		}
 	}
+	// A block that holds itself, directly or through other blocks (A holds
+	// B, B holds A), has no finite instance: refuse it by name here, not
+	// overflow the stack building one (#1568).
+	if err := fbHoldCycle(prog.FBDecls, inFile); err != nil {
+		return nil, err
+	}
+	// The FBs' structured initializers go before the FUNCTION signatures:
+	// a FUNCTION local of an FB type starts as a copy of the instance its
+	// declaration builds, which needs the FB's own initializers applied.
+	if err := l.runDeferredInits(); err != nil {
+		return nil, err
+	}
 	for _, fd := range prog.FuncDecls {
 		if err := populateFuncSignature(fd, inFileFuncs[fd.Name], l); err != nil {
 			return nil, err
@@ -199,6 +228,9 @@ func LowerWithOpts(prog *Program, opts LowerOpts) (*ir.Program, error) {
 	}
 	body, err := l.lowerStmts(prog.Statements)
 	if err != nil {
+		return nil, err
+	}
+	if err := l.checkInstUses(); err != nil {
 		return nil, err
 	}
 	l.irProg.Body = body
@@ -252,7 +284,37 @@ func populateFBSignature(fbDecl *FunctionBlockDecl, def *ir.FBDef, env *lowerer)
 				return err
 			}
 			slot := ir.FBSlot{Name: vd.Name, Type: t, Constant: vb.Constant, Temp: vb.Kind == "VAR_TEMP"}
-			if vd.Initial != nil && vb.Kind != "VAR_IN_OUT" {
+			if si, ok := vd.Initial.(*StructInit); ok && vb.Kind != "VAR_IN_OUT" {
+				// A structured initializer builds an instance or a structure
+				// of types this pass may not have finished yet (an FB declared
+				// further down): it is applied once every signature is
+				// (runDeferredInits), the slot found again by its place.
+				kind, index := vb.Kind, 0
+				switch kind {
+				case "VAR_INPUT":
+					index = len(def.Inputs)
+				case "VAR_OUTPUT":
+					index = len(def.Outputs)
+				default:
+					index = len(def.Internals)
+				}
+				vd, t := vd, t
+				env.deferInit(def, t, func() error {
+					v, err := sig.constValue(si, t)
+					if err != nil {
+						return errAt(vd.Pos, fmt.Errorf("FUNCTION_BLOCK %s VAR %s initial: %w", fbDecl.Name, vd.Name, err))
+					}
+					switch kind {
+					case "VAR_INPUT":
+						def.Inputs[index].Init = v
+					case "VAR_OUTPUT":
+						def.Outputs[index].Init = v
+					default:
+						def.Internals[index].Init = v
+					}
+					return nil
+				})
+			} else if vd.Initial != nil && vb.Kind != "VAR_IN_OUT" {
 				// The instance starts here (ir.NewFBInstance); dropping it
 				// left every initialised FB variable — a VAR CONSTANT most
 				// visibly — reading zero.
@@ -271,9 +333,8 @@ func populateFBSignature(fbDecl *FunctionBlockDecl, def *ir.FBDef, env *lowerer)
 			case "VAR_OUTPUT":
 				def.Outputs = append(def.Outputs, slot)
 			case "VAR_IN_OUT":
-				if t.Kind == ir.TypeFB {
-					return errAt(vd.Pos, fmt.Errorf("FUNCTION_BLOCK %s VAR_IN_OUT %s: a function-block instance cannot be passed by reference", fbDecl.Name, vd.Name))
-				}
+				// A block type is passed by reference (IEC 61131-3 ed.3, a
+				// Logix AOI InOut of an AOI type): ir.FBRef, bound per call.
 				if vd.Initial != nil {
 					return errAt(vd.Pos, fmt.Errorf("FUNCTION_BLOCK %s VAR_IN_OUT %s: no initial value — the caller's variable supplies it", fbDecl.Name, vd.Name))
 				}
@@ -298,35 +359,20 @@ func populateFBSignature(fbDecl *FunctionBlockDecl, def *ir.FBDef, env *lowerer)
 // VAR_INPUT ‖ VAR_OUTPUT ‖ VAR_IN_OUT ‖ VAR so the resulting Slots match
 // FBInstance.Slots (FBDef.AllSlots) index-for-index.
 func lowerFBBody(fbDecl *FunctionBlockDecl, def *ir.FBDef, env *lowerer) error {
-	var inputBlocks, outputBlocks, inoutBlocks, internalBlocks, globalBlocks []VarBlock
-	for _, vb := range fbDecl.VarBlocks {
-		switch vb.Kind {
-		case "VAR_INPUT":
-			inputBlocks = append(inputBlocks, vb)
-		case "VAR_OUTPUT":
-			outputBlocks = append(outputBlocks, vb)
-		case "VAR_IN_OUT":
-			inoutBlocks = append(inoutBlocks, vb)
-		case "VAR_GLOBAL", "VAR_EXTERNAL":
-			globalBlocks = append(globalBlocks, vb)
-		default:
-			internalBlocks = append(internalBlocks, vb)
-		}
-	}
-	var blocks []VarBlock
-	blocks = append(blocks, inputBlocks...)
-	blocks = append(blocks, outputBlocks...)
-	blocks = append(blocks, inoutBlocks...)
-	blocks = append(blocks, internalBlocks...)
-	blocks = append(blocks, globalBlocks...)
-
-	bodyProg := &Program{Name: fbDecl.Name, VarBlocks: blocks, Statements: fbDecl.Statements}
+	// Declared in source order, so an initializer names a VAR CONSTANT
+	// declared ahead of it (IEC); the slots keep FBVarBlocks' order, the
+	// one FBDef.AllSlots has.
+	bodyProg := &Program{Name: fbDecl.Name, VarBlocks: fbDecl.VarBlocks, Statements: fbDecl.Statements}
 	sub := env.child(bodyProg)
+	sub.slotPlan = slotPlanFor(FBVarBlocks(fbDecl))
 	if err := sub.collectVars(); err != nil {
 		return fmt.Errorf("FUNCTION_BLOCK %s: %w", fbDecl.Name, err)
 	}
 	stmts, err := sub.lowerStmts(fbDecl.Statements)
 	if err != nil {
+		return fmt.Errorf("FUNCTION_BLOCK %s: %w", fbDecl.Name, err)
+	}
+	if err := sub.checkInstUses(); err != nil {
 		return fmt.Errorf("FUNCTION_BLOCK %s: %w", fbDecl.Name, err)
 	}
 	sub.irProg.Body = stmts
@@ -448,6 +494,9 @@ func lowerFuncBody(decl *FunctionDecl, def *ir.FuncDef, env *lowerer) error {
 	if err != nil {
 		return fmt.Errorf("FUNCTION %s: %w", decl.Name, err)
 	}
+	if err := sub.checkInstUses(); err != nil {
+		return fmt.Errorf("FUNCTION %s: %w", decl.Name, err)
+	}
 	sub.irProg.Body = stmts
 	bodyIR := sub.irProg
 	// Every local of a FUNCTION — VAR_TEMP included — is already
@@ -460,21 +509,97 @@ func lowerFuncBody(decl *FunctionDecl, def *ir.FuncDef, env *lowerer) error {
 	return nil
 }
 
+// deferredInit is a FUNCTION_BLOCK slot's structured initializer, applied
+// once every signature is resolved: apply builds the value; needs lists
+// the FB types it builds instances of, whose own initializers must be
+// applied first (a NewFBInstance copies its slots' initial values).
+type deferredInit struct {
+	apply func() error
+	needs []*ir.FBDef
+}
+
+func (l *lowerer) deferInit(def *ir.FBDef, t *ir.Type, apply func() error) {
+	if l.deferred == nil {
+		l.deferred = map[*ir.FBDef][]deferredInit{}
+	}
+	l.deferred[def] = append(l.deferred[def], deferredInit{apply: apply, needs: fbTypesIn(t, nil)})
+}
+
+// fbTypesIn lists the FB definitions a value of t holds instances of.
+func fbTypesIn(t *ir.Type, out []*ir.FBDef) []*ir.FBDef {
+	switch {
+	case t == nil:
+	case t.Kind == ir.TypeFB && t.FB != nil:
+		out = append(out, t.FB)
+	case t.Kind == ir.TypeArray && t.Elem != nil:
+		out = fbTypesIn(t.Elem, out)
+	case t.Kind == ir.TypeStruct && t.Struct != nil:
+		for _, f := range t.Struct.Fields {
+			out = fbTypesIn(f.Type, out)
+		}
+	}
+	return out
+}
+
+// runDeferredInits applies every FUNCTION_BLOCK's structured initializers,
+// each FB's after those of the FBs it holds instances of.
+func (l *lowerer) runDeferredInits() error {
+	done := map[*ir.FBDef]bool{}
+	var run func(def *ir.FBDef) error
+	run = func(def *ir.FBDef) error {
+		if done[def] {
+			return nil
+		}
+		done[def] = true
+		for _, d := range l.deferred[def] {
+			for _, n := range d.needs {
+				if err := run(n); err != nil {
+					return err
+				}
+			}
+			if err := d.apply(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	defs := make([]*ir.FBDef, 0, len(l.deferred))
+	for def := range l.deferred {
+		defs = append(defs, def)
+	}
+	sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
+	for _, def := range defs {
+		if err := run(def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type lowerer struct {
-	prog   *Program
-	irProg *ir.Program
+	// slotPlan, when set, is each slot variable's index (by ir.NameKey),
+	// for a POU whose blocks are declared in a different order than its
+	// slots lie (lowerFBBody).
+	slotPlan map[string]int
+	// deferred holds FUNCTION_BLOCK slots' structured initializers until
+	// every signature is resolved (runDeferredInits).
+	deferred map[*ir.FBDef][]deferredInit
+	prog     *Program
+	irProg   *ir.Program
 	// scope is keyed by ir.NameKey — identifiers are case-insensitive — and
 	// each symbol carries its declared spelling; use lookup, not an index.
 	scope           map[string]symbol
 	types           map[string]*ir.Type
-	userFBs         map[string]*ir.FBDef   // optional; consulted for FB type resolution
-	userFuncs       map[string]*ir.FuncDef // optional; consulted at call sites for bare-name lookup
-	implicitGlobals map[string]*ir.Type    // optional; PLC project vars surfaced as globals
-	tagTypes        map[string]*ir.Type    // optional; tags whose type the project states
-	untypedTags     map[string]string      // NameKey → spelling: project tags with no knowable type
-	tagTypeErrs     map[string]error       // NameKey → why the tag's stated type: did not resolve
-	warn            func(LowerWarning)     // optional; see LowerOpts.Warn
-	peers           []PeerProgram          // optional; the project's other programs, for diagnostics only
+	userFBs         map[string]*ir.FBDef      // optional; consulted for FB type resolution
+	userFuncs       map[string]*ir.FuncDef    // optional; consulted at call sites for bare-name lookup
+	implicitGlobals map[string]*ir.Type       // optional; PLC project vars surfaced as globals
+	tagTypes        map[string]*ir.Type       // optional; tags whose type the project states
+	untypedTags     map[string]string         // NameKey → spelling: project tags with no knowable type
+	tagTypeErrs     map[string]error          // NameKey → why the tag's stated type: did not resolve
+	warn            func(LowerWarning)        // optional; see LowerOpts.Warn
+	peers           []PeerProgram             // optional; the project's other programs, for diagnostics only
+	written         func(string) (int, error) // optional; LowerOpts.Written, this POU only (child never copies it)
+	accepted        func(string) (int, error) // optional; LowerOpts.Accepted, likewise
 	// returnSlot, when >= 0, marks the slot the bare function-name
 	// identifier should bind to inside a FUNCTION body so `Name := value`
 	// assigns the return value rather than failing as undeclared.
@@ -489,6 +614,12 @@ type lowerer struct {
 	// enums are the enumerated types in scope, for resolving an unqualified
 	// member name (Run for Mode#Run) — see lowerEnumMember.
 	enums []*ir.Type
+	// isProgram marks the lowerer of the file's PROGRAM (not a block's or
+	// a FUNCTION's body): only a PROGRAM may call a global block instance.
+	// instUses are this POU's member accesses on global block instances,
+	// checked once its body is lowered (globalinst.go).
+	isProgram bool
+	instUses  []instUse
 	// hint is the type the expression being lowered is expected to have
 	// (an assignment's target, the other side of a comparison, a CASE
 	// selector): it settles an unqualified enumeration member that two
@@ -761,33 +892,260 @@ func (l *lowerer) declareConst(vb VarBlock, vd VarDecl, table map[string]constSy
 // left as shells: structs (in a second pass, so fields can reference peer
 // UDTs) and aliases.
 func (l *lowerer) collectTypes() error {
+	done := map[string]bool{}
 	for _, td := range l.prog.TypeDecls {
-		t := l.types[td.Name]
-		switch body := td.Type.(type) {
-		case *EnumType:
-			continue // resolved by collectTypeShells
-		case *StructType:
-			for i, f := range body.Fields {
-				ft, err := l.resolveType(f.Type)
-				if err != nil {
-					return errAt(f.Pos, fmt.Errorf("TYPE %s field %q: %w", td.Name, f.Name, err))
-				}
-				init, err := l.fieldInit(f, ft)
-				if err != nil {
-					return errAt(f.Pos, fmt.Errorf("TYPE %s field %q initial: %w", td.Name, f.Name, err))
-				}
-				t.Struct.Fields = append(t.Struct.Fields, ir.StructField{Name: f.Name, Type: ft, Init: init})
-				t.Struct.FieldIndex[f.Name] = i
-			}
-		default:
-			resolved, err := l.resolveType(td.Type)
-			if err != nil {
-				return errAt(td.Pos, fmt.Errorf("TYPE %s: %w", td.Name, err))
-			}
-			*t = *resolved
+		if err := l.collectType(td, done, nil); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// collectType resolves one program-level TypeDecl. A struct that extends
+// another first resolves its base (chain tracks the structs being resolved,
+// to name a cycle), then lists the base's members before its own.
+func (l *lowerer) collectType(td TypeDecl, done map[string]bool, chain []string) error {
+	if done[td.Name] {
+		return nil
+	}
+	t := l.types[td.Name]
+	switch body := td.Type.(type) {
+	case *EnumType:
+		done[td.Name] = true
+		return nil // resolved by collectTypeShells
+	case *StructType:
+		for _, c := range chain {
+			if c == td.Name {
+				return errAt(td.Pos, fmt.Errorf("TYPE %s: STRUCT EXTENDS is a cycle: %s", td.Name, strings.Join(append(chain, td.Name), " -> ")))
+			}
+		}
+		chain = append(chain, td.Name)
+		base, err := l.structBase(td, body)
+		if err != nil {
+			return err
+		}
+		own := map[string]Pos{}
+		if base != nil {
+			if err := l.collectType(*base, done, chain); err != nil {
+				return err
+			}
+			bt := l.types[base.Name]
+			t.Struct.Base = base.Name
+			for i, f := range bt.Struct.Fields {
+				t.Struct.Fields = append(t.Struct.Fields, ir.StructField{Name: f.Name, Type: f.Type, Init: ir.CopyValue(f.Init)})
+				t.Struct.FieldIndex[f.Name] = i
+			}
+			for _, f := range body.Fields {
+				if i, ok := bt.Struct.FieldOf(f.Name); ok {
+					return errAt(f.Pos, fmt.Errorf("TYPE %s field %q repeats %s's member %q, declared in %s: rename %s's member, or drop it to keep the one from %s",
+						td.Name, f.Name, base.Name, bt.Struct.Fields[i].Name, l.memberOrigin(*base, bt.Struct.Fields[i].Name), td.Name, base.Name))
+				}
+			}
+		}
+		for _, f := range body.Fields {
+			if first, dup := own[strings.ToLower(f.Name)]; dup && base != nil {
+				return errAt(f.Pos, fmt.Errorf("TYPE %s field %q is declared twice (first at line %d)", td.Name, f.Name, first.Line))
+			}
+			own[strings.ToLower(f.Name)] = f.Pos
+			ft, err := l.resolveType(f.Type)
+			if err != nil {
+				return errAt(f.Pos, fmt.Errorf("TYPE %s field %q: %w", td.Name, f.Name, err))
+			}
+			if _, ok := f.Initial.(*StructInit); ok {
+				// A (Name := ...) list folds over the member type's own
+				// members, so that TYPE is resolved first, wherever it is
+				// declared.
+				if err := l.collectMemberType(f, ft, done, chain); err != nil {
+					return err
+				}
+			}
+			init, err := l.fieldInit(f, ft)
+			if err != nil {
+				return errAt(f.Pos, fmt.Errorf("TYPE %s field %q initial: %w", td.Name, f.Name, err))
+			}
+			t.Struct.Fields = append(t.Struct.Fields, ir.StructField{Name: f.Name, Type: ft, Init: init})
+			t.Struct.FieldIndex[f.Name] = len(t.Struct.Fields) - 1
+		}
+	default:
+		resolved, err := l.resolveType(td.Type)
+		if err != nil {
+			return errAt(td.Pos, fmt.Errorf("TYPE %s: %w", td.Name, err))
+		}
+		*t = *resolved
+	}
+	done[td.Name] = true
+	return nil
+}
+
+// collectMemberType resolves every STRUCT TYPE a member's structured
+// initializer folds over: the member's type and each structure it holds
+// by value, through arrays, at any depth, wherever this file declares
+// them. A structure that holds itself is a cycle.
+func (l *lowerer) collectMemberType(f VarDecl, ft *ir.Type, done map[string]bool, chain []string) error {
+	return l.collectHeld(f, ft, done, chain, map[*ir.Type]bool{})
+}
+
+func (l *lowerer) collectHeld(f VarDecl, ft *ir.Type, done map[string]bool, chain []string, seen map[*ir.Type]bool) error {
+	switch {
+	case ft == nil:
+		return nil
+	case ft.Kind == ir.TypeArray:
+		return l.collectHeld(f, ft.Elem, done, chain, seen)
+	case ft.Kind != ir.TypeStruct || seen[ft]:
+		return nil
+	}
+	seen[ft] = true
+	for _, td := range l.prog.TypeDecls {
+		if l.types[td.Name] != ft || done[td.Name] {
+			continue
+		}
+		for _, c := range chain {
+			if c == td.Name {
+				return errAt(f.Pos, fmt.Errorf("TYPE %s: a STRUCT cannot hold itself: %s", chain[0], strings.Join(append(chain, td.Name), " -> ")))
+			}
+		}
+		if err := l.collectType(td, done, chain); err != nil {
+			return err
+		}
+		break
+	}
+	if ft.Struct == nil {
+		return nil
+	}
+	for _, m := range ft.Struct.Fields {
+		if err := l.collectHeld(f, m.Type, done, chain, seen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// structBase finds the TYPE a struct extends, or nil when it extends none.
+// The base must be a STRUCT declared as a TYPE.
+func (l *lowerer) structBase(td TypeDecl, body *StructType) (*TypeDecl, error) {
+	if body.Base == "" {
+		return nil, nil
+	}
+	for i := range l.prog.TypeDecls {
+		b := l.prog.TypeDecls[i]
+		if !strings.EqualFold(b.Name, body.Base) {
+			continue
+		}
+		if _, ok := b.Type.(*StructType); !ok {
+			return nil, errAt(body.BasePos, fmt.Errorf("TYPE %s: STRUCT EXTENDS %s, but %s (line %d) is not a STRUCT; only a STRUCT can be extended",
+				td.Name, body.Base, b.Name, b.Pos.Line))
+		}
+		return &b, nil
+	}
+	return nil, errAt(body.BasePos, fmt.Errorf("TYPE %s: STRUCT EXTENDS %s, but no TYPE %s is declared; declare it as a STRUCT, or import it", td.Name, body.Base, body.Base))
+}
+
+// memberOrigin says where a member was declared, following the extends
+// chain to the struct that owns it: "Motor (line 3)".
+func (l *lowerer) memberOrigin(td TypeDecl, member string) string {
+	for depth := 0; depth < 64; depth++ {
+		body, _ := td.Type.(*StructType)
+		if body == nil {
+			break
+		}
+		for _, f := range body.Fields {
+			if strings.EqualFold(f.Name, member) {
+				return fmt.Sprintf("%s (line %d)", td.Name, f.Pos.Line)
+			}
+		}
+		next, err := l.structBase(td, body)
+		if err != nil || next == nil {
+			break
+		}
+		td = *next
+	}
+	return td.Name
+}
+
+// structInit folds a structured initialization (IEC 61131-3: `t : TON
+// := (PT := T#5S);`) to the instance or structure it starts as. A
+// function block takes its inputs and outputs (an output too: a latch
+// can start set); its internals are its own business. Members the list
+// leaves out start at their declared initial value, or zero.
+func (l *lowerer) structInit(si *StructInit, t *ir.Type) (ir.Value, error) {
+	switch {
+	case t != nil && t.Kind == ir.TypeFB && t.FB != nil:
+		return l.structInitOn(si, t, ir.Value{Kind: ir.TypeFB, FB: ir.NewFBInstance(t.FB)})
+	case t != nil && t.Kind == ir.TypeStruct && t.Struct != nil:
+		return l.structInitOn(si, t, ir.Zero(t))
+	}
+	return ir.Value{}, errNode(si, fmt.Errorf("a (Name := …) initial value is for a function block instance or a STRUCT, not a %s", t))
+}
+
+// structInitOn applies si's members over base: the value the variable (or
+// the member, for a nested list) starts at without them — its declared
+// initial value, so a nested list changes only what it names.
+func (l *lowerer) structInitOn(si *StructInit, t *ir.Type, base ir.Value) (ir.Value, error) {
+	type member struct {
+		name string
+		typ  *ir.Type
+	}
+	var members []member
+	var slots []ir.Value
+	what := ""
+	pins := 0
+	switch {
+	case t.Kind == ir.TypeFB && base.FB != nil:
+		base = ir.CloneValue(base)
+		for _, s := range t.FB.AllSlots() {
+			members = append(members, member{s.Name, s.Type})
+		}
+		slots, what, pins = base.FB.Slots, t.FB.Name, len(t.FB.Inputs)+len(t.FB.Outputs)
+	case t.Kind == ir.TypeStruct && base.Fld != nil:
+		base = ir.CloneValue(base)
+		for _, f := range t.Struct.Fields {
+			members = append(members, member{f.Name, f.Type})
+		}
+		slots, what, pins = base.Fld, t.String(), len(t.Struct.Fields)
+	default:
+		return ir.Value{}, errNode(si, fmt.Errorf("a (Name := …) initial value is for a function block instance or a STRUCT, not a %s", t))
+	}
+	seen := map[string]bool{}
+	for _, f := range si.Fields {
+		k := strings.ToLower(f.Name)
+		if seen[k] {
+			return ir.Value{}, errAt(f.Pos, fmt.Errorf("%s is given twice", f.Name))
+		}
+		seen[k] = true
+		i := -1
+		for j, m := range members {
+			if strings.EqualFold(m.name, f.Name) {
+				i = j
+			}
+		}
+		if i < 0 {
+			if t.Kind == ir.TypeFB {
+				return ir.Value{}, errAt(f.Pos, fmt.Errorf("%s has no input or output %s", what, f.Name))
+			}
+			return ir.Value{}, errAt(f.Pos, fmt.Errorf("%s has no member %s", what, f.Name))
+		}
+		if i >= pins {
+			return ir.Value{}, errAt(f.Pos, fmt.Errorf("%s.%s is not an input or an output: only those take an initial value", what, f.Name))
+		}
+		mt := members[i].typ
+		var v ir.Value
+		var err error
+		if nested, ok := f.Value.(*StructInit); ok {
+			v, err = l.structInitOn(nested, mt, slots[i])
+		} else {
+			v, err = l.constValue(f.Value, mt)
+		}
+		if err != nil {
+			return ir.Value{}, errAt(f.Pos, fmt.Errorf("%s: %w", f.Name, err))
+		}
+		// The literal path folds a literal as itself: a member takes only
+		// a value of its own type (as fieldInit requires).
+		if v.Kind != mt.Kind {
+			return ir.Value{}, errAt(f.Pos, fmt.Errorf("%s: cannot initialise a %s with a %s", f.Name, mt, v.Kind))
+		}
+		slots[i] = v
+	}
+	return base, nil
 }
 
 // fieldInit folds a STRUCT member's declared initial value (`Temp : REAL :=
@@ -802,6 +1160,12 @@ func (l *lowerer) fieldInit(f VarDecl, ft *ir.Type) (ir.Value, error) {
 	}
 	if ft.Kind == ir.TypeFB {
 		return ir.Value{}, fmt.Errorf("a function-block member takes no initial value")
+	}
+	if containsFB(ft) {
+		// The TYPEs resolve before the blocks' signatures, so an instance
+		// built here would be an empty shell. A variable of the structure
+		// takes the initializer instead.
+		return ir.Value{}, fmt.Errorf("a member holding a function-block instance takes no initial value; give it where a variable of %s is declared", ft)
 	}
 	v, err := l.constValue(f.Initial, ft)
 	if err != nil {
@@ -871,6 +1235,9 @@ func (l *lowerer) resolveType(te TypeExpr) (*ir.Type, error) {
 		}
 		return current, nil
 	case *StructType:
+		if t.Base != "" {
+			return nil, fmt.Errorf("STRUCT EXTENDS %s is only allowed in a TYPE declaration; declare the struct as a TYPE and use its name here", t.Base)
+		}
 		def := &ir.StructDef{FieldIndex: map[string]int{}}
 		for i, f := range t.Fields {
 			ft, err := l.resolveType(f.Type)
@@ -965,7 +1332,11 @@ func evalConstValue(e Expression, t *ir.Type) (ir.Value, error) {
 	case *StringLit:
 		return ir.StringVal(n.Value), nil
 	case *TimeLit:
-		return ir.TimeVal(int64(ParseTimeMs(n.Raw))), nil
+		ms, err := ParseTime(n.Raw)
+		if err != nil {
+			return ir.Value{}, errNode(n, err)
+		}
+		return ir.TimeVal(ms), nil
 	case *TypedLit:
 		return evalConstValue(n.Inner, t)
 	case *UnaryExpr:
@@ -996,6 +1367,9 @@ func evalConstValue(e Expression, t *ir.Type) (ir.Value, error) {
 // else — a named constant, an enumeration member, arithmetic on constants
 // (`N_TANKS * 2`) — is lowered and must fold to a constant.
 func (l *lowerer) constValue(e Expression, t *ir.Type) (ir.Value, error) {
+	if si, ok := e.(*StructInit); ok {
+		return l.structInit(si, t)
+	}
 	l.warnIntLiteralAsTime(e, t, "initial value")
 	if t == nil || t.Enum == nil {
 		if v, err := evalConstValue(e, t); err == nil {
@@ -1063,7 +1437,28 @@ func (l *lowerer) constInt(e Expression) (int64, error) {
 
 // ─── Slot / symbol table ───────────────────────────────────────────────────
 
+// slotPlanFor numbers the variables that take a slot (not globals,
+// tags or constants of VAR_GLOBAL) in blocks' order.
+func slotPlanFor(blocks []VarBlock) map[string]int {
+	plan := map[string]int{}
+	for _, vb := range blocks {
+		if varKindFor(vb.Kind) == ir.VarGlobal {
+			continue
+		}
+		for _, vd := range vb.Variables {
+			key := ir.NameKey(vd.Name)
+			if _, dup := plan[key]; !dup {
+				plan[key] = len(plan)
+			}
+		}
+	}
+	return plan
+}
+
 func (l *lowerer) collectVars() error {
+	if l.slotPlan != nil {
+		l.irProg.Slots = make([]ir.VarSlot, len(l.slotPlan))
+	}
 	for _, vb := range l.prog.VarBlocks {
 		if err := checkVarBlock(vb); err != nil {
 			return err
@@ -1130,16 +1525,22 @@ func (l *lowerer) collectVars() error {
 				continue
 			}
 			slot := len(l.irProg.Slots)
-			temp := vb.Kind == "VAR_TEMP"
-			l.irProg.Slots = append(l.irProg.Slots, ir.VarSlot{
+			vs := ir.VarSlot{
 				Name:     vd.Name,
 				Type:     t,
 				Init:     init,
 				Retained: vb.Retain,
 				Constant: vb.Constant,
 				Kind:     kind,
-				Temp:     temp,
-			})
+				Temp:     vb.Kind == "VAR_TEMP",
+			}
+			temp := vs.Temp
+			if l.slotPlan != nil {
+				slot = l.slotPlan[ir.NameKey(vd.Name)]
+				l.irProg.Slots[slot] = vs
+			} else {
+				l.irProg.Slots = append(l.irProg.Slots, vs)
+			}
 			if temp {
 				l.irProg.Temps = append(l.irProg.Temps, slot)
 			}
@@ -1187,6 +1588,12 @@ func (l *lowerer) canonical(t *ir.Type) *ir.Type {
 		}
 	case t.Enum != nil:
 		if own, _, ok := ir.Lookup(l.types, t.Enum.Name); ok && own.Enum != nil && ir.SameShape(own, t) {
+			return own
+		}
+	case t.Kind == ir.TypeFB && t.FB == nil && t.Name != "":
+		// A tag's type: naming a project block (st.InstanceTypeName): the
+		// block this source compiles.
+		if own, err := l.resolveType(&NamedType{Name: t.Name}); err == nil && own.Kind == ir.TypeFB && own.FB != nil {
 			return own
 		}
 	case t.Kind == ir.TypeArray:
@@ -1364,7 +1771,12 @@ func (l *lowerer) lowerStmt(s Statement) (ir.Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &ir.For{Slot: sym.slot, Start: start, End: end, Step: step, Body: body}, nil
+		f := &ir.For{Slot: sym.slot, Start: start, End: end, Step: step, Body: body,
+			Var: n.Variable, Type: sym.typ.Name, Wrap: ir.NewWrap(sym.typ)}
+		if f.Wrap != nil {
+			f.Lo, f.Hi, f.Ranged = ir.IntRange(sym.typ.Name)
+		}
+		return f, nil
 
 	case *WhileStmt:
 		cond, err := l.lowerExpr(n.Condition)
@@ -1492,7 +1904,7 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 			return nil, fmt.Errorf("call target is a %s, not a function-block instance", lv.ExprType())
 		}
 		if g, isGlobal := rootRef(lv).(*ir.GlobalRef); isGlobal {
-			return nil, fmt.Errorf("FB instance %s must be a local variable, not VAR_GLOBAL", g.Name)
+			return nil, fmt.Errorf("%s: a block inside a tag is called only as the whole tag (call %s itself from one program)", exprLabel(n.Call.Callee), g.Name)
 		}
 		def = lv.ExprType().FB
 		instance = lv
@@ -1504,11 +1916,26 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 		if sym.typ == nil || sym.typ.Kind != ir.TypeFB {
 			return nil, fmt.Errorf("%q is not a function-block instance (declare e.g. `t1 : TON;`)", n.Call.Name)
 		}
-		if sym.kind == ir.VarGlobal {
-			return nil, fmt.Errorf("FB instance %q must be a local variable, not VAR_GLOBAL", n.Call.Name)
-		}
 		def = sym.typ.FB
-		instanceSlot = sym.slot
+		if sym.kind == ir.VarGlobal {
+			// A global block instance (globalinst.go): the program calls
+			// the tag, and the runtime steps its private working copy.
+			if !l.isProgram {
+				return nil, errName(n.Call.Pos, n.Call.Name, fmt.Errorf("%s is a global block instance; a FUNCTION_BLOCK or FUNCTION body cannot call one yet — call it from the PROGRAM and pass values through the block's inputs", n.Call.Name))
+			}
+			g, err := l.lowerIdent(&IdentExpr{Name: n.Call.Name, Pos: n.Call.Pos})
+			if err != nil {
+				return nil, err
+			}
+			ref, ok := g.(*ir.GlobalRef)
+			if !ok {
+				return nil, fmt.Errorf("%s: a global block instance did not lower to its tag (%T)", n.Call.Name, g)
+			}
+			l.noteInstCall(ref.Name)
+			instance = ref
+		} else {
+			instanceSlot = sym.slot
+		}
 	}
 	if len(n.Call.Args) > 0 {
 		return nil, fmt.Errorf("FB call %q must use named args (IN := …, PT := …)", n.Call.Name)
@@ -1529,10 +1956,24 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 	// VAR_IN_OUT bound to a VAR_EXTERNAL struct round-trip to the tag store.
 	inoutBack := make([]ir.FBOutput, 0, len(def.InOuts))
 	boundInOut := make([]bool, len(def.InOuts))
+	var refs []ir.FBRef // VAR_IN_OUT pins of a block type: by reference
 	for _, na := range n.Call.NamedArgs {
 		idx, ok := def.SlotOf(na.Name)
 		if !ok {
 			return nil, errName(na.Pos, na.Name, fmt.Errorf("FB %s has no input %q", def.Name, na.Name))
+		}
+		if def.IsInOut(idx) && def.Slot(idx).Type != nil && def.Slot(idx).Type.Kind == ir.TypeFB {
+			nth := idx - len(def.Inputs) - len(def.Outputs)
+			if boundInOut[nth] {
+				return nil, fmt.Errorf("FB %s: VAR_IN_OUT %q given twice", def.Name, na.Name)
+			}
+			boundInOut[nth] = true
+			target, err := l.lowerInOutBlockArg(def, idx, na)
+			if err != nil {
+				return nil, err
+			}
+			refs = append(refs, ir.FBRef{SlotIdx: idx, Target: target})
+			continue
 		}
 		if def.IsInOut(idx) {
 			target, err := l.lowerInOutArg(def, na)
@@ -1541,7 +1982,9 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 			}
 			slotT := def.Slot(idx).Type
 			// An ANY in-out (READ's RD_1) takes the bound variable as it is.
-			if !ir.IsAny(slotT) && !slotT.Equal(target.ExprType()) {
+			// Equal compares kinds only, so the width is compared too: an
+			// INT pin cannot hold a reference to a DINT (#1382).
+			if !ir.IsAny(slotT) && (!slotT.Equal(target.ExprType()) || !sameWidth(slotT, target.ExprType())) {
 				return nil, errNode(na.Value, fmt.Errorf("FB %s VAR_IN_OUT %q: needs a %s variable, got %s "+
 					"(an IN_OUT is passed by reference, so no conversion happens)",
 					def.Name, na.Name, slotT, target.ExprType()))
@@ -1566,6 +2009,9 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 			if err != nil {
 				return nil, fmt.Errorf("FB %s arg %q: %w", def.Name, na.Name, err)
 			}
+			if err := l.noWholeInstance(v, na.Value); err != nil {
+				return nil, err
+			}
 			bindings = append(bindings, ir.FBInput{SlotIdx: idx, Value: v})
 			bindings = appendAnyType(bindings, def, na.Name, v.ExprType())
 			continue
@@ -1573,6 +2019,9 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 		v, err := l.lowerExprHint(na.Value, def.Inputs[idx].Type)
 		if err != nil {
 			return nil, fmt.Errorf("FB %s arg %q: %w", def.Name, na.Name, err)
+		}
+		if err := l.noWholeInstance(v, na.Value); err != nil {
+			return nil, err
 		}
 		// A standard block's numeric pins are generic (ANY_REAL, ANY_INT:
 		// a PID's PV takes a REAL or an LREAL); a user block's input is a
@@ -1583,8 +2032,12 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 			}
 		}
 		v = coerce(v, def.Inputs[idx].Type)
-		if !assignable(def.Inputs[idx].Type, v.ExprType()) && (def.Inputs[idx].Type.Enum != nil || v.ExprType().Enum != nil) {
-			return nil, errNode(na.Value, fmt.Errorf("FB %s input %s: cannot pass %s as %s", def.Name, na.Name, v.ExprType(), def.Inputs[idx].Type))
+		// An input follows a FUNCTION argument's rule, in its words (#1382:
+		// a REAL or a BOOL into an INT input passed). An integer into a
+		// TIME input is read as milliseconds with a warning, as before.
+		if !assignable(def.Inputs[idx].Type, v.ExprType()) && !intAsTime(def.Inputs[idx].Type, v.ExprType()) {
+			return nil, errNode(na.Value, fmt.Errorf("FB %s input %s: cannot pass %s as %s%s", def.Name, na.Name, v.ExprType(), def.Inputs[idx].Type,
+				l.inferredTagHint(na.Value, v.ExprType(), def.Inputs[idx].Type)))
 		}
 		l.warnIntAsTime(na.Value, def.Inputs[idx].Type, v, fmt.Sprintf("%s input %s", def.Name, def.Inputs[idx].Name))
 		if v, err = storeInput(def.Inputs[idx].Type, v, na.Value); err != nil {
@@ -1618,10 +2071,18 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 		if err != nil {
 			return nil, fmt.Errorf("FB %s output %q target: %w", def.Name, ob.Name, err)
 		}
-		// out => o stores the output into o: the same rule as o := fb.out
-		// (#782). The output already holds its own type's width.
+		if err := l.noWholeInstance(target, ob.Target); err != nil {
+			return nil, err
+		}
+		// out => o stores the output into o: the same rules, in the same
+		// order and words, as o := fb.out (#782, #1378: a REAL output into
+		// an INT is refused, not stored as a REAL). The output already
+		// holds its own type's width.
 		if ot := def.OutputType(idx); ot != nil {
 			err := realRule(target.ExprType(), &ir.Lit{T: ot})
+			if err == nil && !assignable(target.ExprType(), ot) {
+				err = fmt.Errorf("cannot assign %s to %s", ot, target.ExprType())
+			}
 			if err == nil {
 				_, err = storeRule(target.ExprType(), &ir.Lit{T: ot}, nil)
 			}
@@ -1631,7 +2092,7 @@ func (l *lowerer) lowerCallStmt(n *CallStmt) (ir.Stmt, error) {
 		}
 		outputs = append(outputs, ir.FBOutput{SlotIdx: idx, Target: target})
 	}
-	call := &ir.FBCall{InstanceSlot: instanceSlot, Instance: instance, Def: def, Inputs: bindings, Outputs: outputs}
+	call := &ir.FBCall{InstanceSlot: instanceSlot, Instance: instance, Def: def, Inputs: bindings, Outputs: outputs, Refs: refs}
 	if exec.any() {
 		return l.gate(n.Call.Name, exec, []ir.Stmt{call})
 	}
@@ -1674,6 +2135,56 @@ func rootRef(lv ir.LValue) ir.LValue {
 	}
 }
 
+// noWholeInOutBlock refuses assigning a whole instance to a VAR_IN_OUT pin
+// of a block type: for the call the pin is the caller's instance itself
+// (ir.FBRef), so replacing it would change nothing of the caller's.
+func (l *lowerer) noWholeInOutBlock(target ir.LValue, n Node) error {
+	r, ok := target.(*ir.SlotRef)
+	if !ok || r.Slot < 0 || r.Slot >= len(l.irProg.Slots) {
+		return nil
+	}
+	s := l.irProg.Slots[r.Slot]
+	if s.Kind != ir.VarInOut || s.Type == nil || s.Type.Kind != ir.TypeFB {
+		return nil
+	}
+	return errNode(n, fmt.Errorf("VAR_IN_OUT %s is the caller's %s instance, passed by reference; use its members and call it, never assign it whole", s.Name, s.Type.FB.Name))
+}
+
+// lowerInOutBlockArg lowers the argument bound to a VAR_IN_OUT pin of a
+// block type: an instance of that very block the caller can name (a local
+// instance, an array element or a struct member holding one, or a global
+// instance this PROGRAM calls), which the call passes by reference
+// (ir.FBRef). A global instance passed here is stepped through the pin, so
+// passing it is calling it: only the PROGRAM may, and it becomes the
+// instance's one caller.
+func (l *lowerer) lowerInOutBlockArg(def *ir.FBDef, idx int, na NamedArg) (ir.LValue, error) {
+	slotT := def.Slot(idx).Type
+	lowered, err := l.lowerExpr(na.Value)
+	if err != nil {
+		return nil, fmt.Errorf("FB %s VAR_IN_OUT %q: %w", def.Name, na.Name, err)
+	}
+	lv, ok := lowered.(ir.LValue)
+	if !ok {
+		return nil, errNode(na.Value, fmt.Errorf("FB %s VAR_IN_OUT %q needs a %s instance to pass by reference, got an expression",
+			def.Name, na.Name, slotT.FB.Name))
+	}
+	if t := lv.ExprType(); t == nil || t.Kind != ir.TypeFB || !ir.SameBlockLayout(t.FB, slotT.FB) || !ir.SameName(t.FB.Name, slotT.FB.Name) {
+		return nil, errNode(na.Value, fmt.Errorf("FB %s VAR_IN_OUT %q needs a %s instance, got %s (an instance is passed by reference, so no conversion happens)",
+			def.Name, na.Name, slotT.FB.Name, t))
+	}
+	if g, _, isGlobal := globalInstance(lv); isGlobal {
+		if !l.isProgram {
+			return nil, errNode(na.Value, fmt.Errorf("%s is a global block instance; a FUNCTION_BLOCK or FUNCTION body cannot pass one to a VAR_IN_OUT yet — pass it from the PROGRAM that calls it", g.Name))
+		}
+		l.noteInstCall(g.Name)
+		return lv, nil
+	}
+	if err := l.noWholeInstance(lowered, na.Value); err != nil {
+		return nil, err // a block inside a global instance or a tag
+	}
+	return lv, nil
+}
+
 // lowerInOutArg lowers the argument bound to a VAR_IN_OUT pin. The pin is
 // written back to the caller after Step, so the argument has to name
 // storage the caller can see: a variable, a struct field, an array element,
@@ -1684,7 +2195,14 @@ func (l *lowerer) lowerInOutArg(def *ir.FBDef, na NamedArg) (ir.LValue, error) {
 	if err != nil {
 		return nil, fmt.Errorf("FB %s VAR_IN_OUT %q: %w", def.Name, na.Name, err)
 	}
+	if err := l.noWholeInstance(lowered, na.Value); err != nil {
+		return nil, err
+	}
 	lv, ok := lowered.(ir.LValue)
+	if ok {
+		// Bound to a member of a global instance, the pin writes it back.
+		l.noteInstWrite(lv, nodePos(na.Value))
+	}
 	if !ok {
 		return nil, fmt.Errorf("FB %s VAR_IN_OUT %q needs a variable to write back to, "+
 			"got an expression — pass a variable, struct field, array element, or VAR_EXTERNAL tag",
@@ -1708,12 +2226,22 @@ func (l *lowerer) lowerAssign(a *AssignStmt) (ir.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := l.noWholeInstance(target, a.TargetExpr); err != nil {
+		return nil, err
+	}
+	if err := l.noWholeInOutBlock(target, a.TargetExpr); err != nil {
+		return nil, err
+	}
+	if err := l.noWholeInstance(value, a.Value); err != nil {
+		return nil, err
+	}
 	if err := realRule(target.ExprType(), value); err != nil {
 		return nil, err
 	}
 	value = coerce(value, target.ExprType())
 	if !assignable(target.ExprType(), value.ExprType()) {
-		return nil, fmt.Errorf("cannot assign %s to %s", value.ExprType(), target.ExprType())
+		return nil, fmt.Errorf("cannot assign %s to %s%s", value.ExprType(), target.ExprType(),
+			l.inferredTagHint(a.Value, value.ExprType(), target.ExprType()))
 	}
 	wrap, err := storeRule(target.ExprType(), value, a.Value)
 	if err != nil {
@@ -1845,7 +2373,47 @@ func realRule(t *ir.Type, v ir.Expr) error {
 	if from == to || ir.ImplicitRealConversion(from, to) {
 		return nil
 	}
+	// REAL := d * 1.0 with d a DINT: the DINT made the arithmetic LREAL,
+	// so the step to write is DINT_TO_REAL on it (#1568).
+	if from == "LREAL" && to == "REAL" {
+		if name := lrealFromInteger(v); name != "" {
+			return fmt.Errorf("cannot assign LREAL to REAL implicitly; write %s_TO_REAL(…) on the %s operand", name, name)
+		}
+	}
 	return fmt.Errorf("cannot assign %s to %s implicitly; write %s_TO_%s(…)", from, to, from, to)
+}
+
+// lrealFromInteger names the integer type that made arithmetic v an LREAL
+// (a DINT beside a REAL), or "" when an LREAL operand did or v is not
+// arithmetic. A widened integer is itself arithmetic (d + 0.0), so the
+// walk goes through every BinOp.
+func lrealFromInteger(v ir.Expr) string {
+	b, ok := v.(*ir.BinOp)
+	if !ok {
+		return ""
+	}
+	name := ""
+	for _, o := range []ir.Expr{b.L, b.R} {
+		ot := o.ExprType()
+		if _, inner := o.(*ir.BinOp); inner {
+			n := lrealFromInteger(o)
+			if n == "" && ot != nil && ot.Name == "LREAL" {
+				return ""
+			}
+			if n != "" {
+				name = n
+			}
+			continue
+		}
+		switch {
+		case ot == nil:
+		case ot.Kind == ir.TypeReal && ot.Name == "LREAL":
+			return ""
+		case ot.IsInteger() && ot.Name != "" && !ir.ImplicitRealConversion(ot.Name, "REAL"):
+			name = ot.Name
+		}
+	}
+	return name
 }
 
 // builtinFB reports a standard function block (TON, CTU, PID, ...), whose
@@ -1889,7 +2457,11 @@ func (l *lowerer) lowerExpr(e Expression) (ir.Expr, error) {
 	case *StringLit:
 		return &ir.Lit{V: ir.StringVal(n.Value), T: ir.StringT}, nil
 	case *TimeLit:
-		return &ir.Lit{V: ir.TimeVal(int64(ParseTimeMs(n.Raw))), T: ir.TimeT}, nil
+		ms, err := ParseTime(n.Raw)
+		if err != nil {
+			return nil, errNode(n, err)
+		}
+		return &ir.Lit{V: ir.TimeVal(ms), T: ir.TimeT}, nil
 	case *TypedLit:
 		if id, ok := n.Inner.(*IdentExpr); ok {
 			return l.lowerEnumLiteral(n, id)
@@ -1927,6 +2499,12 @@ func (l *lowerer) lowerExpr(e Expression) (ir.Expr, error) {
 }
 
 func (l *lowerer) lowerCallExpr(n *CallExpr) (ir.Expr, error) {
+	if l.written != nil && n.Callee == nil && strings.EqualFold(n.Name, WrittenName) {
+		return l.lowerStageCall(n, WrittenName, l.written, ir.WrittenFn)
+	}
+	if l.accepted != nil && n.Callee == nil && strings.EqualFold(n.Name, AcceptedName) {
+		return l.lowerStageCall(n, AcceptedName, l.accepted, ir.AcceptedFn)
+	}
 	// User-defined FUNCTION dispatch — preferred over the (case-insensitive)
 	// builtin table so a user can shadow nothing accidentally with mixed
 	// case while still binding by bare name.
@@ -1951,7 +2529,11 @@ func (l *lowerer) lowerCallExpr(n *CallExpr) (ir.Expr, error) {
 			}
 			return nil, errName(n.Pos, n.Name, fmt.Errorf("FB instance %q can't be used as an expression — invoke it as a statement and read outputs (e.g. %s.Q)%s", n.Name, n.Name, hides))
 		}
-		return nil, errName(n.Pos, n.Name, fmt.Errorf("unknown function %q%s", n.Name, ir.ConversionHint(n.Name)))
+		hint := ir.ConversionHint(n.Name)
+		if b, ok := StageBuiltin(n.Name); ok {
+			hint = ": " + b + "(<path>) is an expr: member's built-in, not a program's or a FUNCTION's"
+		}
+		return nil, errName(n.Pos, n.Name, fmt.Errorf("unknown function %q%s", n.Name, hint))
 	}
 	if hasExecControl(n) {
 		return nil, errExecInExpr(n)
@@ -1969,6 +2551,10 @@ func (l *lowerer) lowerCallExpr(n *CallExpr) (ir.Expr, error) {
 		la, err := l.lowerExpr(a)
 		if err != nil {
 			return nil, fmt.Errorf("function %s arg: %w", sig.Name, err)
+		}
+		// SEL(G, L, Mix1) would hand back the stored instance itself.
+		if err := l.noWholeInstance(la, a); err != nil {
+			return nil, err
 		}
 		args = append(args, la)
 		argTypes = append(argTypes, la.ExprType())
@@ -2043,13 +2629,19 @@ func (l *lowerer) lowerUserFuncCall(n *CallExpr, def *ir.FuncDef) (ir.Expr, erro
 			if err != nil {
 				return nil, fmt.Errorf("FUNCTION %s arg %s: %w", def.Name, na.Name, err)
 			}
+			if err := l.noWholeInstance(v, na.Value); err != nil {
+				return nil, err
+			}
 			if err := realRule(def.Inputs[idx].Type, v); err != nil {
 				return nil, errNode(na.Value, fmt.Errorf("FUNCTION %s arg %s: %w", def.Name, na.Name, err))
 			}
 			v = coerce(v, def.Inputs[idx].Type)
-			if !assignable(def.Inputs[idx].Type, v.ExprType()) {
+			// An integer into a TIME is read as milliseconds with a
+			// warning, as an FB input takes it (#1568).
+			if !assignable(def.Inputs[idx].Type, v.ExprType()) && !intAsTime(def.Inputs[idx].Type, v.ExprType()) {
 				return nil, errNode(na.Value, fmt.Errorf("FUNCTION %s arg %s: cannot pass %s as %s", def.Name, na.Name, v.ExprType(), def.Inputs[idx].Type))
 			}
+			l.warnIntAsTime(na.Value, def.Inputs[idx].Type, v, fmt.Sprintf("%s input %s", def.Name, def.Inputs[idx].Name))
 			if v, err = storeInput(def.Inputs[idx].Type, v, na.Value); err != nil {
 				return nil, errNode(na.Value, fmt.Errorf("FUNCTION %s arg %s: %w", def.Name, na.Name, err))
 			}
@@ -2070,13 +2662,17 @@ func (l *lowerer) lowerUserFuncCall(n *CallExpr, def *ir.FuncDef) (ir.Expr, erro
 			if err != nil {
 				return nil, fmt.Errorf("FUNCTION %s arg %d: %w", def.Name, i+1, err)
 			}
+			if err := l.noWholeInstance(v, a); err != nil {
+				return nil, err
+			}
 			if err := realRule(def.Inputs[i].Type, v); err != nil {
 				return nil, errNode(a, fmt.Errorf("FUNCTION %s arg %d: %w", def.Name, i+1, err))
 			}
 			v = coerce(v, def.Inputs[i].Type)
-			if !assignable(def.Inputs[i].Type, v.ExprType()) {
+			if !assignable(def.Inputs[i].Type, v.ExprType()) && !intAsTime(def.Inputs[i].Type, v.ExprType()) {
 				return nil, errNode(a, fmt.Errorf("FUNCTION %s arg %d: cannot pass %s as %s", def.Name, i+1, v.ExprType(), def.Inputs[i].Type))
 			}
+			l.warnIntAsTime(a, def.Inputs[i].Type, v, fmt.Sprintf("%s input %s", def.Name, def.Inputs[i].Name))
 			if v, err = storeInput(def.Inputs[i].Type, v, a); err != nil {
 				return nil, errNode(a, fmt.Errorf("FUNCTION %s arg %d: %w", def.Name, i+1, err))
 			}
@@ -2173,6 +2769,7 @@ func (l *lowerer) lowerMember(m *MemberExpr) (ir.Expr, error) {
 			return nil, errName(m.MemberPos, m.Member, fmt.Errorf("FB %s has no field %q", ot.FB.Name, m.Member))
 		}
 		all := ot.FB.AllSlots()
+		l.noteInstRead(obj, idx, m.MemberPos)
 		return &ir.MemberRef{Object: obj, FieldIdx: idx, T: all[idx].Type}, nil
 	}
 	return nil, errName(m.MemberPos, m.Member, fmt.Errorf("member access on non-struct type %s (%s.%s)", ot, exprLabel(m.Object), m.Member))
@@ -2223,6 +2820,7 @@ func (l *lowerer) lowerLValue(e Expression) (ir.LValue, error) {
 	if !ok {
 		return nil, fmt.Errorf("expression is not assignable: %T", e)
 	}
+	l.noteInstWrite(lv, nodePos(e))
 	return lv, nil
 }
 
@@ -2410,6 +3008,54 @@ func coerce(e ir.Expr, want *ir.Type) ir.Expr {
 	return e
 }
 
+// inferredTagHint names the fix when a refused value is a project tag
+// whose type was only inferred from its init: (a number is REAL): the
+// tag needs a type:, which the author may not know it lacks (#1382).
+func (l *lowerer) inferredTagHint(src Expression, got, want *ir.Type) string {
+	id, ok := src.(*IdentExpr)
+	if !ok || got == nil || want == nil {
+		return ""
+	}
+	sym, ok := l.lookup(id.Name)
+	if !ok || !sym.implicit {
+		return ""
+	}
+	if _, _, stated := ir.Lookup(l.tagTypes, sym.global); stated {
+		return ""
+	}
+	or := ""
+	if want.Name == "INT" {
+		or = " (or DINT)"
+	}
+	return fmt.Sprintf("; tag %s has no type:, so it is %s; give it type: %s%s", sym.global, got, want, or)
+}
+
+// intAsTime reports an integer bound to a TIME input: read as milliseconds,
+// with a warning (warnIntAsTime), not refused.
+func intAsTime(want, got *ir.Type) bool {
+	return want != nil && got != nil && want.Kind == ir.TypeTime && got.IsInteger() && got.Enum == nil
+}
+
+// sameWidth reports whether two types of the same kind (Type.Equal) also
+// have the same width, element by element in an array: an INT and a DINT,
+// or a REAL and an LREAL, are Equal but cannot stand in for each other by
+// reference. An integer of no declared width matches any.
+func sameWidth(a, b *ir.Type) bool {
+	for a != nil && b != nil && a.Kind == ir.TypeArray && b.Kind == ir.TypeArray {
+		a, b = a.Elem, b.Elem
+	}
+	if a == nil || b == nil || a.Kind != b.Kind {
+		return true
+	}
+	switch a.Kind {
+	case ir.TypeInt:
+		return a.Enum != nil || a.Name == "" || b.Name == "" || a.Name == b.Name
+	case ir.TypeReal:
+		return (a.Name == "LREAL") == (b.Name == "LREAL")
+	}
+	return true
+}
+
 func assignable(lhs, rhs *ir.Type) bool {
 	if lhs.Equal(rhs) {
 		return true
@@ -2431,4 +3077,56 @@ func isBitMember(name string) bool {
 		}
 	}
 	return true
+}
+
+// fbHoldCycle finds a FUNCTION_BLOCK of this file that holds an instance of
+// itself, directly or through the blocks it holds (an array of blocks
+// counts), and names the loop: "FUNCTION_BLOCK A holds itself: A -> B -> A".
+func fbHoldCycle(decls []*FunctionBlockDecl, defs map[string]*ir.FBDef) error {
+	const (
+		visiting = 1
+		done     = 2
+	)
+	state := map[*ir.FBDef]int{}
+	var path []string
+	var walk func(d *ir.FBDef) []string
+	walk = func(d *ir.FBDef) []string {
+		switch state[d] {
+		case visiting:
+			for i, n := range path {
+				if n == d.Name {
+					return append(append([]string{}, path[i:]...), d.Name)
+				}
+			}
+			return []string{d.Name, d.Name}
+		case done:
+			return nil
+		}
+		state[d] = visiting
+		path = append(path, d.Name)
+		for _, slot := range d.AllSlots() {
+			t := slot.Type
+			for t != nil && t.Kind == ir.TypeArray {
+				t = t.Elem
+			}
+			if t != nil && t.Kind == ir.TypeFB && t.FB != nil {
+				if c := walk(t.FB); c != nil {
+					return c
+				}
+			}
+		}
+		path = path[:len(path)-1]
+		state[d] = done
+		return nil
+	}
+	for _, fd := range decls {
+		d := defs[fd.Name]
+		if d == nil {
+			continue
+		}
+		if c := walk(d); c != nil {
+			return errAt(fd.Pos, fmt.Errorf("FUNCTION_BLOCK %s holds itself (%s), so it has no finite size: hold a reference, or take the inner block out", fd.Name, strings.Join(c, " -> ")))
+		}
+	}
+	return nil
 }

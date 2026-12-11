@@ -7,13 +7,15 @@
 
 import { execFile } from "child_process";
 import { dirname } from "node:path";
+import { errorAwareChannel, showError } from "./errorPopup";
 import * as vscode from "vscode";
 import { handleDiagramLiveMessage } from "./diagramSelection";
 import { applyDiagramKey, isDiagramKeyMessage, registerPreviewKeys, serialQueue, sourceDocument } from "./diagramKeys";
 import { followActiveDoc } from "./previewFollow";
 import { cliCommand, cliExecOptions, cliMissingMessage, isMissing } from "./cli";
-import { graphArgs, isL5X } from "./l5xRouting";
+import { graphArgs, isL5X, noLadderNote, type GraphAnswer } from "./l5xRouting";
 import { LiveValues } from "./liveValues";
+import { editOmronMnemonics, insertOmronMnemonic } from "./omronCatalog";
 import { OmronWatch, omronSourceKey } from "./omronWatch";
 import {
   addSyncTarget,
@@ -34,15 +36,15 @@ import { findReferencesFromDiagram, isXrefMessage, onProjectTagsChange, postDesc
  * live values) works on Allen-Bradley rungs without knowing it. The only
  * thing that differs is which CLI verb produces the model, and whether the
  * result is editable — it is not: you do not hand-edit a vendor export. */
-export function ldGraph(source: string | Uint8Array, at?: string): Promise<{ model?: unknown; error?: string }> {
+export function ldGraph(source: string | Uint8Array, at?: string): Promise<{ model?: unknown; error?: string; kind?: string; routines?: number }> {
   const cli = cliCommand();
   const omron = isOmronCXT(at);
-  const args = omron ? ["omron", "graph", "-"] : graphArgs(at);
+  const args = omron ? ["omron", "graph", "-project", dirname(at!), "-"] : graphArgs(at);
   return new Promise((resolve) => {
     const child = execFile(cli, args, cliExecOptions(), (err, stdout, stderr) => {
       try {
-        const parsed = JSON.parse(stdout) as { error?: string };
-        if (parsed.error) return resolve({ error: parsed.error });
+        const parsed = JSON.parse(stdout) as GraphAnswer;
+        if (parsed.error) return resolve({ error: parsed.error, kind: parsed.kind, routines: parsed.routines });
         return resolve({ model: parsed });
       } catch {
         // fall through
@@ -68,7 +70,7 @@ type LdTextEdit = { line: number; col: number; endLine: number; endCol: number; 
 // what op was posted, and how Go answered.
 let ldLog: vscode.OutputChannel | undefined;
 function logLd(msg: string): void {
-  ldLog ??= vscode.window.createOutputChannel("nautilus ladder");
+  ldLog ??= errorAwareChannel("nautilus ladder");
   ldLog.appendLine(`[${new Date().toISOString()}] ${msg}`);
 }
 
@@ -187,7 +189,10 @@ async function editOmronRung(doc: vscode.TextDocument, msg: OmronRungMessage): P
     const fb = op.type === "insertFBCall" || op.type === "rebindFBCall"
       ? { fb: op.fb, projectDir: dirname(doc.uri.fsPath) }
       : {};
-    child.stdin?.end(JSON.stringify({ source, path: msg.path, op: msg.op, ...fb }));
+    const native = op.type === "replaceMnemonics"
+      ? { text: (msg.op as { text: string }).text, projectDir: dirname(doc.uri.fsPath) }
+      : {};
+    child.stdin?.end(JSON.stringify({ source, path: msg.path, op: msg.op, ...fb, ...native }));
   });
   if (doc.isClosed || doc.version !== msg.version) {
     throw new Error("The CXT changed. Wait for the diagram to refresh and try again.");
@@ -240,6 +245,7 @@ async function postLdModel(webview: vscode.Webview, doc: vscode.TextDocument, wa
   } else {
     void webview.postMessage({
       type: "ldModel",
+      resource: doc.uri.toString(),
       model: res.model,
       title: docTitle(doc),
       readOnly: isL5XDoc(doc) || (omron && (!canEditOmron || !(res.model as { cxt?: unknown })?.cxt)),
@@ -305,7 +311,21 @@ export class LdEditorProvider implements vscode.CustomTextEditorProvider {
         }
         if (msg?.type === "omronEditRung" || msg?.type === "omronSaveSource") void editInOrder(async () => {
           try {
-            if (msg.type === "omronEditRung") await editOmronRung(document, msg as OmronRungMessage);
+            if (msg.type === "omronEditRung") {
+              const op = msg.op as { type?: string; mnemonics?: string[]; mnemonic?: string; operands?: string[] };
+              if (op?.type === "insertCxtInstruction") {
+                if (!op.mnemonic || !op.mnemonics) throw new Error("Select a CXT rung with mnemonic source.");
+                const text = await insertOmronMnemonic(dirname(document.uri.fsPath), op.mnemonics, op.mnemonic, op.operands ?? []);
+                await editOmronRung(document, { ...msg as OmronRungMessage, op: { type: "replaceMnemonics", text } });
+              } else if (op?.type === "editCxtMnemonics" && op.mnemonics) {
+                const text = await editOmronMnemonics(op.mnemonics);
+                if (text !== undefined) {
+                  await editOmronRung(document, { ...msg as OmronRungMessage, op: { type: "replaceMnemonics", text } });
+                }
+              } else {
+                await editOmronRung(document, msg as OmronRungMessage);
+              }
+            }
             else if (document.isDirty && !await document.save()) throw new Error("VS Code could not save this CXT file.");
           } catch (error) {
             void vscode.window.showWarningMessage(error instanceof Error ? error.message : String(error));
@@ -336,7 +356,20 @@ export class LdEditorProvider implements vscode.CustomTextEditorProvider {
       diagSub.dispose();
       syncSub?.dispose();
     });
-    if (!omron) attachLiveValues(this.live, panel);
+    if (!omron) attachLiveValues(this.live, panel, () => document.uri);
+
+    // An L5X with nothing to draw as ladder (the importer's hardware.L5X,
+    // or FBD/ST routines only) opens as text with a note, not as an error.
+    if (isL5XDoc(document)) {
+      const res = await ldGraph(document.getText(), docPath(document));
+      const note = noLadderNote(res, document.uri.path.split("/").pop() ?? "");
+      if (note) {
+        void vscode.window.showInformationMessage(note);
+        await vscode.commands.executeCommand("vscode.openWith", document.uri, "default", panel.viewColumn);
+        panel.dispose();
+        return;
+      }
+    }
 
     await postLdModel(panel.webview, document, watch);
   }
@@ -412,16 +445,16 @@ export class LdPreview implements vscode.Disposable {
   async diff(): Promise<void> {
     const doc = await this.activeLdDoc();
     if (!doc) {
-      void vscode.window.showErrorMessage("nautilus: open a .ld or .L5X file first");
+      void showError("nautilus: open a .ld or .L5X file first");
       return;
     }
     if (doc.uri.scheme !== "file") {
-      void vscode.window.showErrorMessage("nautilus: ladder diff needs a file on disk");
+      void showError("nautilus: ladder diff needs a file on disk");
       return;
     }
     const baseSrc = await gitShowHead(doc.uri.fsPath);
     if (baseSrc === undefined) {
-      void vscode.window.showErrorMessage(
+      void showError(
         `nautilus: ${doc.uri.path.split("/").pop()} has no committed version (not in git HEAD)`
       );
       return;
@@ -434,11 +467,11 @@ export class LdPreview implements vscode.Disposable {
   async diffController(): Promise<void> {
     const doc = await this.activeLdDoc();
     if (!doc) {
-      void vscode.window.showErrorMessage("nautilus: open a .ld or .L5X file first");
+      void showError("nautilus: open a .ld or .L5X file first");
       return;
     }
     if (isL5XDoc(doc)) {
-      void vscode.window.showErrorMessage(
+      void showError(
         "nautilus: an L5X is a Logix export — diff it against a git revision, or use `naut logix drift` to compare it with what the controller is actually running."
       );
       return;
@@ -446,7 +479,7 @@ export class LdPreview implements vscode.Disposable {
     const info = await fetchControllerProgram(doc.getText());
     if (!info) return;
     if (info.language !== "ld") {
-      void vscode.window.showErrorMessage(
+      void showError(
         `nautilus: the controller runs this program as ${info.language ?? "st"} — use "Diff Program with Controller" for the text diff`
       );
       return;
@@ -464,11 +497,11 @@ export class LdPreview implements vscode.Disposable {
   async diffRevisions(): Promise<void> {
     const doc = await this.activeLdDoc();
     if (!doc) {
-      void vscode.window.showErrorMessage("nautilus: open a .ld or .L5X file first");
+      void showError("nautilus: open a .ld or .L5X file first");
       return;
     }
     if (doc.uri.scheme !== "file") {
-      void vscode.window.showErrorMessage("nautilus: ladder diff needs a file on disk");
+      void showError("nautilus: ladder diff needs a file on disk");
       return;
     }
     const pair = await pickRevisions(doc.uri.fsPath);
@@ -525,7 +558,7 @@ export class LdPreview implements vscode.Disposable {
   async preview(): Promise<void> {
     const doc = await this.activeLdDoc();
     if (!doc) {
-      void vscode.window.showErrorMessage("nautilus: open a .ld or .L5X file to preview its ladder");
+      void showError("nautilus: open a .ld or .L5X file to preview its ladder");
       return;
     }
     this.docUri = doc.uri;
@@ -571,7 +604,7 @@ export class LdPreview implements vscode.Disposable {
       this.panel.webview.onDidReceiveMessage(onMessage);
       // The same keys when they reach the workbench instead (diagramKeys.ts).
       registerPreviewKeys(this.panel, (action) => onMessage({ type: "diagramKey", action } as { type?: string }));
-      attachLiveValues(this.live, this.panel);
+      attachLiveValues(this.live, this.panel, () => this.docUri);
       const sync = addSyncTarget(this.panel.webview, () => this.docUri);
       const panel = this.panel;
       this.panel.onDidDispose(() => {

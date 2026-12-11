@@ -55,6 +55,58 @@ type Model struct {
 	// and locals, not controller tags, so the diagram offers no live tag
 	// actions (Toggle Bit, Set Live Value, Force) on them.
 	Block bool `json:"block,omitempty"`
+	// LayoutRelative says the pinned positions (Node.X/Y) are relative to
+	// each node's network — x from the diagram's left edge, y from the top
+	// of the network's content — not to the whole diagram: the
+	// `(* @layout relative` block (layout.go).
+	LayoutRelative bool `json:"layoutRelative,omitempty"`
+	// Scope is where the diagram's names resolve, for a diagram that is
+	// not nautilus source: "Program:MainProgram" or "AOI:Valve" on a Logix
+	// FBD routine (lang/l5x), in Logix's own notation, as ld.Rung.Scope.
+	// Empty for a .fbd file.
+	Scope string `json:"scope,omitempty"`
+	// Placed holds every @layout entry by id, those of elements the
+	// diagram draws as no box included (a NOT a wire names, the wire a
+	// later network reads), for a writer that turns the diagram into
+	// another FBD form (logix/writer). Not sent to the editor.
+	Placed map[string][2]int `json:"-"`
+	// LiteralRefs is the literals (by k: id) a Logix FBD routine draws as
+	// a literal input reference, from the (* @literal-refs *) block
+	// (literalrefs.go); every other literal into a block is its stored
+	// setting. Logix writer metadata: not sent to the editor.
+	LiteralRefs map[string]bool `json:"-"`
+	// OwnBoxes is the reads (by r: id, the place they are read at) that a
+	// Logix FBD routine draws from an input reference of their own at this
+	// position, from the (* @own-boxes *) block (ownboxes.go): where the
+	// diagram draws one chip per tag, Studio drew a box per read. Logix
+	// writer metadata: not sent to the editor.
+	OwnBoxes map[string][2]int `json:"-"`
+	// OwnBoxIssues is every line of that block the writer cannot read
+	// (OwnBoxIssue), which it refuses by line.
+	OwnBoxIssues []OwnBoxIssue `json:"-"`
+	// Binds lists the output bindings the diagram draws no line for: an
+	// instance call's `pin => target` and a function's `ENO => target`.
+	// Calls counts each instance's call statements. Neither is sent to the
+	// editor; a writer that has no form for them refuses by name.
+	Binds []Bind         `json:"-"`
+	Calls map[string]int `json:"-"`
+	// Wires lists the body's named wires in source order: the network
+	// each is defined in and the output pin it carries. Not sent to the
+	// editor.
+	Wires []Wire `json:"-"`
+}
+
+// Wire is one named wire (`w = AND(a, b)`, `alias = w`): Net is the
+// network that defines it (0 when the body has none), From/FromPin the
+// output it carries, FromLabel that node's label when it is an input
+// chip (a wire that names a variable), Negated when a NOT inverts it.
+type Wire struct {
+	Name      string
+	Net       int
+	From      string
+	FromPin   string
+	FromLabel string
+	Negated   bool
 }
 
 // Network is one numbered network of the body. Implicit marks the
@@ -76,6 +128,13 @@ type VarDecl struct {
 	Line    int    `json:"line"` // 1-based source line of the declaration
 }
 
+// Bind is one output binding: From's Pin written to Target (From an
+// instance's name, or a function block's node id for ENO).
+type Bind struct {
+	From, Pin, Target string
+	Line              int
+}
+
 // Node is one diagram element. Kind decides the shape:
 //
 //	input — a variable/constant chip (far left; label is the name or literal)
@@ -93,6 +152,7 @@ type Node struct {
 	ID      string   `json:"id"`
 	Kind    string   `json:"kind"`
 	Label   string   `json:"label"`
+	Call    string   `json:"call,omitempty"` // target instruction call
 	Type    string   `json:"type,omitempty"` // FB type name, kind == "fb" only
 	Wire    string   `json:"wire,omitempty"` // wire name this block drives
 	Inputs  []string `json:"inputs,omitempty"`
@@ -156,6 +216,11 @@ type Edge struct {
 	Arg   *Span `json:"arg,omitempty"`
 	Not   *Span `json:"not,omitempty"`
 	Inner *Span `json:"inner,omitempty"`
+	// At is the place the consumer reads this input: its argument's id
+	// without a kind prefix (w.BXOR_01.1, f.StartDelay.PT, c.Run#2). A
+	// literal there is the chip k:<At>, and an own box (ownboxes.go) is
+	// the entry r:<At>. Not sent to the editor.
+	At string `json:"-"`
 }
 
 // Graph parses .fbd source and builds its render model. It walks the netlist
@@ -215,6 +280,7 @@ func buildModelIn(src string, libs []string, userFBs ...map[string]*ir.FBDef) (*
 		fbs:         map[string]*Node{},
 		wireOut:     map[string]outRef{},
 		stmtNet:     map[string]int{},
+		litOld:      map[string]string{},
 		scope:       fbcatalog.NewScope(src, libs),
 	}
 	b.m.FBTypes = b.scope.Catalog()
@@ -235,7 +301,9 @@ func buildModelIn(src string, libs []string, userFBs ...map[string]*ir.FBDef) (*
 	b.layer()
 	b.placeInputs()
 	b.alignCoils(comp)
-	b.layout, b.layoutStart, b.layoutEnd = parseLayout(b.src)
+	b.layout, b.layoutStart, b.layoutEnd, b.layoutRelative = parseLayoutMode(b.src)
+	b.migrateLiteralKeys()
+	b.m.LayoutRelative = b.layoutRelative
 	b.comments = scanComments(b.src, bodyLine)
 	for i, run := range b.comments {
 		b.add(&Node{ID: "cm:" + strconv.Itoa(i), Kind: "comment", Label: run.text, Line: run.start})
@@ -247,6 +315,39 @@ func buildModelIn(src string, libs []string, userFBs ...map[string]*ir.FBDef) (*
 			x, y := e.x, e.y
 			n.X, n.Y = &x, &y
 		}
+	}
+	b.refs, b.refsStart, b.refsEnd, b.refsFound = parseLiteralRefs(b.src)
+	b.m.LiteralRefs = map[string]bool{}
+	for id := range b.refs {
+		b.m.LiteralRefs[id] = true
+	}
+	if !b.refsFound && b.layoutRelative {
+		// Imported before the list existed: the import placed exactly the
+		// literals Studio drew as IRefs, so those are its list. The next
+		// edit writes it (ApplyEdit), after which positions are only that.
+		b.refsLegacy = true
+		for _, n := range b.m.Nodes {
+			if n.Kind == "input" && n.Src != nil && n.X != nil && strings.HasPrefix(n.ID, "k:") {
+				b.m.LiteralRefs[n.ID] = true
+			}
+		}
+	}
+	b.own, b.ownStart, b.ownEnd, b.ownFound, b.m.OwnBoxIssues = parseOwnBoxes(b.src, b.endFBDLine())
+	b.m.OwnBoxes = b.own
+	b.m.Placed = map[string][2]int{}
+	for id, e := range b.layout {
+		b.m.Placed[id] = [2]int{e.x, e.y}
+	}
+	for _, w := range b.nl.wireSrc {
+		r := b.wireOut[w]
+		wire := Wire{Name: w, From: r.node, FromPin: r.pin, Negated: r.negated}
+		if b.nl.explicitNetworks() {
+			wire.Net = b.nl.wireNet[w] + 1
+		}
+		if n := b.nodes[r.node]; n != nil && n.Kind == "input" {
+			wire.FromLabel = n.Label
+		}
+		b.m.Wires = append(b.m.Wires, wire)
 	}
 	return b, nil
 }
@@ -277,6 +378,7 @@ type modelBuilder struct {
 	// block's 1-based line span, for layout ops.
 	layout                 map[string]layoutEntry
 	layoutStart, layoutEnd int
+	layoutRelative         bool
 	m                      *Model
 	nodes                  map[string]*Node  // id -> node
 	inputs                 map[string]*Node  // input chip per variable name / member path
@@ -287,10 +389,21 @@ type modelBuilder struct {
 	scope                  *fbcatalog.Scope    // user FB signatures: this file + libraries
 	exprOf                 map[string]callExpr // block node id -> the call that produced it
 	litSeq                 int
-	openSeq                int          // `_` open pins seen so far (openChip)
-	comments               []commentRun // full-line // comment runs in the body
-	curNet                 int          // network of the statement being built (explicit networks only)
-	stmtNet                map[string]int // statement node id -> network index
+	litOld                 map[string]string // a literal's old ordinal id (k:3) -> its id
+	literalKeysMigrated    bool              // the @layout block had ordinal literal keys
+	// the (* @literal-refs *) block: its ids and 1-based line span
+	refs               map[string]bool
+	refsStart, refsEnd int
+	refsFound          bool
+	refsLegacy         bool              // no list, a relative layout: imported before the list (its placed literals were its IRefs)
+	refsWritten        bool              // an edit wrote the list
+	own                map[string][2]int // the @own-boxes entries (ownboxes.go)
+	ownStart, ownEnd   int
+	ownFound           bool
+	openSeq            int            // `_` open pins seen so far (openChip)
+	comments           []commentRun   // full-line // comment runs in the body
+	curNet             int            // network of the statement being built (explicit networks only)
+	stmtNet            map[string]int // statement node id -> network index
 
 }
 
@@ -319,7 +432,7 @@ func (b *modelBuilder) build() error {
 		b.stmtNet["f:"+d.name] = d.net
 	}
 	for _, n := range b.nl.nodes { // calls of instances declared in the ST header
-		if n.isCall {
+		if n.isCall && !n.native {
 			b.fbNode(n.inst, "", n.line)
 			if _, ok := b.stmtNet["f:"+n.inst]; !ok {
 				b.stmtNet["f:"+n.inst] = n.net
@@ -336,14 +449,31 @@ func (b *modelBuilder) build() error {
 		b.curNet = n.net
 		if n.isCall {
 			fb := b.fbs[n.inst]
+			if nativeInstructions && n.native {
+				fb = b.add(&Node{ID: nativeNodeID(n), Kind: "block", Call: strings.ToUpper(n.inst),
+					Label: strings.TrimPrefix(strings.ToUpper(n.inst), "CJ1_"), Line: n.line})
+				b.stmtNet[fb.ID] = n.net
+			} else {
+				if b.m.Calls == nil {
+					b.m.Calls = map[string]int{}
+				}
+				b.m.Calls[n.inst]++
+			}
 			for _, a := range n.args {
 				if a.out {
+					l1, c1 := a.val.pos()
+					l2, c2 := a.val.end()
+					b.m.Binds = append(b.m.Binds, Bind{From: n.inst, Pin: a.pin, Target: b.slice(l1, c1, l2, c2), Line: n.line})
 					// `pin => target` writes outward: show the pin on the
 					// output side; the binding itself reads as call text.
 					ensurePin(&fb.Outputs, a.pin)
 					continue
 				}
-				r, err := b.source(a.val, "b:f."+n.inst+"."+a.pin, nil)
+				base := "b:f." + n.inst
+				if nativeInstructions && n.native {
+					base = fb.ID
+				}
+				r, err := b.source(a.val, base+"."+a.pin, nil)
 				if err != nil {
 					return err
 				}
@@ -351,6 +481,7 @@ func (b *modelBuilder) build() error {
 				b.m.Edges = append(b.m.Edges, b.edgeWithSpans(&Edge{
 					From: r.node, FromPin: r.pin, To: fb.ID, ToPin: a.pin,
 					Wire: r.wire, Negated: r.negated, Feedback: r.feedback,
+					At: "f." + n.inst + "." + a.pin,
 				}, a.val, r))
 			}
 			enFirst(fb)
@@ -367,6 +498,7 @@ func (b *modelBuilder) build() error {
 			b.m.Edges = append(b.m.Edges, b.edgeWithSpans(&Edge{
 				From: r.node, FromPin: r.pin, To: b.coils[n.target].ID,
 				Wire: r.wire, Negated: r.negated, Feedback: r.feedback,
+				At: strings.TrimPrefix(baseID, "b:"),
 			}, n.source, r))
 		}
 	}
@@ -488,8 +620,14 @@ func (b *modelBuilder) resolveWire(name string, visited []string) (outRef, error
 	if err != nil {
 		return outRef{}, err
 	}
-	if n, ok := b.nodes[r.node]; ok && n.Kind == "block" && n.ID == "b:w."+name {
-		n.Wire = name
+	if n := b.nodes[r.node]; n != nil {
+		_, literal := b.nl.wires[name].(litExpr)
+		if literal || n.Kind == "block" && n.ID == "b:w."+name {
+			n.Wire = name
+		}
+		if literal {
+			b.stmtNet[n.ID] = b.nl.wireNet[name]
+		}
 	}
 	r.wire = name
 	b.wireOut[name] = r
@@ -503,7 +641,12 @@ func (b *modelBuilder) resolveWire(name string, visited []string) (outRef, error
 func (b *modelBuilder) source(e expr, baseID string, visited []string) (outRef, error) {
 	switch x := e.(type) {
 	case litExpr:
-		id := "k:" + strconv.Itoa(b.litSeq)
+		// A literal is keyed by where it goes in (its consumer and pin,
+		// the baseID), not by its place among the file's literals: an edit
+		// elsewhere never moves another literal's @layout entry, so a
+		// pinned position (and a writer's reading of it) stays with it.
+		id := literalID(baseID, b.nodes)
+		b.litOld["k:"+strconv.Itoa(b.litSeq)] = id
 		b.litSeq++
 		// Src.Text is the literal AS WRITTEN (sliced from the source, e.g.
 		// TIME#5s), not the canonical label — editors verify and replace the
@@ -589,6 +732,11 @@ func (b *modelBuilder) source(e expr, baseID string, visited []string) (outRef, 
 			Inputs:  inputs,
 			Outputs: outputs,
 		})
+		if x.eno != nil {
+			l1, c1 := x.eno.pos()
+			l2, c2 := x.eno.end()
+			b.m.Binds = append(b.m.Binds, Bind{From: n.ID, Pin: "ENO", Target: b.slice(l1, c1, l2, c2), Line: x.line})
+		}
 		if x.en != nil {
 			r, err := b.source(x.en, baseID+".en", visited)
 			if err != nil {
@@ -597,6 +745,7 @@ func (b *modelBuilder) source(e expr, baseID string, visited []string) (outRef, 
 			b.m.Edges = append(b.m.Edges, b.edgeWithSpans(&Edge{
 				From: r.node, FromPin: r.pin, To: n.ID, ToPin: "EN",
 				Wire: r.wire, Negated: r.negated, Feedback: r.feedback,
+				At: strings.TrimPrefix(baseID, "b:") + ".en",
 			}, x.en, r))
 		}
 		for i, a := range x.args {
@@ -607,6 +756,7 @@ func (b *modelBuilder) source(e expr, baseID string, visited []string) (outRef, 
 			b.m.Edges = append(b.m.Edges, b.edgeWithSpans(&Edge{
 				From: r.node, FromPin: r.pin, To: n.ID, ToPin: pins[i],
 				Wire: r.wire, Negated: r.negated, Feedback: r.feedback,
+				At: strings.TrimPrefix(baseID, "b:") + "." + strconv.Itoa(i),
 			}, a, r))
 		}
 		return outRef{node: n.ID, pin: "OUT"}, nil
@@ -811,7 +961,7 @@ func (b *modelBuilder) splitByNetwork(comp map[string]int) {
 	}
 	kept := b.m.Nodes[:0]
 	for _, n := range b.m.Nodes {
-		if n.Kind == "input" && !used[n.ID] {
+		if n.Kind == "input" && n.Wire == "" && !used[n.ID] {
 			delete(b.nodes, n.ID)
 			continue
 		}
@@ -1033,4 +1183,39 @@ func parseVarDecls(header string) []VarDecl {
 		out = append(out, VarDecl{Name: d.Name, Type: d.Type, Init: d.Init, Section: d.Section, Line: d.Line})
 	}
 	return out
+}
+
+// literalID is a literal chip's id: k: and the consumer-side baseID it is
+// read at (k:c.Q, k:w.BAND_02.1, k:f.t1.PT). The rare second literal at
+// one place (two calls of one instance setting one pin) takes ~2, ~3.
+func literalID(baseID string, taken map[string]*Node) string {
+	base := "k:" + strings.TrimPrefix(baseID, "b:")
+	id := base
+	for i := 2; taken[id] != nil; i++ {
+		id = base + "~" + strconv.Itoa(i)
+	}
+	return id
+}
+
+// migrateLiteralKeys reads a @layout block written before literals were
+// keyed by consumer (k:0, k:1, … in source order): each such entry moves to
+// its literal's id. The ordinals are exact for the text they were written
+// with, and the editor's next layout write stores the new ids, after which
+// an inserted literal no longer shifts them.
+func (b *modelBuilder) migrateLiteralKeys() {
+	for old, id := range b.litOld {
+		e, ok := b.layout[old]
+		if !ok {
+			continue
+		}
+		delete(b.layout, old)
+		b.literalKeysMigrated = true
+		if _, set := b.layout[id]; !set {
+			b.layout[id] = e
+		}
+	}
+}
+
+func nativeNodeID(n node) string {
+	return "b:n." + strconv.Itoa(n.line) + "." + strconv.Itoa(n.lhs.col)
 }

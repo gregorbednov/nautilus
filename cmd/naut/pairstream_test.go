@@ -47,8 +47,8 @@ redundancy:
     a: %s
     b: %s
   witness: %s
-  lease: 500ms
-`, a, b, w))},
+  lease: %s
+`, a, b, w, pairLease))},
 		"main.st": &fstest.MapFile{Data: []byte(streamMain)},
 	}
 }
@@ -107,8 +107,10 @@ func (r *pairRig) runs(n string) int64 {
 }
 
 // imaged waits until the standby's retain file holds an image the leader
-// copied after now: the leader's next image, persisted at the standby.
-// Never a sleep: the reported positions.
+// copied after now, persisted at the standby. Never a sleep: the reported
+// positions. The leader reports an image's seq only once it is sent, so
+// the one after the seq read now may have been copied before now; the one
+// after that was not (afterNow).
 func (r *pairRig) imaged(t *testing.T, lead string) {
 	t.Helper()
 	ls := r.streamStatus(lead)
@@ -117,9 +119,9 @@ func (r *pairRig) imaged(t *testing.T, lead string) {
 	}
 	after := ls.Seq
 	var want uint64
-	pairWait(t, "the leader's next image", 5*time.Second, func() bool {
+	pairWait(t, "an image the leader copied after now", 5*time.Second, func() bool {
 		want = r.streamStatus(lead).Seq
-		return want > after
+		return afterNow(want, after)
 	})
 	term := r.streamStatus(lead).Term
 	pairWait(t, "the standby to keep it in its retain file", 10*time.Second, func() bool {
@@ -320,7 +322,7 @@ func TestStatusShowsTheStateStream(t *testing.T) {
 	}
 	out.Reset()
 	printClusterStatus(&out, []byte(`{"mode":"quorum","pod":"a","leader":"a","isLeader":true,"stream":{"role":"leader","state":"sending","term":1004,"seq":7,"ageMs":-1,"intervalMs":416,"bytes":4165,"budgetBytes":10000,"takeoverImageAgeMs":120,"flushMs":3.4,"takeover":"hot","retainInMemory":true}}`))
-	if want := "state stream: sending; image 7 of term 1004, 4165 bytes every 416ms (budget 10000 B/s); last takeover loaded an image 120ms old, flushed in 3.4 ms; last takeover hot (oldest task state 0s old); retained values only in memory"; !strings.Contains(out.String(), want) {
+	if want := "state stream: sending; image 7 of term 1004, 4165 bytes every 416ms (budget 10000 B/s); last takeover loaded the old leader's state 120ms old, flushed in 3.4 ms; last takeover hot (oldest task state 0s old); retained values only in memory"; !strings.Contains(out.String(), want) {
 		t.Fatalf("want %q in\n%s", want, out.String())
 	}
 	out.Reset()
@@ -417,12 +419,26 @@ func writeRetain(t *testing.T, path string, st retain.State) {
 	}
 }
 
-// inSync waits for member n's stream to be in sync.
+// inSync waits for member n's stream to be in sync, and for its first
+// save of an image to its retain file. In sync is no saved file yet: the
+// standby saves on a 2 s tick from when it began to follow, and a pair
+// that elects at once (a campaign asked again, #710) is in sync before
+// that tick. A test that then reads, rewrites or corrupts the file would
+// have it written over by that first save.
+// afterNow reports whether the leader's image seq was copied after the
+// moment its stream reported after. The leader's stream sends one image at
+// a time and reports its seq once it is sent: when after was read, image
+// after+1 may already have been copied (a write made just before the read
+// is not in it), but after+2 was not yet asked for (#1405). It holds while
+// every image copied is sent: not across a switchover's start, nor while
+// the leader's images are over the size limit.
+func afterNow(seq, after uint64) bool { return seq > after+1 }
+
 func (r *pairRig) inSync(t *testing.T, n string) {
 	t.Helper()
-	pairWait(t, n+"'s stream in sync", 10*time.Second, func() bool {
+	pairWait(t, n+"'s stream in sync and saved", 10*time.Second, func() bool {
 		s := r.streamStatus(n)
-		return s != nil && s.State == "in-sync"
+		return s != nil && s.State == "in-sync" && s.PersistedTerm != 0
 	})
 }
 
@@ -439,7 +455,10 @@ func TestPairTakeoverFlushesAnImageNotYetPersisted(t *testing.T) {
 	v := r.writeStream(t, lead, 81.5, 82.25, 8.5, "")
 	after := r.streamStatus(lead).Seq
 	var want uint64
-	pairWait(t, "the leader's next image", 5*time.Second, func() bool { want = r.streamStatus(lead).Seq; return want > after })
+	pairWait(t, "an image the leader copied after the write", 5*time.Second, func() bool {
+		want = r.streamStatus(lead).Seq
+		return afterNow(want, after)
+	})
 	pairWait(t, "the standby to apply it", 5*time.Second, func() bool { return r.streamStatus(stand).Seq >= want })
 	if s := r.streamStatus(stand); s.PersistedSeq >= want && s.PersistedTerm == s.Term {
 		t.Fatalf("the standby's file already holds image %d: the case proves nothing", s.PersistedSeq)
@@ -648,7 +667,9 @@ func TestPairStatusShowsWritesCut(t *testing.T) {
 // S2): format 1, with no tags, to one that names none (a build before S2,
 // mid rolling update, which reads only 1 and must still carry its retained
 // values); format 2, with the carried tags, to one that names 2 and not 3;
-// format 3, with the takeover hold too (#710 (b2)), to one of this build.
+// format 3, with the takeover hold too (#710 (b2)), to one that names 3
+// and not 4; format 4, with the edge session too (#798), to one of this
+// build.
 func TestPairStreamSendsEachStandbyAFormatItReads(t *testing.T) {
 	r := newStreamRig(t, nil)
 	lead := r.leader()
@@ -688,8 +709,11 @@ func TestPairStreamSendsEachStandbyAFormatItReads(t *testing.T) {
 	if img := first("1,2"); img.Format != 2 || img.TagsLayout == "" || img.Tags.Len() == 0 {
 		t.Errorf("formats 1,2: format %d, tags layout %q, %d store tags; want format 2 with the tags (Mode)", img.Format, img.TagsLayout, img.Tags.Len())
 	}
-	if img := first(streamFormats()); img.Format != 3 || img.TagsLayout == "" || img.Tags.Len() == 0 {
-		t.Errorf("formats %q: format %d, tags layout %q, %d store tags; want format 3 with the tags (Mode)", streamFormats(), img.Format, img.TagsLayout, img.Tags.Len())
+	if img := first("1,2,3"); img.Format != 3 || img.TagsLayout == "" || img.Tags.Len() == 0 {
+		t.Errorf("formats 1,2,3: format %d, tags layout %q, %d store tags; want format 3 with the tags (Mode)", img.Format, img.TagsLayout, img.Tags.Len())
+	}
+	if img := first(streamFormats()); img.Format != 4 || img.TagsLayout == "" || img.Tags.Len() == 0 {
+		t.Errorf("formats %q: format %d, tags layout %q, %d store tags; want format 4 with the tags (Mode)", streamFormats(), img.Format, img.TagsLayout, img.Tags.Len())
 	}
 }
 

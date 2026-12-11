@@ -95,6 +95,19 @@ resolve identically: both name a tag in the store. A declared initial value
 start in the source: `:=` on a `VAR_GLOBAL` or `VAR_EXTERNAL` is a compile
 error, and the tag's `init:` in the manifest sets it instead.
 
+A function block instance or a `STRUCT` can start member by member, IEC
+61131-3's structured initialization: `t : TON := (PT := T#5S);` is a timer
+whose preset is 5 s when a call does not bind `PT`, `latch : SR := (Q1 :=
+TRUE);` a latch that starts set, `p : Point := (X := 1.5);` a structure
+whose `Y` stays at its own initial value. An instance takes its inputs and
+outputs this way, not its internals; a member of a structure may be
+initialized the same way in turn (`(A := (X := 1.5))`), changing only
+what it names. A `TYPE` member that holds a function block instance takes
+no initial value in its declaration; initialize it where a variable of the
+structure is declared (`o : Outer := (i := (n := 1));`). Like any initial value it is where an instance starts: an
+online edit that adds or changes one keeps the running instance's values,
+and the new initializer takes effect at the next cold start or download.
+
 `VAR_TEMP` is scratch for one execution: it starts every scan of a program,
 and every call of a function block or function, at its initial value (or
 zero), never at what the last one left. `VAR CONSTANT` is a named value,
@@ -106,7 +119,10 @@ reference](/reference/functions/#constants) has the details.
 A `VAR_GLOBAL` block may also stand on its own at the top of a library file —
 a Codesys-style `gvl.st`. It declares those globals for every program; one the
 manifest does not declare becomes a `state` tag starting at the zero of its
-type, and a program may still name it in its own `VAR_EXTERNAL`.
+type, and a program may still name it in its own `VAR_EXTERNAL`. A global of a
+function-block type is a [global block
+instance](/guides/tag-model/#a-global-block-instance): one program calls it,
+the others read its outputs and write its inputs.
 
 ```iecst
 TYPE
@@ -129,6 +145,29 @@ VAR
     m       : Motor;
 END_VAR
 ```
+
+A struct can extend another with `STRUCT EXTENDS`. It has the base's members
+first, then its own, at the same flat paths: `P1.Speed`, not `P1.Motor.Speed`.
+The base may itself extend another, and a member that repeats one from a base
+is an error naming both declarations.
+
+```iecst
+TYPE
+  Pump : STRUCT EXTENDS Motor
+    Flow : REAL;
+  END_STRUCT;
+END_TYPE
+```
+
+`EXTENDS` is a nautilus extension: IEC 61131-3 defines it for function blocks
+and classes only, and the struct form is spelled the way CODESYS spells it.
+Nothing past the compiler sees it. The runtime, Sparkplug, the OPC UA server
+and the Logix and Siemens writers all get the flat struct: a Logix or Siemens
+UDT has no inheritance, so it lists the base's members first. Sparkplug
+publishes one `Pump` Template with `Motor`'s members first (a nested struct
+member stays a nested Template, as for any struct). The pure-IEC alternative
+is a member of the base's type (`Plc : LogixMotor`), one level deeper in the
+path.
 
 Elementary types are `BOOL`; the integer kinds `SINT`, `USINT`, `INT`, `UINT`,
 `DINT`, `UDINT`, `LINT`, `ULINT`, `BYTE`, `WORD`, `DWORD`, `LWORD`; `REAL` and
@@ -159,7 +198,9 @@ or whole, and each field write reaches the tag store as a member write.
 
 Literals cover decimals and exponents (`1.5e3`), based integers (`16#FF`,
 `2#1010`, `8#777`), typed forms (`INT#42`, `BOOL#TRUE`, `STRING#'hi'`), and
-durations (`T#5s`, `T#500ms`, `T#1h30m`). A string is `'…'` (`STRING`) or
+durations (`T#5s`, `T#500ms`, `T#1h30m`, also `T#1.5s`, `T#1_000ms` and
+`T#2000us`). A TIME counts whole milliseconds, so `naut check` refuses a
+duration finer than that (`T#1500us`, `T#1.5ms`) rather than rounding it. A string is `'…'` (`STRING`) or
 `"…"` (`WSTRING`, held as `STRING`), closed on its own line, and `$` starts
 the IEC escapes: `$'` and `$"` for quotes, `$$` for a dollar sign, `$N` (or
 `$L`) a line feed, `$R`, `$T`, `$P`, and a character code, `$hh` in `'…'` and
@@ -247,6 +288,29 @@ outside the declared bounds faults the scan.
 
 Every built-in function and function block, `PID` included, is in the
 [language reference](/reference/functions/).
+
+### FOR loops
+
+`FOR i := start TO end BY step DO … END_FOR` evaluates `start`, `end` and
+`step` once, before the first pass (`BY` defaults to 1; a step of 0 faults
+the scan). The counter starts at `start` and is tested before every pass:
+with a positive step a pass runs while it is at most `end`, with a negative
+step while it is at least `end`. Each pass stores the counter into `i`,
+runs the body, then steps the counter, so a body that writes `i` does not
+change the loop.
+
+- **After the loop `i` holds the first value that failed the test**, as on
+  Codesys and TIA. `FOR i := 1 TO 10` leaves 11, `FOR i := 1 TO 10 BY 4` leaves 13, and a
+  loop that never runs leaves `start`. EXIT, RETURN and a fault leave `i`
+  as the pass left it.
+- **`i` never holds a value its type cannot hold.** A pass whose value is
+  outside the type faults the scan, as an index out of bounds does. That
+  can happen only when a bound is integer arithmetic, computed at 64 bits:
+  `FOR i := 32766 TO n + 5` on an `INT` with `n` at 32767 faults at its
+  third pass, 32768. A
+  constant bound the type cannot hold is a compile error. The value after
+  the loop wraps to the type, as TIA's own FOR leaves it: `FOR u := 0 TO
+  255` on a `USINT` runs 256 passes and leaves 0.
 
 ## Functions and function blocks
 

@@ -15,7 +15,7 @@
 // src/diagramSelection.test.ts and rig smoke check 23. Real CDP input.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { recordClips, withPage, deliver, posted, reset, center, key, clickAt, node, byId, fbdOps, sfcOps, sleep } from './diagram-helpers.mjs';
+import { recordClips, withPage, deliver, posted, reset, center, key, clickAt, node, byId, fbdOps, sfcOps, sleep, waitUntil } from './diagram-helpers.mjs';
 
 recordClips('fbd-sfc-live');
 
@@ -105,6 +105,28 @@ test("FBD live: a FUNCTION_BLOCK body's chips are its pins and locals: no contex
 		await sleep(150);
 		assert.deepEqual((await selections(b)).filter(Boolean), []);
 		assert.deepEqual(await toggles(b), []);
+	});
+});
+
+test('FBD shows a fresh Omron completion flag on the TON block and Q pin', async () => {
+	await withPage(async (b) => {
+		const resource = 'file:///workspace/sample/main.fbd';
+		const block = '[data-kind="fb"][data-id="f:t1"]';
+		const pill = () => b.eval(`document.querySelector('${block} .val.beside')?.textContent?.trim() ?? ''`);
+		const lit = () => b.eval(`document.querySelector('${block}')?.classList.contains('live-true') ?? false`);
+		const sample = (done, fresh = true) => deliver(b, {
+			type: 'liveValues', resource, readOnly: true, enabled: true, fresh,
+			values: fresh ? { 'pump.ready': true, t1: { Q: done } } : {},
+		});
+		await deliver(b, { type: 'model', model: FBD, title: 'main.fbd', resource });
+		await sample(false);
+		await waitUntil(async () => await pill() === 'FALSE');
+		assert.equal(await lit(), false);
+		await sample(true);
+		await waitUntil(async () => await pill() === 'TRUE' && await lit());
+		assert.equal(await b.eval(`document.querySelector('${block} .pin.out.live-true')?.textContent`), 'Q');
+		await sample(true, false);
+		await waitUntil(async () => await pill() === '' && !await lit());
 	});
 });
 

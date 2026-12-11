@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-
-	"github.com/joyautomation/nautilus/internal/diagram"
 )
 
 const fbdUsage = `naut fbd — Function Block Diagram tools
@@ -44,6 +42,9 @@ func runFBD(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Print(fbdUsage)
+		return 0
 	case "graph":
 		return runFBDGraph(args[1:])
 	case "edit":
@@ -61,7 +62,7 @@ func runFBDEdit() int {
 		_ = enc.Encode(map[string]string{"error": "expected {\"source\": ..., \"op\": {...}} on stdin"})
 		return 2
 	}
-	out, code := diagram.Edit("fbd", req)
+	out, code := targetDiagramEdit("fbd", req)
 	if err := enc.Encode(out); err != nil {
 		fmt.Fprintln(os.Stderr, "naut fbd edit:", err)
 		return 2
@@ -94,7 +95,7 @@ func runFBDGraph(args []string) int {
 		return 2
 	}
 	enc := json.NewEncoder(os.Stdout)
-	model, gerr := diagram.Graph("fbd", string(src), at)
+	model, gerr := targetDiagramGraph("fbd", string(src), at)
 	if gerr != nil {
 		// Machine-readable error on stdout so the preview panel can show it,
 		// plus non-zero exit for scripted use.

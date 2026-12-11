@@ -60,6 +60,12 @@ type Image struct {
 	// inherits the hold, age and all. Format 3 on.
 	Holding bool
 	HoldAge time.Duration
+	// EdgeSession is the leader's edge node session as its standby must
+	// know it (#798): the bdSeq of its Sparkplug session plus one, 0 when
+	// it has none. A standby that takes over starts its own session with
+	// another bdSeq, so a late will of this one is never taken for its
+	// death. Set by the stream, not by the runtime. Format 4 on.
+	EdgeSession uint64
 }
 
 // TaskImage is one task's program frame. Experimental, like Image.
@@ -378,6 +384,10 @@ func (r *Runtime) RetainImage() ([]byte, error) {
 // (FinalImage, switch.go).
 func (r *Runtime) ImageNow() (*Image, error) {
 	img := &Image{}
+	// All of a group of edits or none of it (installMu). Not held over
+	// RetainImage below, which takes it itself: a read lock taken twice
+	// waits on a group swap queued between.
+	r.installMu.RLock()
 	for _, np := range r.namedPrograms() {
 		p := np.prog
 		p.mu.Lock()
@@ -392,6 +402,7 @@ func (r *Runtime) ImageNow() (*Image, error) {
 		}
 		img.Tasks = append(img.Tasks, ti)
 	}
+	r.installMu.RUnlock()
 	r.takeTags(img, nil)
 	ret, err := r.RetainImage()
 	if err != nil {

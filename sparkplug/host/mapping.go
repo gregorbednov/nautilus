@@ -355,12 +355,19 @@ func (d *Driver) buildIndexes() error {
 					b.Name, b.Member, f.Type)
 			}
 			d.byName[b.Name] = b
-			d.members[b.Name] = memberOut{
+			mo := memberOut{
 				path:     MemberPath(b.Member),
 				refs:     refs,
 				leaf:     leaf,
 				datatype: f.Type,
 			}
+			if len(f.Enum) > 0 {
+				mo.enum = map[string]int64{}
+				for _, e := range f.Enum {
+					mo.enum[strings.ToUpper(e.Name)] = e.Value
+				}
+			}
+			d.members[b.Name] = mo
 			// The reverse index: when the parent metric arrives, these are
 			// the outputs whose baseline it settles (adoptMembersLocked).
 			pk := metricKey{EdgeNode: b.Node, Device: b.Device, Metric: b.Metric}
@@ -415,6 +422,23 @@ func (d *Driver) InputNames() []string {
 	}
 	out = append(out, d.synthInputs...)
 	sort.Strings(out)
+	return out
+}
+
+// OnlineTags is io.OnlineTagger: every node's and device's __Online
+// companion, as the manifest names it.
+func (d *Driver) OnlineTags() []string {
+	var out []string
+	for _, n := range d.manifest.Nodes {
+		if name := n.OnlineTagName(); name != "" {
+			out = append(out, name)
+		}
+		for _, dv := range n.Devices {
+			if name := n.DeviceOnlineTagName(dv); name != "" {
+				out = append(out, name)
+			}
+		}
+	}
 	return out
 }
 

@@ -43,7 +43,8 @@ Usage:
                           no npm, and list what's wrong with it (-o dir).
   naut test [dir]     Run a manifest project's acceptance tests
                           (*_test.yaml) in virtual time, so timers and loop
-                          responses assert exactly (-run re, -v, -json).
+                          responses assert exactly (-run re, -req ids, -v,
+                          -json).
   naut build [dir]    Emit a self-contained controller binary from a
                           manifest project (-o name). Ships like any compiled
                           program; no Go toolchain involved. -runtime <naut>
@@ -71,6 +72,8 @@ Usage:
                           is detectable, info; with a logixd agent, build,
                           drift and online edits. Experimental: write and
                           deploy a nautilus program to a Logix controller.
+  naut codesys <cmd>  CODESYS projects exported as PLCopen XML: info (what an
+                          export holds). Import is tracked in #713.
   naut siemens <cmd>  Siemens S7-1500 (experimental): serve a running CPU on
                           the runtime API over the PLC Web API; cert prints
                           the CPU certificate's SHA-256 to pin.
@@ -112,6 +115,12 @@ Usage:
   naut snmp <cmd>     SNMP tools: import | browse | serve | tags (switches, PDUs, UPSes)
   naut redfish <cmd>  Redfish tools: import | browse | serve | tags (server BMCs)
   naut prometheus <cmd>  node_exporter tools: import | browse | serve | tags (hosts)
+  naut io render      What the manifest's I/O list (io-list:) derives: each
+                          row's tag, its module's driver binding, and whether
+                          its fail: is enforced (-modbus <module> writes a
+                          modbus_manifest.yaml).
+  naut docs io|spec   Render the I/O list or the functional spec from the
+                          project's files (Markdown; -o dir writes files).
   naut tags <cmd>     Generate a tag file from a spreadsheet export
                           (import-csv). Commit the output and compose it
                           with tag-files:.
@@ -149,6 +158,9 @@ Usage:
                           (used by the VS Code FBD preview).
   naut sfc check <f>  Parse a .sfc file and run its structural checks
                           (early — see "naut sfc" for details).
+  naut report         A problem report to send us: naut check, refusal
+                          counts and piped-in errors, every name replaced;
+                          shown, written to a file, never sent by itself.
   naut version        Print version.
 `
 
@@ -167,6 +179,12 @@ func main() {
 				m, err := project.ReadManifest(fsys, embeddedManifest(fsys))
 				return m, "", err
 			}, false, os.Getenv, os.Stdin, os.Stdout, os.Stderr))
+		}
+		// naut auth grant|revoke|reset|status --host (#1568): a role
+		// changed on the running controller; there is no project here to
+		// edit, so the controller's grants only.
+		if len(os.Args) > 2 && os.Args[1] == "auth" {
+			os.Exit(authBoxMain(os.Args[2:], os.Stdout, os.Stderr))
 		}
 		// naut alarms contacts|secrets, likewise (#715): who is paged and
 		// the channels' credentials live on the box.
@@ -196,7 +214,7 @@ func main() {
 	case "omron":
 		os.Exit(runOmron(os.Args[2:]))
 	case "lsp":
-		if err := lsp.Serve(os.Stdin, os.Stdout); err != nil {
+		if err := lsp.ServeWithChecker(os.Stdin, os.Stdout, checkOmronDocument); err != nil {
 			fmt.Fprintln(os.Stderr, "naut lsp:", err)
 			os.Exit(1)
 		}
@@ -220,6 +238,8 @@ func main() {
 		os.Exit(runEIP(os.Args[2:]))
 	case "logix":
 		os.Exit(runLogix(os.Args[2:]))
+	case "codesys":
+		os.Exit(runCodesys(os.Args[2:]))
 	case "siemens":
 		os.Exit(runSiemens(os.Args[2:]))
 	case "sparkplug":
@@ -252,6 +272,10 @@ func main() {
 		os.Exit(runNotes(os.Args[2:]))
 	case "checkout":
 		os.Exit(runCheckout(os.Args[2:]))
+	case "io":
+		os.Exit(runIO(os.Args[2:]))
+	case "docs":
+		os.Exit(runDocs(os.Args[2:]))
 	case "camera":
 		os.Exit(runCamera(os.Args[2:]))
 	case "alarms":
@@ -280,6 +304,8 @@ func main() {
 		os.Exit(runLD(os.Args[2:]))
 	case "sfc":
 		os.Exit(runSFC(os.Args[2:]))
+	case "report":
+		os.Exit(runReport(os.Args[2:]))
 	case "version", "--version", "-v":
 		fmt.Println("nautilus", lsp.Version)
 	case "help", "--help", "-h":

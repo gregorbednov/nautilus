@@ -6,7 +6,7 @@
 // neutral rather than guessing.
 
 export type LdElement = {
-	kind: 'contact' | 'edge' | 'branch' | 'fn' | 'fb' | 'coil' | 'assign';
+	kind: 'contact' | 'edge' | 'branch' | 'fn' | 'fb' | 'coil' | 'assign' | 'native';
 	ref?: string;
 	/** Assignment body or the verbatim label of a native instruction. */
 	text?: string;
@@ -43,6 +43,7 @@ export type LdRung = {
 	/** Where a Logix rung's operands resolve — "Program:MainProgram" or
 	 * "AOI:Valve". Absent for nautilus source. */
 	scope?: string;
+	terminal?: boolean;
 };
 export type LdPin = { name: string; type: string; dir: 'in' | 'out' };
 /** A FUNCTION_BLOCK POU defined in the file: a group of rungs. */
@@ -51,7 +52,35 @@ export type LdVar = { name: string; type: string; init?: string; section: string
 export type LdComment = { line: number; endLine: number; text: string };
 /** One insertable block type (lang/ld catalog.go): the standard blocks,
  * then the user FUNCTION_BLOCKs in scope (this file + project libraries). */
+export type OmronInstruction = {
+	mnemonic: string;
+	number?: string;
+	call?: string;
+	context: string;
+	operands: string[] | null;
+	inputs?: string[];
+	outputs?: string[];
+	aliases?: string[];
+	languages: string[];
+	timerCounterMode?: string;
+	unavailable?: string;
+};
+export function instructionTypes(forms: OmronInstruction[] = []): LdFbType[] {
+	return forms.map(native => ({
+		name: native.mnemonic,
+		detail: native.unavailable ?? [native.number, native.context, native.timerCounterMode].filter(Boolean).join(' · '),
+		prefix: '',
+		native
+	}));
+}
+export const nativeArgumentNames = (form: OmronInstruction, mode: 'ld' | 'fbd' | 'cxt') =>
+	mode === 'cxt'
+		? [...(form.context === 'counter' ? ['Count', 'Reset'] : form.call && form.context !== 'standalone' ? ['Execution condition'] : []), ...(form.operands ?? [])]
+		: (form.inputs ?? []).slice(mode === 'ld' ? 1 : 0);
+
 export type LdFbType = {
+	native?: OmronInstruction;
+	cxtFB?: boolean;
 	name: string;
 	detail?: string;
 	user?: boolean;
@@ -84,9 +113,11 @@ export type OmronFBInventory = {
 	definitions: { name: string; ports: OmronFBPort[]; instances: string[] }[];
 	issue?: string;
 };
-export type OmronRungEdit = { path: string; editable: boolean; deletable: boolean; fb?: OmronFBCall };
+export type OmronRungEdit = { path: string; editable: boolean; deletable: boolean; mnemonics?: string[]; fb?: OmronFBCall };
 export type LdModel = {
 	name: string;
+	omronTarget?: string;
+	omronInstructions?: OmronInstruction[];
 	vars?: LdVar[];
 	rungs: LdRung[];
 	comments?: LdComment[];
@@ -262,6 +293,27 @@ export function evalFn(fn: string, args: string, resolve: Resolve): boolean | un
 	return undefined;
 }
 
+const isNativeTimer = (call: string | undefined) => /^(?:CJ1_)?TIMH?X?(?:\(\d+\))?$/i.test(call ?? '');
+
+/** The slot is a literal in the CJ1 instruction, in IEC or CXT notation. */
+export function nativeTimerSlot(call: string | undefined, operand: string | undefined): number | undefined {
+	if (!isNativeTimer(call)) return undefined;
+	const match = /^(?:(2|8|16)#|T)?([0-9A-F]+)$/i.exec(operand?.trim().replaceAll('_', '') ?? '');
+	if (!match) return undefined;
+	const digits = match[2];
+	const base = Number(match[1] ?? 10);
+	if (![...digits].every(digit => parseInt(digit, 16) < base)) return undefined;
+	const slot = parseInt(digits, base);
+	return slot <= 4095 ? slot : undefined;
+}
+
+export const nativeTimerFlag = (slot: number) => `__cj1_timer_${slot}.Q`;
+
+/** The IEC blocks currently implemented by the CJ1 compiler, plus project FBs. */
+export function cj1BlockTypes<T extends { name: string; user?: boolean }>(types: T[]): T[] {
+	return types.filter(type => type.user || type.name.toUpperCase() === 'TON');
+}
+
 /** and3: three-valued AND (undefined = unknown). */
 function and3(a: boolean | undefined, b: boolean | undefined): boolean | undefined {
 	if (a === false || b === false) return false;
@@ -297,8 +349,9 @@ export function annotate(elems: LdElement[], inPower: boolean | undefined, resol
 				break;
 			}
 			case 'fn': {
-				ann.val = evalFn(el.fn ?? '', el.args ?? '', resolve);
-				ann.out = and3(power, ann.val);
+				const slot = nativeTimerSlot(el.fn, el.ref);
+				ann.val = slot === undefined ? evalFn(el.fn ?? '', el.args ?? '', resolve) : truthy(resolve(el.ref + '.Q'));
+				ann.out = slot === undefined ? and3(power, ann.val) : power;
 				break;
 			}
 			case 'fb': {
@@ -322,6 +375,12 @@ export function annotate(elems: LdElement[], inPower: boolean | undefined, resol
 			}
 			case 'coil': {
 				ann.val = truthy(resolve(el.ref ?? ''));
+				ann.out = power;
+				break;
+			}
+			case 'native': {
+				const slot = nativeTimerSlot(el.fn, splitArgs(el.args ?? '')[0]);
+				ann.val = !isNativeTimer(el.fn) ? power : slot === undefined ? undefined : truthy(resolve(nativeTimerFlag(slot)));
 				ann.out = power;
 				break;
 			}
@@ -355,6 +414,8 @@ function elText(e: LdElement): string {
 			return `${e.fn}(${e.args ?? ''})`;
 		case 'fb':
 			return `${e.inst}:${e.type}(${e.args ?? ''})`;
+		case 'native':
+			return `{ ${e.fn}(${e.args ?? ''}) }`;
 		case 'assign':
 			return `{ ${e.text ?? ''} }`;
 		default:

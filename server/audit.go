@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -120,6 +121,11 @@ var actionClass = map[string]string{
 	"force.clear-all":  recovery,
 	"program.rollback": recovery,
 
+	// A role taken away on the running controller (#1568) is a way back;
+	// one given, or the manifest's put back, is never unrecorded.
+	"auth.revoke":      recovery,
+	"auth.grant":       strict,
+	"auth.reset":       strict,
 	"force.set":        strict,
 	"substitute.start": strict,
 	// Hides a piece of equipment's alarms for up to a week: never unrecorded.
@@ -127,6 +133,8 @@ var actionClass = map[string]string{
 	"substitute.ack":       strict,
 	"program.edit":         strict,
 	"program.activate":     strict,
+	// A Logix download or online edit through the facade (#709).
+	"logix.deploy": strict,
 	// Ending the subscriptions a mass revocation held (#722): phones stop
 	// being paged on a person's word.
 	"push.confirm-revocations": strict,
@@ -146,6 +154,7 @@ var actionClass = map[string]string{
 	// Saving an applied configuration as a commit (#711) writes to the
 	// repo the controller runs from, in the principal's name.
 	"config.commit": strict,
+	"config.save":   strict,
 	// A parameter is written to the device on an IO-Link port, through its
 	// master: a change to a device, like a configuration apply.
 	"param.write": strict,
@@ -209,6 +218,11 @@ type auditTarget struct {
 	// what its answer says (an apply that failed: where it came from and
 	// the changes validation had computed).
 	failed func(body []byte) map[string]any
+	// preview: the request is a dry run, which changes nothing (an online
+	// edit's or an activation's "dryRun"). The journal is for what
+	// happened, so it records none, and a journal that cannot be written
+	// does not refuse one.
+	preview bool
 }
 
 // targetFunc reads a request's auditTarget. body is the request body,
@@ -653,6 +667,10 @@ type auditedRoute struct {
 	tf     targetFunc
 	h      http.HandlerFunc
 	pre    preStep
+	// stream: the handler's answer goes to the client as it is written
+	// (a deploy's progress); its entry is recorded when it returns, and a
+	// final {"event":"error"} line makes it a failure.
+	stream bool
 }
 
 // preStep runs before the seam decides anything: it may fix who the
@@ -739,7 +757,7 @@ func (a *auditedRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if a.tf != nil {
 		t = a.tf(r, body)
 	}
-	if a.s.audit.down() {
+	if a.s.audit.down() && !t.preview {
 		if journalStrict(a.action) {
 			a.answer(w, r, t, func(w http.ResponseWriter, _ *http.Request) {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
@@ -750,7 +768,7 @@ func (a *auditedRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set(auditJournalHeader, "down")
 	}
-	a.answer(w, r, t, a.h)
+	a.answerAs(w, r, t, a.h, a.stream)
 }
 
 // refuse answers r with h instead of the route's handler, through the
@@ -773,12 +791,41 @@ func auditedAnswer(routes *http.ServeMux, w http.ResponseWriter, r *http.Request
 
 // answer runs h into a buffer, records the entry, then answers.
 func (a *auditedRoute) answer(w http.ResponseWriter, r *http.Request, t auditTarget, h http.HandlerFunc) {
+	a.answerAs(w, r, t, h, false)
+}
+
+// answerAs is answer; stream passes the handler's bytes through as they
+// are written (only the route's own handler streams: a refusal is held
+// until its entry is recorded, as on every route).
+func (a *auditedRoute) answerAs(w http.ResponseWriter, r *http.Request, t auditTarget, h http.HandlerFunc, stream bool) {
 	buf := &bufferedResponse{header: w.Header()}
+	var sw *auditStreamWriter
+	if stream {
+		sw = &auditStreamWriter{ResponseWriter: w, buf: buf}
+	}
 	// The entry's id, decided now: a route that answers "outcome unknown"
 	// links its later resolution to it (oplog_unknown.go).
 	ref := seamRef{id: audit.NewID(a.s.audit.now()), action: a.action, target: capText(t.target, targetMax)}
 	r = withSeamRef(r, ref)
-	h(buf, r)
+	if sw != nil {
+		h(sw, r)
+		if buf.status == 0 || buf.status < http.StatusBadRequest {
+			// A streamed answer is accepted only when it says so: ending
+			// without a terminal event (the request was cancelled, the
+			// handler returned early) is a failure.
+			switch sw.ended() {
+			case "done":
+			case "error":
+				buf.status = http.StatusInternalServerError
+			default:
+				buf.status = http.StatusInternalServerError
+				buf.body.Reset()
+				buf.body.WriteString(`{"error":"ended without a result"}`)
+			}
+		}
+	} else {
+		h(buf, r)
+	}
 	status := buf.status
 	if status == 0 {
 		status = http.StatusOK
@@ -810,6 +857,11 @@ func (a *auditedRoute) answer(w http.ResponseWriter, r *http.Request, t auditTar
 		// effect (substitutes_oplog.go).
 		e.Result = audit.ResultUnknown
 	}
+	if buf.header.Get(journalAsHeader) == audit.ResultRefused && e.Result == audit.ResultError {
+		// A definite no answered 5xx (no leader known: nothing was sent).
+		e.Result = audit.ResultRefused
+	}
+	buf.header.Del(journalAsHeader) // the seam's, never the client's
 	valueCap := valueMax
 	if e.Result == audit.ResultOK {
 		if t.done != nil {
@@ -835,8 +887,20 @@ func (a *auditedRoute) answer(w http.ResponseWriter, r *http.Request, t auditTar
 			}
 		}
 	}
+	if m := buf.header.Get(journalWarningHeader); m != "" {
+		d := map[string]any{"warning": capText(m, reasonMax)}
+		for k, v := range e.Detail {
+			d[k] = v
+		}
+		e.Detail = d
+	}
+	buf.header.Del(journalWarningHeader) // the seam's, never the client's
 	e.Before, e.After = audit.Cap(e.Before, valueCap), audit.Cap(e.After, valueCap)
-	a.s.audit.record(e)
+	if t.preview && !mutServer("preview_journalled") {
+		slog.Debug("server: a dry run, not journalled", "action", e.Action, "target", e.Target, "result", e.Result, "user", e.User)
+	} else {
+		a.s.audit.record(e)
+	}
 	buf.header.Del(linkReasonHeader) // the seam's, never the client's
 	if buf.header.Get(providerAnswerHeader) != "" {
 		// An SMS or voice provider (#715 inbound) acts on a TwiML reply
@@ -844,6 +908,9 @@ func (a *auditedRoute) answer(w http.ResponseWriter, r *http.Request, t auditTar
 		// says 200.
 		buf.header.Del(providerAnswerHeader)
 		status = http.StatusOK
+	}
+	if sw != nil {
+		return // already on the wire
 	}
 	w.WriteHeader(status)
 	w.Write(buf.body.Bytes())
@@ -979,8 +1046,8 @@ func journalValue(v ir.Value) any {
 		slots := v.FB.Def.AllSlots()
 		out := make(map[string]any, len(slots))
 		for i, sl := range slots {
-			if i >= len(v.FB.Slots) || strings.HasPrefix(sl.Name, "_") {
-				continue
+			if i >= len(v.FB.Slots) || strings.HasPrefix(sl.Name, "_") || v.FB.Def.IsInOutBlock(i) {
+				continue // an in-out block pin: the caller's instance, never this one's
 			}
 			out[sl.Name] = journalValue(v.FB.Slots[i])
 		}
@@ -1107,7 +1174,11 @@ func readRefusedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 // form body: checkLink answers them itself, with its own target, before
 // the seam's preAuthorize (acklink.go).
 var refusalTargets = map[string]targetFunc{
-	"tag.write":            nameValueTarget,
+	"tag.write": nameValueTarget,
+	// who a refused role change was for, and the role (#1568)
+	"auth.grant":           grantTarget,
+	"auth.revoke":          grantTarget,
+	"auth.reset":           grantTarget,
 	"force.set":            nameValueTarget,
 	"substitute.start":     nameValueTarget,
 	"force.clear":          pathTarget("name"),
@@ -1284,6 +1355,7 @@ func (s *Server) programTarget(r *http.Request, body []byte) auditTarget {
 		t.after = hex.EncodeToString(sum[:6])
 		t.detail = map[string]any{"sha256": hex.EncodeToString(sum[:]), "bytes": len(req.Source)}
 	}
+	t.preview = req.DryRun
 	return t
 }
 
@@ -1299,7 +1371,8 @@ func (s *Server) rollbackTarget(r *http.Request, _ []byte) auditTarget {
 
 func (s *Server) activateTarget(_ *http.Request, body []byte) auditTarget {
 	var req struct {
-		Sha string `json:"sha"`
+		Sha    string `json:"sha"`
+		DryRun bool   `json:"dryRun"`
 	}
 	decodeBody(body, &req)
 	s.mu.Lock()
@@ -1309,6 +1382,7 @@ func (s *Server) activateTarget(_ *http.Request, body []byte) auditTarget {
 	if before != "" {
 		t.before = before
 	}
+	t.preview = req.DryRun
 	return t
 }
 
@@ -1433,6 +1507,20 @@ func configCommitTarget(_ *http.Request, body []byte) auditTarget {
 	}}
 }
 
+// configSaveTarget is the audit target of a save for restart: the candidate,
+// and what it committed.
+func configSaveTarget(_ *http.Request, body []byte) auditTarget {
+	var req commitRequest
+	decodeBody(body, &req)
+	return auditTarget{target: req.ID, answered: func(b []byte) any {
+		var c IOSaved
+		if json.Unmarshal(b, &c) != nil || c.Commit == "" {
+			return nil
+		}
+		return map[string]any{"commit": c.Commit, "branch": capText(c.Branch, byMax), "files": capText(strings.Join(c.Files, ","), reasonMax), "pendingRestart": true}
+	}}
+}
+
 // stagedState reads a staged candidate's id and state from an answer.
 func stagedState(body []byte) any {
 	var st struct {
@@ -1457,29 +1545,16 @@ type auditResponse struct {
 // entries say who did what from where. The users and roles PRs give it
 // the "audit" permission (design §4).
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
-	if s.policy != nil {
-		// With an auth: block, reading the journal is the audit permission
-		// (design §6 Q1).
-		if code, msg := s.authorize(r, PermAudit, ""); code != 0 {
-			writeJSON(w, code, map[string]string{"error": msg})
-			return
-		}
-	} else if s.authToken != "" && !tokenMatches(r, s.authToken) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "the audit journal needs the auth token"})
+	if !s.auditReadable(w, r) {
 		return
 	}
 	q := r.URL.Query()
-	from, err := parseTime(q.Get("from"), time.Time{})
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "from: " + err.Error()})
-		return
-	}
-	to, err := parseTime(q.Get("to"), time.Time{})
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "to: " + err.Error()})
+	f, ok := s.auditFilterOf(w, q)
+	if !ok {
 		return
 	}
 	limit := 100
+	var err error
 	if l := q.Get("limit"); l != "" {
 		if limit, err = strconv.Atoi(l); err != nil || limit < 1 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit: want a positive integer"})
@@ -1488,9 +1563,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	out := auditResponse{Entries: []audit.Entry{}}
 	for _, e := range s.audit.ring.Recent() {
-		if (!from.IsZero() && e.TS.Before(from)) || (!to.IsZero() && e.TS.After(to)) ||
-			!matchesUser(q.Get("user"), e.User) || !matches(q.Get("action"), e.Action) ||
-			!matches(q.Get("target"), e.Target) || !matches(q.Get("result"), e.Result) {
+		if !f(e) {
 			continue
 		}
 		if len(out.Entries) == limit {
@@ -1500,6 +1573,44 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 		out.Entries = append(out.Entries, e)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// auditReadable answers a refusal and reports false when the request may
+// not read the journal: with an auth: block it is the audit permission
+// (design §6 Q1), without one the token.
+func (s *Server) auditReadable(w http.ResponseWriter, r *http.Request) bool {
+	if s.policy != nil {
+		if code, msg := s.authorize(r, PermAudit, ""); code != 0 {
+			writeJSON(w, code, map[string]string{"error": msg})
+			return false
+		}
+	} else if s.authToken != "" && !tokenMatches(r, s.authToken) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "the audit journal needs the auth token"})
+		return false
+	}
+	return true
+}
+
+// auditFilterOf reads the journal's filters (from, to, user, action,
+// target, result) from a query; on a bad one it answers 400 and reports
+// false.
+func (s *Server) auditFilterOf(w http.ResponseWriter, q url.Values) (func(audit.Entry) bool, bool) {
+	from, err := parseTime(q.Get("from"), time.Time{})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "from: " + err.Error()})
+		return nil, false
+	}
+	to, err := parseTime(q.Get("to"), time.Time{})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "to: " + err.Error()})
+		return nil, false
+	}
+	user, action, target, result := q.Get("user"), q.Get("action"), q.Get("target"), q.Get("result")
+	return func(e audit.Entry) bool {
+		return !(!from.IsZero() && e.TS.Before(from)) && !(!to.IsZero() && e.TS.After(to)) &&
+			matchesUser(user, e.User) && matches(action, e.Action) &&
+			matches(target, e.Target) && matches(result, e.Result)
+	}, true
 }
 
 // matches is a filter: empty matches everything, else equal ignoring case.

@@ -226,7 +226,12 @@ func (e *EnumType) String() string {
 // Wrapped in a TypeDecl for user-defined UDTs; can also appear inline
 // inside arrays or other structs if the parser is extended later.
 type StructType struct {
-	Fields []VarDecl
+	// Base is the struct this one extends (`STRUCT EXTENDS Motor`), "" when
+	// none. A nautilus extension (CODESYS spells it the same way): lowering
+	// flattens it, base members first, so nothing past the front end sees it.
+	Base    string
+	BasePos Pos
+	Fields  []VarDecl
 }
 
 func (s *StructType) nodeType() string { return "StructType" }
@@ -399,6 +404,27 @@ type NumberLit struct {
 func (e *NumberLit) nodeType() string { return "NumberLit" }
 func (e *NumberLit) exprNode()        {}
 func (e *NumberLit) NodePos() Pos     { return e.Pos }
+
+// StructInit is an initial value given member by member — IEC 61131-3's
+// structured initialization, `t : TON := (PT := T#5S);` for a function
+// block instance (its inputs and outputs) or `p : Point := (X := 1.0)` for
+// a STRUCT. It appears only as a declaration's initial value.
+type StructInit struct {
+	Fields []FieldInit
+	Pos    Pos
+}
+
+// FieldInit is one `Name := value` of a StructInit; Value may itself be
+// a StructInit (a STRUCT member of a STRUCT).
+type FieldInit struct {
+	Name  string
+	Value Expression
+	Pos   Pos
+}
+
+func (e *StructInit) nodeType() string { return "StructInit" }
+func (e *StructInit) exprNode()        {}
+func (e *StructInit) NodePos() Pos     { return e.Pos }
 
 // StringLit is a string literal.
 type StringLit struct {

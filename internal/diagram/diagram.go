@@ -36,9 +36,10 @@ func Graph(lang, src, at string) (any, error) {
 		// declare it, typed, in VAR_EXTERNAL.
 		return struct {
 			*ld.Model
-			Tags  []lsp.ProjectTag `json:"tags,omitempty"`
-			Known []string         `json:"known,omitempty"`
-		}{model, Tags(at), ProjectNames(libs)}, nil
+			Tags        []lsp.ProjectTag `json:"tags,omitempty"`
+			Known       []string         `json:"known,omitempty"`
+			OmronTarget string           `json:"omronTarget,omitempty"`
+		}{model, Tags(at), ProjectNames(libs), lsp.OmronProject(at)}, nil
 	case "fbd":
 		model, err := fbd.GraphWithLibs(src, libraries(at))
 		if err != nil {
@@ -49,8 +50,9 @@ func Graph(lang, src, at string) (any, error) {
 		// chip's retag offer them beside the file's own variables.
 		return struct {
 			*fbd.Model
-			Tags []lsp.ProjectTag `json:"tags,omitempty"`
-		}{model, Tags(at)}, nil
+			Tags        []lsp.ProjectTag `json:"tags,omitempty"`
+			OmronTarget string           `json:"omronTarget,omitempty"`
+		}{model, Tags(at), lsp.OmronProject(at)}, nil
 	case "sfc":
 		model, err := sfc.Graph(src)
 		if err != nil {

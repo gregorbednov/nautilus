@@ -140,7 +140,7 @@ func TestMixedProgramRejectsUnqualifiedBoundariesAndCalls(t *testing.T) {
 	for _, edit := range []struct{ path, text string }{
 		{symbolProgram + ".Sections.Sec[0].ProgramData.R[3]", "LD W0.00\nIL"},
 		{symbolProgram + ".Sections.Sec[0].ProgramData.R[3]", "END"},
-		{symbolProgram + ".Sections.Sec[3].ProgramData.R[0]", "NOP"},
+		{symbolProgram + ".Sections.Sec[3].ProgramData.R[0]", "END\nNOP"},
 		{symbolProgram + ".Sections.Sec[1].ProgramData.R[0]", "ILC"},
 	} {
 		doc := callDocument(t, "cj1m.cxp")

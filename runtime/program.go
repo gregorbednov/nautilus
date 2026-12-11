@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"regexp"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,12 +63,18 @@ type Program struct {
 	view    *scanView
 	exts    []string
 	extsFor *ir.Program
+	// callsFor is the prog the view's called global instances belong to.
+	callsFor *ir.Program
 
 	// written is, by ir.NameKey, every global prog writes
 	// (GlobalUses().Written), built whenever prog is set (Swap, SwapWarm,
 	// Rollback). Atomic and outside mu: Quality reads it from the server's
 	// goroutine, and mu is held through every scan's logic.
 	written atomic.Pointer[map[string]bool]
+	// carried is what this program's own image section carries
+	// (carriedOf): written, and the global instances it calls. Set with
+	// written.
+	carried atomic.Pointer[map[string]bool]
 
 	// carry is the runtime's carried tags (imagetags.go), set by New;
 	// carryIdx their places this program writes (written ∩ carry), kept
@@ -79,10 +87,30 @@ type Program struct {
 	// taken at the end of a scan, outside of it encoded.
 	img imageCap
 
+	// swapCheck, set by New, refuses a Rollback that would break a global
+	// block instance's rules across programs (instanceSwapCheck); an edit
+	// is checked by its group (swapgroup.go). swapMu, shared by a
+	// runtime's programs, holds every check and install, so two programs
+	// changed at once cannot each add a caller the other's check did not
+	// see.
+	swapCheck func(next *ir.Program) error
+	swapMu    *sync.Mutex
+	// group, set by New, makes Swap, SwapWarm and PreviewWarm a group of
+	// one (swapgroup.go): its own install of src, cold or warm, or a
+	// preview of it.
+	group func(src string, warm, dry bool) (SwapReport, error)
+
 	// opts is the compile context every (re)compile of this program uses:
 	// the project's tags, visible without a VAR_EXTERNAL (see TagScope).
 	// An online edit compiles against the same tag table the boot did.
 	opts st.LowerOpts
+
+	// ex is the main task's expression stage (exprstage.go), nil for any
+	// other program and for one with no expr: members; its compiled stage
+	// follows this program's source through every install, under mu, and
+	// store is the tags it compiles against (set with ex by New).
+	ex    *exprSet
+	store *Tags
 }
 
 // fbdBlockRe detects a Function Block Diagram netlist in program source: an
@@ -191,14 +219,61 @@ func CompileWith(src string, opts st.LowerOpts) (*Program, error) {
 }
 
 // Check compiles src in this program's context without running or
-// swapping anything — the pre-flight a multi-program activation does
-// before touching any program.
+// swapping anything, and checks it as an edit of this program alone (in
+// a runtime, against the other programs as they run: PreviewWarm's
+// checks). An edit of several programs at once is checked together by
+// Runtime.PreviewWarmGroup.
 func (p *Program) Check(src string) error {
+	if p.group != nil {
+		if _, err := p.group(src, true, true); err != nil && !errors.Is(err, ErrSwitching) {
+			return err
+		}
+		return nil
+	}
 	p.mu.Lock()
 	opts := p.opts
 	p.mu.Unlock()
-	_, err := lowerSource(src, opts)
+	prog, err := lowerSource(src, opts)
+	if err != nil {
+		return err
+	}
+	if err := p.checkSwap(prog); err != nil {
+		return err
+	}
+	_, err = p.compileExprs(src, opts)
 	return err
+}
+
+// lockSwaps takes the runtime's swap lock, when New set one, and returns
+// its release.
+func (p *Program) lockSwaps() func() {
+	if p.swapMu == nil {
+		return func() {}
+	}
+	p.swapMu.Lock()
+	return p.swapMu.Unlock
+}
+
+// checkSwap is swapCheck when New set one.
+func (p *Program) checkSwap(next *ir.Program) error {
+	if p.swapCheck == nil {
+		return nil
+	}
+	return p.swapCheck(next)
+}
+
+// compileExprs is the expression stage for src, nil when this program has
+// none. An install whose stage does not compile is refused whole (§6): the
+// error names the member and says what to fix.
+func (p *Program) compileExprs(src string, opts st.LowerOpts) (*exprStage, error) {
+	if p.ex == nil {
+		return nil, nil
+	}
+	s, err := p.ex.compile(src, opts, p.store)
+	if err != nil {
+		return nil, fmt.Errorf("%w; the expressions compile with the main program's FUNCTIONs and TYPEs, so an install that changes one must keep them compiling: fix the function or the expr:, then install again", err)
+	}
+	return s, nil
 }
 
 // switchingLocked is ErrSwitching while its runtime switches over (an
@@ -211,29 +286,98 @@ func (p *Program) switchingLocked() error {
 }
 
 // Swap replaces the running program with newly-compiled source, resetting the
-// retained frame. On a compile error the old program keeps running.
+// retained frame. On a compile error the old program keeps running. In a
+// runtime it is a group of one (Runtime.SwapWarmGroup): the global block
+// instance rules are checked against the other programs as they run.
 func (p *Program) Swap(src string) error {
-	prog, err := lowerSource(src, p.opts)
+	if p.group != nil {
+		_, err := p.group(src, false, false)
+		return err
+	}
+	unlock := p.lockSwaps()
+	defer unlock()
+	e, err := p.compileEdit(src)
 	if err == nil {
-		written := writtenOf(prog)
+		err = p.checkSwap(e.prog)
+	}
+	if err == nil {
 		p.mu.Lock()
-		if err := p.switchingLocked(); err != nil {
-			p.mu.Unlock()
+		defer p.mu.Unlock()
+		if err = p.switchingLocked(); err != nil {
 			return err
 		}
-		p.prog, p.frame = prog, ir.NewFrame(prog)
-		p.written.Store(written)
-		p.carryIdx = p.carry.idxOf(*written)
-		p.source, p.compiledAt, p.scans, p.lastErr = src, time.Now(), 0, ""
-		p.ran = false
-		p.tookOver, p.tookOverHot = false, false
-		p.mu.Unlock()
+		p.installLocked(e, false)
 		return nil
 	}
+	p.noteErr(err)
+	return err
+}
+
+// edit is a source compiled for one program, ready to install: its
+// program and its expression stage.
+type edit struct {
+	src     string
+	prog    *ir.Program
+	stage   *exprStage
+	written *map[string]bool // writtenOf(prog), made outside the lock
+}
+
+// compileEdit compiles src in this program's context, outside its lock.
+func (p *Program) compileEdit(src string) (edit, error) {
+	p.mu.Lock()
+	opts := p.opts
+	p.mu.Unlock()
+	prog, err := lowerSource(src, opts)
+	if err != nil {
+		return edit{}, err
+	}
+	stage, err := p.compileExprs(src, opts)
+	if err != nil {
+		return edit{}, err
+	}
+	return edit{src: src, prog: prog, stage: stage, written: writtenOf(prog)}, nil
+}
+
+// installLocked puts a compiled edit in: warm, the frame migrates by name
+// and type and the old program is kept for one Rollback (SwapWarm); cold,
+// the frame starts afresh (Swap). It returns the variables that could not
+// carry over. The caller holds p.mu and checked switchingLocked.
+func (p *Program) installLocked(e edit, warm bool) []string {
+	var resets []string
+	if warm {
+		var frame *ir.Frame
+		frame, resets = ir.MigrateFrame(e.prog, p.prog, p.frame)
+		p.prevSource, p.prevProg, p.prevFrame = p.source, p.prog, p.frame
+		p.prog, p.frame = e.prog, frame
+		if p.ex != nil {
+			p.ex.prev, p.ex.stage = p.ex.stage, e.stage
+		}
+	} else {
+		p.prog, p.frame = e.prog, ir.NewFrame(e.prog)
+		if p.ex != nil {
+			// prev stays: it is the stage of prevProg, which a Swap keeps.
+			p.ex.stage = e.stage
+		}
+		p.ran = false
+	}
+	p.setWrittenLocked(e.written)
+	p.source, p.compiledAt, p.scans, p.lastErr = e.src, time.Now(), 0, ""
+	p.tookOver, p.tookOverHot = false, false // an edit's first scan is not a takeover's
+	return resets
+}
+
+// resetsLocked is what installLocked(e, true) would report, installing
+// nothing: a preview's. The caller holds p.mu.
+func (p *Program) resetsLocked(e edit) []string {
+	_, resets := ir.MigrateFrame(e.prog, p.prog, p.frame)
+	return resets
+}
+
+// noteErr records a failed edit as the program's last error.
+func (p *Program) noteErr(err error) {
 	p.mu.Lock()
 	p.lastErr = err.Error()
 	p.mu.Unlock()
-	return err
 }
 
 // POUOf extracts the `PROGRAM <Name>` POU name from IEC source, "" if none
@@ -259,6 +403,7 @@ func (p *Program) Run(tags *Tags) error {
 	defer p.mu.Unlock()
 	if p.view == nil || p.view.store != tags {
 		p.view = newScanView(tags)
+		p.callsFor = nil
 	}
 	if p.extsFor != p.prog {
 		p.exts = p.exts[:0]
@@ -266,6 +411,10 @@ func (p *Program) Run(tags *Tags) error {
 			p.exts = append(p.exts, name)
 		}
 		p.extsFor = p.prog
+	}
+	if p.callsFor != p.prog {
+		p.view.setCalls(sortedCalls(p.prog), instanceDefs(p.prog))
+		p.callsFor = p.prog
 	}
 	p.view.snapshot(p.exts)
 	p.view.firstScan = !p.ran
@@ -294,41 +443,94 @@ type SwapReport struct {
 	// names, or changed types. They restarted at their declared initial
 	// values.
 	Resets []string `json:"resets,omitempty"`
+	// InstanceResets are the global block instances (state tags holding
+	// a block) the edit restarts at their declarations: the edit changed
+	// the layout of their block, so their state could not carry over.
+	InstanceResets []string `json:"instanceResets,omitempty"`
 }
 
 // SwapWarm replaces the running program like Swap, but migrates retained
 // state by name and type — the online-edit transfer: a PID integral, timer,
 // or counter survives the edit. The outgoing program and frame are kept for
-// one Rollback. On a compile error the running program is untouched.
+// one Rollback. On a compile error the running program is untouched. In a
+// runtime it is a group of one (Runtime.SwapWarmGroup): an edit that
+// changes the layout of a block a global instance holds goes through only
+// when no other program binds that instance, and the report names the
+// instance in InstanceResets.
 func (p *Program) SwapWarm(src string) (SwapReport, error) {
-	prog, err := lowerSource(src, p.opts)
+	if p.group != nil {
+		return p.group(src, true, false)
+	}
+	unlock := p.lockSwaps()
+	defer unlock()
+	e, err := p.compileEdit(src)
 	if err == nil {
-		written := writtenOf(prog)
-		p.mu.Lock()
-		if err := p.switchingLocked(); err != nil {
-			p.mu.Unlock()
-			return SwapReport{}, err
-		}
-		frame, resets := ir.MigrateFrame(prog, p.prog, p.frame)
-		p.prevSource, p.prevProg, p.prevFrame = p.source, p.prog, p.frame
-		p.prog, p.frame = prog, frame
-		p.written.Store(written)
-		p.carryIdx = p.carry.idxOf(*written)
-		p.source, p.compiledAt, p.scans, p.lastErr = src, time.Now(), 0, ""
-		p.tookOver, p.tookOverHot = false, false // an online edit's first scan is not a takeover's
-		p.mu.Unlock()
-		return SwapReport{Hash: sourceHash(src), Resets: resets}, nil
+		err = p.checkSwap(e.prog)
+	}
+	if err != nil {
+		p.noteErr(err)
+		return SwapReport{}, err
 	}
 	p.mu.Lock()
-	p.lastErr = err.Error()
-	p.mu.Unlock()
-	return SwapReport{}, err
+	defer p.mu.Unlock()
+	if err := p.switchingLocked(); err != nil {
+		return SwapReport{}, err
+	}
+	resets := p.installLocked(e, true)
+	return SwapReport{Hash: sourceHash(src), Resets: resets}, nil
+}
+
+// PreviewWarm is what SwapWarm(src) would do, done to nothing: the same
+// compile and checks, the same refusals, and the report SwapWarm would
+// return (its Resets and InstanceResets), so a client can show them
+// before the edit is made.
+func (p *Program) PreviewWarm(src string) (SwapReport, error) {
+	if p.group != nil {
+		return p.group(src, true, true)
+	}
+	unlock := p.lockSwaps()
+	defer unlock()
+	e, err := p.compileEdit(src)
+	if err == nil {
+		err = p.checkSwap(e.prog)
+	}
+	if err != nil {
+		return SwapReport{}, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.switchingLocked(); err != nil {
+		return SwapReport{}, err
+	}
+	return SwapReport{Hash: sourceHash(src), Resets: p.resetsLocked(e)}, nil
 }
 
 // Rollback restores the program and frame exactly as they were before the
 // last SwapWarm — a one-step, stateful undo. It errors when there is
 // nothing to roll back to.
 func (p *Program) Rollback() (SwapReport, error) {
+	unlock := p.lockSwaps()
+	defer unlock()
+	p.mu.Lock()
+	prev := p.prevProg
+	var prevStage *exprStage
+	if p.ex != nil {
+		prevStage = p.ex.prev
+	}
+	p.mu.Unlock()
+	if prev != nil {
+		// The program it goes back to must still keep the global instance
+		// rules with the others as they are now, and so must its expr:
+		// members, compiled with its blocks.
+		if err := p.checkSwap(prev); err != nil {
+			return SwapReport{}, err
+		}
+		if prevStage != nil && len(prevStage.units) > 0 && !mutRuntime("group_expr_binding_unchecked") {
+			if err := p.checkSwap(prevStage.units[0]); err != nil {
+				return SwapReport{}, err
+			}
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.switchingLocked(); err != nil {
@@ -337,9 +539,13 @@ func (p *Program) Rollback() (SwapReport, error) {
 	if p.prevProg == nil {
 		return SwapReport{}, errors.New("runtime: nothing to roll back")
 	}
+	if p.ex != nil {
+		// The stage compiled with the program it goes back to: SwapWarm
+		// keeps it beside prevProg, and only Rollback clears both.
+		p.ex.stage, p.ex.prev = p.ex.prev, nil
+	}
 	p.source, p.prog, p.frame = p.prevSource, p.prevProg, p.prevFrame
-	p.written.Store(writtenOf(p.prog))
-	p.carryIdx = p.carry.idxOf(p.writtenKeys())
+	p.setWrittenLocked(writtenOf(p.prog))
 	p.prevSource, p.prevProg, p.prevFrame = "", nil, nil
 	p.compiledAt, p.scans, p.lastErr = time.Now(), 0, ""
 	p.tookOver, p.tookOverHot = false, false
@@ -443,6 +649,42 @@ func (p *Program) Globals() map[string]*ir.Type {
 	return p.prog.GlobalsDeep()
 }
 
+// InstanceCalls lists the global block instances this program calls, by
+// the name it calls them, sorted. One program calls each (checkBindings);
+// the scan steps a private working copy of each (globalinst.go).
+func (p *Program) InstanceCalls() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.prog == nil {
+		return nil
+	}
+	return sortedCalls(p.prog)
+}
+
+// instanceDefs is the block each global instance the program calls is
+// compiled as, by the name it calls it.
+func instanceDefs(prog *ir.Program) map[string]*ir.FBDef {
+	out := map[string]*ir.FBDef{}
+	if len(prog.GlobalInstanceCalls) == 0 {
+		return out
+	}
+	for name, t := range prog.Globals {
+		if prog.GlobalInstanceCalls[name] && t != nil && t.Kind == ir.TypeFB {
+			out[name] = t.FB
+		}
+	}
+	return out
+}
+
+func sortedCalls(prog *ir.Program) []string {
+	out := make([]string, 0, len(prog.GlobalInstanceCalls))
+	for n := range prog.GlobalInstanceCalls {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // BindingConflicts reports each tag two of this program's POUs declare
 // with different shapes — see ir.Program.BindingConflicts.
 func (p *Program) BindingConflicts() []ir.BindingConflict {
@@ -491,6 +733,50 @@ func (p *Program) writtenKeys() map[string]bool {
 		return *w
 	}
 	return nil
+}
+
+// setWrittenLocked sets the written and carried sets of the program now
+// in p.prog, and its carried places. Under mu.
+func (p *Program) setWrittenLocked(written *map[string]bool) {
+	p.written.Store(written)
+	p.carried.Store(carriedOf(p.prog, *written))
+	p.carryIdx = p.carry.idxOf(p.carriedKeys())
+}
+
+// carriedKeys is carried (see there); nil before New sets it.
+func (p *Program) carriedKeys() map[string]bool {
+	if c := p.carried.Load(); c != nil {
+		return *c
+	}
+	return nil
+}
+
+// carriedOf is what prog's own image section carries: every global it
+// writes, and every global block instance it calls (a call is no write of
+// the tag in the program, but it changes the instance), but not an
+// instance it only writes an input of. An instance goes with the frame of
+// the program that steps it, its edge memory and timer of one instant
+// with that frame: a non-caller that copied later would carry it as of a
+// scan of the caller after the caller's own copy (Fable on #1661 PR2).
+// One that no program calls goes with the store's tags (restIdx).
+func carriedOf(prog *ir.Program, written map[string]bool) *map[string]bool {
+	c := make(map[string]bool, len(written)+len(prog.GlobalInstanceCalls))
+	for k := range written {
+		c[k] = true
+	}
+	if !mutRuntime("image_instance_any_writer") {
+		for name, t := range prog.Globals {
+			if t != nil && t.Kind == ir.TypeFB {
+				delete(c, ir.NameKey(name))
+			}
+		}
+	}
+	if !mutRuntime("image_instance_call_not_carried") {
+		for name := range prog.GlobalInstanceCalls {
+			c[ir.NameKey(name)] = true
+		}
+	}
+	return &c
 }
 
 // writtenOf builds the written set for prog: an IR walk, paid once per

@@ -14,6 +14,7 @@
 	import { isToggleKey, ldElementTag, tagContext } from './liveTag';
 	import { annotate, argIdents, functionLabel, omronValue, offerType, useTypes, type Ann, type LdElement, type LdFbType, type LdModel, type LdRung, type RungStatus } from './ladder';
 	import LdBlockPicker from './LdBlockPicker.svelte';
+	import { instructionTypes, nativeArgumentNames, splitArgs, cj1BlockTypes } from './ladder';
 	import OmronFBPicker from './OmronFBPicker.svelte';
 	import type { OmronFBCall } from './ladder';
 	import { FB_TYPES } from './suggest';
@@ -74,6 +75,8 @@
 	} = $props();
 
 	const isCxt = $derived(!!model.omron);
+	const hasTerminalRung = $derived(model.rungs.some(r => r.terminal));
+	let showTerminalRung = $state(false);
 	const editableRungs = $derived(new Set(model.rungs.filter(r => !isCxt || model.cxt?.[r.line]?.editable).map(r => r.name)));
 	const canEditRung = (rung: string) => editable && editableRungs.has(rung);
 
@@ -103,7 +106,7 @@
 	$effect(() => () => onFbTypes?.([]));
 
 	const writableTag = (r: { scope?: unknown; pou?: string }, el: { kind: string; ref?: string }) =>
-		ldElementTag(r, el, (pou, name) => (live.fbExternals[pou.toLowerCase()] ?? []).includes(name.toLowerCase()));
+		live.readOnly ? undefined : ldElementTag(r, el, (pou, name) => (live.fbExternals[pou.toLowerCase()] ?? []).includes(name.toLowerCase()));
 
 	/** The controller address an operand names (liveAddress): inside a
 	 * FUNCTION_BLOCK body, a member of the monitored instance; undefined
@@ -147,7 +150,7 @@
 	}
 	const rungs = $derived.by(() => {
 		const on = sampleValue ? samplePower : showLive && live.enabled && live.fresh;
-		const annotated = (model.rungs ?? []).map((r) => {
+		const annotated = model.rungs.filter(r => showTerminalRung || !r.terminal).map((r) => {
 			const resolve = (label: string) => on
 				? (sampleValue ? sampleValue(label, r.scope) : lv(r, label)) : undefined;
 			const all = annotate([...r.elements, ...r.coils], on ? true : undefined, resolve);
@@ -282,7 +285,7 @@
 	// Where the next block lands (the palette click's or drop's target)
 	// while the picker is open.
 	let picking = $state<{ rung: string; series: number[]; index: number } | null>(null);
-	let omronPicking = $state.raw<{ model: LdModel; rung?: string; cxtLine?: number } | null>(null);
+	let omronPicking = $state.raw<{ model: LdModel; rung?: string; cxtLine?: number; definition?: string; bindFB?: boolean } | null>(null);
 	$effect(() => { if (omronPicking && omronPicking.model !== model) omronPicking = null; });
 	function toggleOmronFBPicker() {
 		if (omronPicking) {
@@ -292,6 +295,20 @@
 		const target = model.rungs.find(rung => rung.name === selected?.rung && model.cxt?.[rung.line]) ??
 			model.rungs.findLast(rung => !!model.cxt?.[rung.line]);
 		omronPicking = { model, rung: target?.name, cxtLine: target?.line };
+	}
+
+
+	function insertCxtBlock(v: { type: string; args: string; entry?: LdFbType }) {
+		const target = omronPicking;
+		if (!target || target.model !== model) return;
+		if (v.entry?.cxtFB) {
+			omronPicking = { ...target, bindFB: true, definition: v.type };
+			return;
+		}
+		omronPicking = null;
+		post({ type: 'insertCxtInstruction', rung: target.rung, cxtLine: target.cxtLine,
+			mnemonics: target.cxtLine === undefined ? undefined : model.cxt?.[target.cxtLine]?.mnemonics,
+			mnemonic: v.type, operands: splitArgs(v.args) });
 	}
 
 	function commitOmronFB(fb: OmronFBCall, rebind: boolean) {
@@ -312,17 +329,35 @@
 		CTD: { args: 'PV := 10', prefix: 'c' },
 		CTUD: { args: 'PV := 10', prefix: 'c' }
 	};
-	const fbTypes = $derived<LdFbType[]>(
+	const iecFBTypes = $derived<LdFbType[]>(
 		model.fbTypes?.length
 			? model.fbTypes
 			: FB_TYPES.map((t) => ({ name: t.name, detail: t.detail, ...(STD_DEFAULTS[t.name] ?? { prefix: t.name.slice(0, 2).toLowerCase() }) }))
 	);
+	const nativeTypes = $derived(instructionTypes(model.omronInstructions));
+	const fbTypes = $derived([...(model.omronTarget ? cj1BlockTypes(iecFBTypes) : iecFBTypes), ...nativeTypes]);
+	const nativeByCall = $derived(new Map((model.omronInstructions ?? []).map(form => [form.call, form])));
+	function nativeLines(el: LdElement) {
+		const form = nativeByCall.get(el.fn);
+		const names = form ? nativeArgumentNames(form, 'ld') : [];
+		const args = splitArgs(el.args ?? '');
+		const outputs = form?.outputs?.map(label => {
+			const slot = args[form.context === 'counter' ? 1 : 0];
+			return slot && /^\d+$/.test(slot) ? label.replace(/^([TC])n /, (_, area) => area + slot + ' ') : label;
+		});
+		return [form?.mnemonic ?? el.fn?.replace(/^CJ1_/, '') ?? '',
+			...args.map((arg, i) => names[i] ? names[i] + ': ' + arg : arg), ...(outputs ?? [])];
+	}
 	let wrapEl = $state<HTMLElement | null>(null);
-	function insertBlock(v: { type: string; inst: string; args: string }) {
+	function insertBlock(v: { type: string; inst: string; args: string; entry?: LdFbType }) {
 		const at = picking;
 		picking = null;
 		if (!at) return;
-		post({ type: 'insert', rung: at.rung, kind: 'fb', inst: v.inst, fbType: v.type, args: v.args, path: at.series, index: at.index });
+		if (v.entry?.native) {
+			post({ type: 'insertCJ1', rung: at.rung, mnemonic: v.type, args: v.args, path: at.series, index: at.index });
+		} else {
+			post({ type: 'insert', rung: at.rung, kind: 'fb', inst: v.inst, fbType: v.type, args: v.args, path: at.series, index: at.index });
+		}
 		// Keyboard focus back to the diagram, so Del / Ctrl+C land there.
 		wrapEl?.focus({ preventScroll: true });
 	}
@@ -540,7 +575,7 @@
 				const target = model.rungs.find(rung => rung.name === a.rung && model.cxt?.[rung.line]?.fb);
 				if (target) {
 					ev.stopPropagation();
-					omronPicking = { model, rung: target.name, cxtLine: target.line };
+					omronPicking = { model, rung: target.name, cxtLine: target.line, bindFB: true };
 				}
 				return;
 			}
@@ -567,6 +602,10 @@
 					},
 					{ suggest: 'functions' }
 				);
+			} else if (ann.el.kind === 'native') {
+				const form = nativeByCall.get(ann.el.fn);
+				if (form) requestInput(ann.el.args ?? '', at, (v) =>
+					post({ type: 'setCJ1Args', ...addr, mnemonic: form.mnemonic, args: v }), { suggest: 'tags' });
 			} else if (ann.el.kind === 'assign') {
 				requestInput(ann.el.text ?? '', { ...at, w: Math.max(rect.width, 160) }, (v) => post({ type: 'setArgs', ...addr, args: v }), { suggest: 'tags' });
 			} else if (ann.el.kind === 'fb') {
@@ -621,7 +660,15 @@
 			if (canSelectRung(target)) ev.stopPropagation();
 		};
 		const onDbl = (ev: Event) => {
-			if (isCxt || !canEditRung(target.name) || !requestInput) return;
+			if (isCxt) {
+				const mnemonics = model.cxt?.[target.line]?.mnemonics;
+				if (editable && mnemonics) {
+					ev.stopPropagation();
+					post({ type: 'editCxtMnemonics', rung: target.name, cxtLine: target.line, mnemonics });
+				}
+				return;
+			}
+			if (!canEditRung(target.name) || !requestInput) return;
 			ev.stopPropagation();
 			const rect = (el as SVGTextElement).getBoundingClientRect();
 			requestInput(target.name, { x: rect.left, y: rect.top, w: 120 }, (v) => post({ type: 'renameRung', rung: target.name, name: v }));
@@ -984,7 +1031,7 @@
 			acted = true;
 		} else if (!ctrl && (ev.key === 'o' || ev.key === 'O')) {
 			acted = doOr();
-		} else if (isToggleKey(ev) && lastSelTag && onToggleBit) {
+		} else if (!live.readOnly && isToggleKey(ev) && lastSelTag && onToggleBit) {
 			// Toggle Bit on the selection (Ctrl+T in the workbench too).
 			onToggleBit(lastSelTag);
 			acted = true;
@@ -1122,6 +1169,13 @@
 			{#if n.ann.el.ref && sampleValue}
 				<text x={n.w / 2} y={n.h + 13} text-anchor="middle" class="liveval">{valText(r, n.ann.el.ref + '.PV')}</text>
 			{/if}
+		{:else if n.kind === 'native'}
+			<title>{nativeLines(n.ann.el).join(' · ')}</title>
+			<rect x="0" y="0" width={n.w} height={n.h} rx="3" class="box fbbox" />
+			{@const lines = nativeLines(n.ann.el)}
+			{#each lines as line, li (li)}
+				<text x={n.w / 2} y={n.h / 2 + assignLineDy(li, lines.length)} text-anchor="middle" class={li === 0 ? 'fbtype' : 'fntext'}>{line}</text>
+			{/each}
 		{:else if n.kind === 'assign'}
 			<title>{'{ ' + (n.ann.el.text ?? '') + ' }'}{diffNote(n.ann.el)}{editable ? ' — dblclick: edit the assignment(s) · Del · drag to move' : ''}</title>
 			<rect x="0" y="0" width={n.w} height={n.h} rx="4" class="box" />
@@ -1213,8 +1267,9 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events a11y_no_noninteractive_tabindex -->
 <div class="wrap" bind:this={wrapEl} class:dragging={drag?.started} tabindex={editable ? 0 : undefined} use:keyInteract use:measureView>
-	{#if editable}
+	{#if editable || hasTerminalRung}
 		<div class="palette" onclick={(e) => e.stopPropagation()}>
+			{#if editable}
 			{#each PALETTE.filter(item => !isCxt || item.cxt) as item (item.label)}
 				<button
 					data-kind="chip"
@@ -1253,17 +1308,22 @@
 					onclick={() => (declaring = !declaring)}
 				>⚠ declare {undeclared.length === 1 ? undeclared[0].name : undeclared.length + ' names'}…</button>
 			{/if}
-			{#if omronPicking}
+			{#if omronPicking?.bindFB}
 				<OmronFBPicker
 					inventory={model.omronFBs}
+					definitionName={omronPicking.definition}
 					rung={omronPicking.rung}
-					call={omronPicking.cxtLine === undefined ? undefined : model.cxt?.[omronPicking.cxtLine]?.fb}
+					call={omronPicking.definition || omronPicking.cxtLine === undefined ? undefined : model.cxt?.[omronPicking.cxtLine]?.fb}
 					onCommit={commitOmronFB}
 					onClose={() => (omronPicking = null)}
 				/>
+			{:else if omronPicking}
+				<LdBlockPicker types={[...nativeTypes, ...(model.omronFBs?.definitions ?? []).map(def => ({
+					name: def.name, prefix: '', user: true, cxtFB: true
+				}))]} {freeInst} mode="cxt" operandTags={model.omron?.rows.map(row => ({ name: row.address, type: row.type }))} onInsert={insertCxtBlock} onClose={() => (omronPicking = null)} />
 			{/if}
 			{#if picking}
-				<LdBlockPicker types={fbTypes} {freeInst} onInsert={insertBlock} onClose={() => (picking = null)} />
+				<LdBlockPicker types={fbTypes} strict={!!model.omronTarget} {freeInst} operandTags={[...(model.vars ?? []), ...(model.tags ?? [])]} onInsert={insertBlock} onClose={() => (picking = null)} />
 			{/if}
 			{#if declaring && undeclared.length}
 				<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1304,6 +1364,15 @@
 					{/each}
 				</div>
 			{/if}
+			{/if}
+			{#if hasTerminalRung}
+				<button type="button" aria-label="Show terminal END rung" aria-pressed={showTerminalRung}
+					title={showTerminalRung ? 'Hide terminal END rung' : 'Show terminal END rung'}
+					onclick={() => {
+						showTerminalRung = !showTerminalRung;
+						if (!showTerminalRung && model.rungs.some(r => r.terminal && r.name === selected?.rung)) selected = null;
+					}}>END</button>
+			{/if}
 		</div>
 	{/if}
 	<div
@@ -1316,8 +1385,8 @@
 		{#each blocks as b (b.t === 'rung' ? 'r:' + b.x.r.name : b.t === 'pou' ? 'p:' + b.name : 'n:' + b.idx)}
 			{#if b.t === 'pou'}
 				<div class="pouhead" title="a FUNCTION_BLOCK written in ladder — callable from any language">
-					<span class="poukw">FUNCTION_BLOCK</span> <span class="pouname">{b.name}</span>
-					{#if b.pins}<span class="poupins">{b.pins}</span>{/if}
+					<!-- The monitor chip leads the heading: after the pin list it sat
+					     off-screen on a block with a few dozen parameters. -->
 					{#if showLive && live.enabled}
 						{@const mon = fbMonitor(b.name)}
 						<button
@@ -1332,6 +1401,8 @@
 							}}>{fbMonitorTitle(mon.inst, mon.candidates)}</button
 						>
 					{/if}
+					<span class="poukw">FUNCTION_BLOCK</span> <span class="pouname">{b.name}</span>
+					{#if b.pins}<span class="poupins">{b.pins}</span>{/if}
 				</div>
 			{:else if b.t === 'note'}
 				<div
@@ -1380,7 +1451,7 @@
 						class:editable={canSelectRung(r)}
 						class:selected={selected?.whole === true && selected.rung === r.name}
 						use:rungNameInteract={r}
-					>{#if canSelectRung(r)}<title>rung {r.name} — click: select the rung (Del deletes it){isCxt ? '' : ' · dblclick: rename'}</title>{/if}{r.name}</tspan>
+					>{#if canSelectRung(r)}<title>rung {r.name} — click: select the rung (Del deletes it){isCxt ? (model.cxt?.[r.line]?.mnemonics ? ' · dblclick: edit mnemonics' : '') : ' · dblclick: rename'}</title>{/if}{r.name}</tspan>
 					{#if r.comment}
 						<tspan
 							dx="8"
@@ -1746,7 +1817,7 @@
 		opacity: 0.7;
 	}
 	.poumon {
-		margin-left: auto;
+		margin-right: calc(6px * var(--z));
 		font: inherit;
 		font-size: 11px;
 		color: var(--vscode-charts-green);

@@ -284,6 +284,11 @@ func auditRows() []auditRow {
 		ckHdr["Cookie"], ckHdr["Origin"] = c.Name+"="+c.Value, "http://localhost"
 		return srv
 	}
+	// the live role change rows (#1568): NAUTILUS_TOKEN, an administrator
+	liveHdr := map[string]string{"Authorization": "Bearer " + liveAdmin}
+	liveSrv := func(t *testing.T) *Server {
+		return liveServer(t, t.TempDir(), liveSettings(), map[string]string{}, Options{})
+	}
 	// the camera snapshot purge rows: akhan (an engineer: config) signs in
 	camHdr := map[string]string{}
 	camSrv := func(t *testing.T) *Server {
@@ -363,6 +368,25 @@ func auditRows() []auditRow {
 		{name: "camera ptz stop with no credential", pattern: "POST /api/cameras/{id}/ptz/stop", server: ptzSrv, person: true,
 			method: "POST", path: "/api/cameras/dome/ptz/stop",
 			action: "camera.ptz-stop", target: "", user: "anonymous", source: "api", result: "refused"},
+		{name: "live grant", pattern: "POST /api/auth/grant", server: liveSrv, person: true, header: liveHdr,
+			method: "POST", path: "/api/auth/grant", body: `{"name":"ghost","role":"viewer"}`,
+			action: "auth.grant", target: "user:ghost", user: "token", source: "api", result: "ok"},
+		{name: "live grant with no credential", pattern: "POST /api/auth/grant", server: liveSrv, person: true,
+			method: "POST", path: "/api/auth/grant", body: `{"name":"ghost","role":"viewer"}`,
+			action: "auth.grant", target: "", user: "anonymous", source: "api", result: "refused"},
+		{name: "live revoke", pattern: "POST /api/auth/revoke", server: liveSrv, person: true, header: liveHdr,
+			method: "POST", path: "/api/auth/revoke", body: `{"name":"jsmith","role":"operator"}`,
+			action: "auth.revoke", target: "user:jsmith", user: "token", source: "api", result: "ok"},
+		{name: "live revoke with no credential", pattern: "POST /api/auth/revoke", server: liveSrv, person: true,
+			method: "POST", path: "/api/auth/revoke", body: `{"name":"jsmith","role":"operator"}`,
+			action: "auth.revoke", target: "", user: "anonymous", source: "api", result: "refused"},
+		{name: "live reset", pattern: "POST /api/auth/reset", server: liveSrv, person: true, header: liveHdr,
+			prep:   func(t *testing.T, s *Server) { callGrant(t, s, "revoke", `{"name":"akhan","role":"engineer"}`) },
+			method: "POST", path: "/api/auth/reset", body: `{"name":"akhan"}`,
+			action: "auth.reset", target: "user:akhan", user: "token", source: "api", result: "ok"},
+		{name: "live reset with no credential", pattern: "POST /api/auth/reset", server: liveSrv, person: true,
+			method: "POST", path: "/api/auth/reset", body: `{"name":"akhan"}`,
+			action: "auth.reset", target: "", user: "anonymous", source: "api", result: "refused"},
 		{name: "camera snapshot purge", pattern: "POST /api/camera-snapshots/purge", server: camSrv, person: true, header: camHdr,
 			method: "POST", path: "/api/camera-snapshots/purge", body: `{"all":true}`,
 			action: "camera.snapshot-purge", target: "camera-snapshots", user: "user:akhan", source: "hmi", result: "ok"},
@@ -933,6 +957,13 @@ func auditRows() []auditRow {
 		{name: "io commit what was not applied", pattern: "POST /api/config/commit", server: ioCommitSrv, prep: ioStaged(true),
 			method: "POST", path: "/api/config/commit", body: `{"id":"1"}`,
 			action: "config.commit", target: "1", user: "anonymous", source: "api", result: "refused"},
+		{name: "io save a candidate for the next restart", pattern: "POST /api/config/save", server: ioSaveSrv, prep: ioStaged(true),
+			method: "POST", path: "/api/config/save", body: `{"id":"1"}`,
+			action: "config.save", target: "1", user: "anonymous", source: "api", result: "ok",
+			after: map[string]any{"commit": "c0ffee", "branch": "main", "files": "nautilus.yaml", "pendingRestart": true}},
+		{name: "io save what a restart would not fix", pattern: "POST /api/config/save", server: ioCommitSrv, prep: ioStaged(true),
+			method: "POST", path: "/api/config/save", body: `{"id":"1"}`,
+			action: "config.save", target: "1", user: "anonymous", source: "api", result: "refused"},
 		{name: "parameter import", pattern: "POST /api/parameters/import", server: paramImportSrv,
 			method: "POST", path: "/api/parameters/import", body: `{"version":1,"parameters":{"SP":70}}`,
 			also: "write", action: "param.import", target: "1 parameters", user: "anonymous", source: "api", result: "ok",
@@ -1010,6 +1041,17 @@ func ioCommitSrv(t *testing.T) *Server {
 	f := &fakeIO{valid: true, drivers: []string{"modbus"}, commit: func(IOCommit) (IOCommitted, error) {
 		return IOCommitted{Commit: "c0ffee", Branch: "main", Files: []string{"modbus.yaml"}}, nil
 	}}
+	return New(newTestRuntime(t), ioOptions(f, true))
+}
+
+// ioSaveSrv is a controller whose staged candidate is invalid only because it
+// needs a restart, and that can commit: a save for restart goes through.
+func ioSaveSrv(t *testing.T) *Server {
+	f := &fakeIO{valid: false, drivers: []string{"modbus"},
+		restart: func(any) (bool, map[string]string) { return true, map[string]string{"nautilus.yaml": "x"} },
+		save: func(IOSave) (IOCommitted, error) {
+			return IOCommitted{Commit: "c0ffee", Branch: "main", Files: []string{"nautilus.yaml"}}, nil
+		}}
 	return New(newTestRuntime(t), ioOptions(f, true))
 }
 
@@ -1933,7 +1975,7 @@ func TestEveryActionIsClassed(t *testing.T) {
 	}
 	n := 0
 	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
+		if strings.HasSuffix(name, "_test.go") || name == "audit_export.go" { // the exported wrappers take the action as a parameter; the facades' literals are checked in TestFacadeActionsAreClassed
 			continue
 		}
 		f, err := parser.ParseFile(fset, name, nil, 0)
@@ -2133,5 +2175,67 @@ func TestRecordSystem(t *testing.T) {
 	if len(es) != 1 || es[0].User != "system" || es[0].Source != audit.SourceSystem ||
 		es[0].Action != "alarm.channel-insecure" || es[0].Target != "email" || es[0].Result != audit.ResultOK {
 		t.Fatalf("ring = %+v", es)
+	}
+}
+
+// The actions the facades journal through Audited are classed and mapped
+// to a permission (their literals live outside this package).
+func TestFacadeActionsAreClassed(t *testing.T) {
+	for _, a := range []string{"logix.deploy", "program.edit", "program.rollback", "program.activate"} {
+		if _, ok := actionClass[a]; !ok {
+			t.Errorf("%s is not classed", a)
+		}
+		if _, ok := actionPerm[a]; !ok {
+			t.Errorf("%s has no permission", a)
+		}
+	}
+	if !journalStrict("logix.deploy") {
+		t.Error("a download through the facade must be refused while the journal is down")
+	}
+}
+
+// A dry run changes nothing, so the journal records none (naut-lead,
+// #1661 PR3): of an online edit or an activation, answered with what it
+// would do or with its refusal. A journal that cannot be written refuses
+// an edit, never a dry run.
+func TestDryRunsAreNotJournalled(t *testing.T) {
+	cases := []struct {
+		name, method, path, body string
+		code                     int
+	}{
+		{"edit", "PUT", "/api/program", `{"source":` + jsonString(editedProgram) + `,"dryRun":true}`, http.StatusOK},
+		{"edit refused", "PUT", "/api/program", `{"source":"PROGRAM Test\nOut := ;\nEND_PROGRAM","dryRun":true}`, http.StatusUnprocessableEntity},
+		{"activation", "POST", "/api/program/activate", `{"sha":"bbbb111122223333bbbb111122223333bbbb1111","dryRun":true}`, http.StatusOK},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := auditServer(t, Options{})
+			hash := srv.rt.Program().Hash()
+			before := len(srv.audit.ring.Recent())
+			rec := call(t, srv, c.method, c.path, c.body)
+			if rec.Code != c.code {
+				t.Fatalf("%s %s = %d %s, want %d", c.method, c.path, rec.Code, rec.Body, c.code)
+			}
+			if n := len(srv.audit.ring.Recent()) - before; n != 0 {
+				t.Errorf("a dry run left %d entries: %+v", n, srv.audit.ring.Recent())
+			}
+			if srv.rt.Program().Hash() != hash {
+				t.Error("a dry run changed the program")
+			}
+		})
+	}
+
+	captureLog(t)
+	j := &flaky{down: true}
+	srv := auditServer(t, Options{Audit: j})
+	call(t, srv, "POST", "/api/tags", `{"name":"SP","value":70}`) // the write that finds it down
+	if !srv.audit.down() {
+		t.Fatal("the journal is not down")
+	}
+	if rec := call(t, srv, "PUT", "/api/program", `{"source":`+jsonString(editedProgram)+`}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("an edit with the journal down = %d, want 503", rec.Code)
+	}
+	if rec := call(t, srv, "PUT", "/api/program", `{"source":`+jsonString(editedProgram)+`,"dryRun":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("a dry run with the journal down = %d %s, want 200", rec.Code, rec.Body)
 	}
 }

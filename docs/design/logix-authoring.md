@@ -518,6 +518,41 @@ warm path at about 2 s**, with a one-time session cost at startup. The
 stale-base 409 and the refusals (tags changed → "needs a download", a
 construct outside the subset) are what the extension shows verbatim.
 
+**The session's view, kept true (#1757, measured on Echo 2026-12-08).** A
+held SDK session does not keep the controller's tag list true: after a
+download from elsewhere deleted a tag, it still said Online and still
+exported the tag, and an online import naming it would make Studio create
+it. So the session reads the controller's change counters (CIP class 0xAC,
+at `target.logix.host`, 6–8 ms) before its upload, and again just before
+each import. If they moved, it reads the controller again (about a
+minute) and plans again; a plan that differs is refused unsent ("review
+the edit again"). One `FinalizeEdits` import (a rung, a routine, or a tag
+created online) moves attribute 1 by exactly 2, so after its own verified
+import the session adopts that step, and any other movement makes the next
+edit read the controller again. Without `target.logix.host` (or with a
+comm path whose controller cannot be bound to the counters), every edit
+reads the controller first, so the warm path needs the host.
+
+**A routed path (#1762 (a)).** The
+counters bind on the vendor and serial of the controller the comm path
+reaches, device type 14. ListIdentity answers for the first hop only, so a
+routed path (`AB_ETH-1\<ip>\Backplane\<slot>`) is read with logixd's
+`POST /v1/route-identity`: one Unconnected Send through the first hop
+carrying Get_Attributes_All on Identity 1, nothing else; the request names
+a comm path only (allowlisted whole or, with no allowlist, a first hop and
+`A\<ip>` hops FT Linx saved), and Go
+parses the reply. An older agent, a refused path, no reply, a failed route,
+a CIP error or a non-controller leave the identity unread: NOT CHECKED, and
+the session reads the controller before every edit. Never FT Linx's
+saved serial: on the lab machine it was stale (another unit's). Measured
+on Echo 2026-12-08 on `EmulateEthernet\<ip>\Backplane\0` only: the
+controller's own slot, so the first hop is the controller itself. It
+planned CHECKED with the live serial, downloaded checked, and a session on
+it stayed warm (edits 1.9–2.8 s, no re-read). A separate bridge module as
+the first hop, and an `A\<ip>` hop (port 2, extended link address), are
+unit-tested only (encoding, refusal, reply parsing); neither has been on a
+wire yet.
+
 ### Phase B — check (2026-10-03)
 
 Estimate about a week; one session (same day as Phase A). Timebox not hit.
@@ -686,6 +721,17 @@ UDTs back as the same ST. `naut check --target logix` now passes a
 type-only `.st` library, and `naut test --target logix` reads and writes
 members by dotted path.
 
+A structure's data is where the runtime starts it (#1556): each member at
+its `TYPE`'s declared initial value (`SpeedSP : REAL := 50.0;`), taken
+from the compiler's own resolution (`ir.Zero`, what the runtime seeds),
+with the manifest's `init:` over it member by member (a list for an array
+member or an array tag). This holds for a controller tag, a program
+variable, an array of the type, a nested member and a block's local. Until
+#1556 every member the `init:` did not name was written as zero. A value
+the writer cannot spell is refused, naming the tag and the member. A test
+compares every STRUCT `TYPE` in the repository's corpus with the
+simulator's start values.
+
 Measured on ECHO1 with the `udt` conformance project (two types, one
 nested; a coil on a member, a compare on a numeric member, a contact two
 levels down): SDK import and build in 38 s, download verified, **2 of 2
@@ -712,7 +758,9 @@ on assignment). The dialect gaps as rules: BOOL literals are 1 / 0; TIME
 is a DINT of milliseconds everywhere in ST; a timer instance is an
 `FBD_TIMER` and `t(IN := x, PT := T#2S, Q => y)` becomes `t.PRE := 2000;
 t.TimerEnable := x; t.Reset := NOT (x); TONR(t); y := t.DN;` (the Reset
-mirrors IEC's TON, which clears when IN drops; TONR alone holds ACC); a
+was written on the belief that TONR alone holds ACC; measured on Echo
+2026-12-02, it does not: FBD TONR is non-retentive, ACC clears the scan
+TimerEnable drops, so the Reset is redundant though harmless); a
 TOF is `TOFR(t)` without Reset; a counter is an `FBD_COUNTER` driven by
 `CUEnable`, `PRE`, `Reset` and `CTUD(c)`. FBD structures are emitted
 without initial data and the preset is assigned in code, because their
@@ -1576,7 +1624,7 @@ Line.L5X and back.L5X have the same logic
 | was | fix | issue |
 | --- | --- | --- |
 | rung 0 `LES(` → `LT(` (spelling: `LES` is the editor caption, `LT` what an export carries, logix-target.md's display/neutral-text split) | The example itself was wrong: on the v38 SDK (2026-10-14, #377) `LT(a,c)` imports, builds and exports as `LT`, while `LES(a,c)` imports and exports unchanged but fails the build (`RxCMP_E_AUDIT_INVALIDOPTYPE`, DINT and REAL operands alike). Rung 0 of `Line.L5X` now reads `LT(Line_TankLevel,80.0)OTE(Line_Ready);`, a third commit on the file (the README's two-revision interlock story is unchanged). No other example or fixture L5X carries a caption in rung text | #372 |
-| `AcceptTmr` controller → program scope, description dropped (semantic for an external client: `AcceptTmr.ACC` moved to `Program:MainProgram.AcceptTmr.ACC`) | A block instance is still a program's in nautilus (a manifest tag cannot be a TON), so the import keeps declaring it in `MainProgram.ld`; it also lists it in the manifest, `target.logix.controller-scoped: [{ name: AcceptTmr, desc: "Accept-handshake settling delay" }]`, and the writer emits a listed program `VAR` as a controller tag with that description. The rungs are unchanged. A listed name that is not a program `VAR` is a diagnostic, never ignored | #371 |
+| `AcceptTmr` controller → program scope, description dropped (semantic for an external client: `AcceptTmr.ACC` moved to `Program:MainProgram.AcceptTmr.ACC`) | A block instance is still a program's in nautilus (a manifest tag cannot be a TON), so the import keeps declaring it in `MainProgram.ld`; it also lists it in the manifest, `target.logix.controller-scoped: [{ name: AcceptTmr, desc: "Accept-handshake settling delay" }]`, and the writer emits a listed program `VAR` as a controller tag with that description. The rungs are unchanged. A listed name the program declares other than `VAR` is a diagnostic; one it does not declare is another routine's (the list is the project's, #1665) and is left alone by that routine's writer, while `naut check --target logix` and the deploy refuse a name no program in the project declares as `VAR` | #371 |
 | `Line_BatchId` not written (semantic: the skid writes it over EtherNet/IP; no routine names it and the writer emitted only the tags a program names) | The import sets `target.logix.all-tags: true` — its tag file is the controller's tag set — and the writer then emits every typed manifest tag it can carry, named or not. The tag file now types each tag whose `init:` does not already say its type (`Line_BatchId`: `type: DINT`, since `init: 0` alone is a REAL); a tag with no nautilus type (`MESSAGE`, a multi-dimensional array, an unnamed TIMER) stays in the tag file as documentation, and one whose type the v1 subset lacks (`STRING`, `LINT`, unsigned) stays there too and is skipped by the writer, not refused; the import reports each, because no write can create it. Without `all-tags` a tag no program names is still not written (LGA-001): the opt-in keeps a hand-written project's tag set, and so its `--online` deploys, unchanged | #370 |
 
 Rungs 0–4 are byte-identical, all five rung comments are identical, the
@@ -1803,6 +1851,25 @@ The rule:
   changed one must take effect. The accumulator and status bits are kept.
   (An ST timer is an `FBD_TIMER` whose PRE the routine assigns every scan;
   kept whole.)
+- **an AOI instance whose local TIMER/COUNTER presets changed** (#1699):
+  a literal preset in a block's body is the local's `DefaultData`, and
+  each instance holds its own copy in its data, so keeping the data kept
+  the old preset (seen on Echo: `T#5S` → `T#2S`, the instance still 5000).
+  The upload's Decorated form of an instance lists its parameters only;
+  the locals are in the packed L5K form alone. So the instance keeps its
+  Decorated data: its parameters are the controller's, its locals start
+  at the new definition (accumulators included). Presets are compared as
+  numbers, a nested AOI's locals included; other local initial values are
+  not compared. Reported as "parameters kept, locals start at the new
+  definition (Delay's local t1.PRE 5000 → 2000)". No Decorated form, or
+  one naming a local: reset whole, reported. Echo (v38 emulator, two
+  lab runs) accepted a Decorated-only instance without a warning, its
+  locals at the new defaults, a nested AOI's too; that is the evidence
+  for the form. A local array of timers or counters compares element by
+  element (`ts[1].PRE 7000 → 9000`); its default is written as an Array
+  of structures, as a tag's is (the writer once wrote one structure,
+  which Studio refused to import, so such a block could not be
+  deployed).
 - **reset, with the reason reported:** type, dimensions or definition
   changed; constant in the project; no data in the upload.
 - **new:** only in the project, at its initial value. **Dropped:** only on
@@ -2481,7 +2548,7 @@ Last checked against `main` on 2026-10-14.
 | 12 | A REAL too large for the integer it is stored into wraps silently on the controller, where nautilus faults the scan. | #297 out-of-range row (§7b); #361 | open, 2026-10-14 |
 | 13 | nautilus does not wrap an integer at its declared width and the controller does, so an overflowing INT gives a different value on each. | conformance `st-int-width`; #368 note (§7b) | closed, 2026-11-17: a store wraps at its declared width on both (#782) |
 | 14 | A download still stops the controller; it keeps tag values it can match, but reads them about thirty seconds before the stop, so a value the program changes in that window is not carried. | #273; LGA-047; `deploy.PlanValues` | open, 2026-10-14 |
-| 15 | A tag that a download adds does not appear in live values until `naut logix serve` is restarted. | #375 Echo run (§7b); `logix/facade` browses the controller once at startup | open, 2026-10-14 |
+| 15 | A tag that a download adds does not appear in live values until `naut logix serve` is restarted. After a deploy through the serve, its gateway status turns degraded and names the tags that changed, and members the controller refused during the deploy are read again. | #375 Echo run (§7b); `logix/facade` binds its tags at startup and browses again after each deploy (`rebrowse.go`); `TestADeployThatChangesTheTagsSaysToRestartServe`, `TestADeployThroughServeRetriesWhatTheControllerRefused` | open, 2026-12-02 |
 | 16 | nautilus does not create I/O modules itself: a program that uses rack I/O takes its modules from a Logix Designer export kept in the project, which the import writes, so a new module is added in Logix Designer first. | #275; LGA-052, LGA-053; §7b "Follow-up — the hardware configuration" | open, 2026-10-14 |
 | 17 | Import keeps a rung it cannot express as a comment and reports it; message instructions and the buffer copies that feed them are the largest gap. | corpus of 52 exports: 98.0% of rungs, 83% of routines whole (guide); like-for-like COP/CPS import since 2026-11-15 | open, 2026-11-15 |
 | 18 | Commercial licence terms (automation interface, pooling) are not settled. | §7b Phase A licence check (§1.4.10, §1.4.7) | open, 2026-10-14 |

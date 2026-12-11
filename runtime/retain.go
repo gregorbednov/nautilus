@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
+	nio "github.com/joyautomation/nautilus/io"
 	"github.com/joyautomation/nautilus/lang/ir"
 	"github.com/joyautomation/nautilus/retain"
 )
@@ -92,6 +94,9 @@ func (r *Runtime) LoadRetained() {
 	if err := r.loadRetained(); err != nil {
 		r.retainLoadFailed(err)
 	}
+	if !mutRuntime("preload_instance_seed_shown") {
+		_ = r.restoreInstancesFrom(r.pendingInsts) // the takeover reports an error
+	}
 	r.retainPreloaded = true
 }
 
@@ -108,6 +113,18 @@ func (r *Runtime) gate() bool {
 // answer: the main scan sets fresh only if no edge came after its own gate.
 func (r *Runtime) gateEdge() (bool, uint64) {
 	if r.coord == nil && r.retainStore == nil {
+		if r.started.Load() {
+			return true, 0
+		}
+		// The first scan of a lone controller waits for its drivers'
+		// inputs (#786), as a takeover does: no logic, no outputs, and no
+		// scan is counted, timed or clocked until it runs.
+		r.leadMu.Lock()
+		defer r.leadMu.Unlock()
+		if !r.started.Load() && !r.inputsReady() {
+			return false, 0
+		}
+		r.started.Store(true)
 		return true, 0
 	}
 	if r.edgeWait.Load() && !mutRuntime("edge_wait_blocks_others") {
@@ -120,32 +137,40 @@ func (r *Runtime) gateEdge() (bool, uint64) {
 	r.leadMu.Lock()
 	defer r.leadMu.Unlock()
 	termed, _ := r.coord.(Termed)
+	// The term this tick decides on, sampled once: the edge's waits check
+	// it is still the coordinator's before taking over, and the takeover
+	// records it as the term it ran for (#1788). A term that moves during
+	// the takeover's own load then differs from what was recorded, and the
+	// next tick takes over again, so the write gate (write.go) never opens
+	// on a load done for an earlier leadership.
+	var term uint64
+	if termed != nil {
+		term = termed.Term()
+	}
 	// Every edge below that takes over or resumes (from standby, the same
 	// term resumed, or a new term this replica never saw the gate close
 	// for) waits for live inputs first (#626): the loop keeps ticking, and
 	// nothing below runs until they are, or the wait is over. A steady
 	// leader never asks.
 	if !lead {
-		r.readySince = time.Time{}
+		r.edge = edgeTimes{} // a later edge times itself afresh
+		r.endWait()
 		r.ioReset()
 		r.resetIntentSync()
 		r.flushReset()
 		r.handBackReset()
-	} else if !r.leading || termed != nil && termed.Term() != r.ledTerm {
+	} else if !r.leading || termed != nil && term != r.ledTerm {
 		// A takeover (not the same leadership resumed) first re-applies
 		// the kept I/O configuration (#706), so the inputs it then waits
 		// for come from the applied addresses and the first output goes
 		// to them (ioReady). The operator-intent log's catch-up
 		// (substitute_intent.go) runs alongside both, asked every tick, so
 		// the edge waits for the longer, not the sum.
-		resume := !r.leading && termed != nil && r.ledTerm != 0 && termed.Term() == r.ledTerm
+		resume := !r.leading && termed != nil && r.ledTerm != 0 && term == r.ledTerm
+		r.edge.saw(time.Now())
 		// A pair's takeover first flushes the newest state image into the
 		// retain store (#710 S1b), before anything below reads the store:
 		// ioReady keeps the store it reads for takeover's own load.
-		var term uint64
-		if termed != nil {
-			term = termed.Term()
-		}
 		if mutRuntime("stream_flush_after_io_read") {
 			// the store read for this edge first, the flush after it
 			if !resume && !r.ioReady() {
@@ -171,6 +196,7 @@ func (r *Runtime) gateEdge() (bool, uint64) {
 		stored := io && hb
 		ready := stored && r.inputsReady()
 		synced := resume || r.intentReady()
+		r.edge.passed(time.Now(), stored, ready, synced)
 		// The lease and its term are sampled again before taking over: this
 		// tick, or another that waited on leadMu, may have waited for a
 		// step meanwhile (#710 d1e, Fable). A lock-free read.
@@ -184,20 +210,22 @@ func (r *Runtime) gateEdge() (bool, uint64) {
 		}
 	}
 	switch {
-	case lead && !r.leading && termed != nil && r.ledTerm != 0 && termed.Term() == r.ledTerm:
+	case lead && !r.leading && termed != nil && r.ledTerm != 0 && term == r.ledTerm:
 		// The same leadership, resumed: this replica closed its gate (its
 		// scans stalled) and opens it again on a lease nobody else held in
 		// between. Nothing to reload and nothing stale to discard, so no
 		// takeover: frames, timers, SFC steps and retained state carry on.
 		// The drivers get the whole output set on this scan, as after any
-		// gap in what was sent.
+		// gap in what was sent; an event: leaf takes a new baseline
+		// (instance_push.go).
 		r.outSent.Store(false)
+		r.tags.rebaseEvents()
 		// No unfresh: the step-down before this resume cleared fresh and
 		// counted an edge, so a main read that began under the leadership
 		// before it cannot set fresh either.
 		r.leading = true
 		r.publishLead()
-	case lead && (!r.leading || termed != nil && termed.Term() != r.ledTerm):
+	case lead && (!r.leading || termed != nil && term != r.ledTerm):
 		// Leadership from standby, or a new term this replica never saw
 		// the gate close for (lost and regained between two scans): another
 		// replica may have led meanwhile.
@@ -211,12 +239,19 @@ func (r *Runtime) gateEdge() (bool, uint64) {
 			r.switchEnded()
 		}
 		r.takeover()
+		r.edge = edgeTimes{}
 		r.ioReset()
 		r.flushReset()
 		r.handBackReset()
 		r.leading = true
 		if termed != nil {
-			r.ledTerm = termed.Term()
+			// The term sampled before the waits, not the coordinator's now:
+			// one that moved during the load above is a leadership this
+			// takeover did not run for.
+			r.ledTerm = term
+			if mutRuntime("takeover_term_resampled") {
+				r.ledTerm = termed.Term()
+			}
 		}
 		r.publishLead()
 	case !lead:
@@ -226,6 +261,7 @@ func (r *Runtime) gateEdge() (bool, uint64) {
 		if r.leading {
 			// Stepping down: forces belong to the active controller only.
 			r.dropForces("lost leadership")
+			r.tags.holdEvents() // an event: baseline from this leadership is stale
 			// A takeover a program never scanned after is spent: a resume
 			// in the same term is no takeover (Sonnet, #1350).
 			r.clearTakeovers()
@@ -245,41 +281,102 @@ func (r *Runtime) unfresh() {
 	r.edges++
 }
 
-// DefaultTakeoverInputsWait is how long a takeover waits for live inputs
-// when Options.TakeoverInputsWait is zero.
-const DefaultTakeoverInputsWait = 2 * time.Second
+// DefaultInputsWait is how long a first scan waits for the drivers'
+// inputs when Options.InputsWait is zero.
+const DefaultInputsWait = 2 * time.Second
 
-// inputsReady answers, on a pending takeover, whether the driver's inputs
-// are live enough to run it on (io.InputsReadier): the takeover resets
-// every frame so warm-start logic runs against live field values, and a
-// driver that held no session while standing by has none yet (#626).
-// While it is false, gate reports "do not scan": no frame reset, no logic,
-// no outputs, but the scan loop goes on ticking, so the replica's scans
-// stay live for the lease. After takeoverWait it gives up and the takeover
-// runs on what the driver holds, with a warning. Called under leadMu.
+// DefaultTakeoverInputsWait is the earlier name of DefaultInputsWait.
+//
+// Deprecated: use DefaultInputsWait.
+const DefaultTakeoverInputsWait = DefaultInputsWait
+
+// InputsWait is a first scan's wait for the drivers' inputs, as Stats
+// reports it while it lasts.
+type InputsWait struct {
+	// Since is when the wait began.
+	Since time.Time `json:"since"`
+	// WaitingFor names the drivers whose inputs have not arrived.
+	WaitingFor []string `json:"waitingFor,omitempty"`
+}
+
+// inputsReady answers, before a first scan, whether the driver's inputs
+// have arrived (io.InputsReadier). A first scan is the one at start (#786)
+// and the first of every takeover: the takeover resets every frame so
+// warm-start logic runs against live field values, and a driver that held
+// no session while standing by has none yet (#626); at start nothing has
+// been read at all. While it is false, gate reports "do not scan": no
+// frame reset, no logic, no outputs, but the scan loop goes on ticking, so
+// the replica's scans stay live for the lease. After readyWait it gives up
+// and the scan runs on what the driver holds, with a warning naming the
+// drivers still waiting; their inputs read NotConnected until they arrive.
+// Called under leadMu.
 func (r *Runtime) inputsReady() bool {
-	if r.coord == nil || r.ready == nil {
+	if r.ready == nil {
 		return true
 	}
-	now := time.Now()
+	now := r.now(time.Now()) // a virtual Clock bounds the wait too (clock.go)
+	what := "takeover"
+	if r.coord == nil {
+		what = "first scan"
+	}
 	if r.ready.InputsReady() {
 		if !r.readySince.IsZero() {
-			slog.Info("runtime: inputs live; taking over", "waited", now.Sub(r.readySince).Round(time.Millisecond))
+			slog.Info("runtime: inputs live; starting the "+what, "waited", now.Sub(r.readySince).Round(time.Millisecond))
 		}
-		r.readySince = time.Time{}
+		r.endWait()
 		return true
 	}
 	if r.readySince.IsZero() {
 		r.readySince = now
-		slog.Info("runtime: leading; holding the takeover until the drivers' inputs are live", "up_to", r.readyWait)
+		r.waitSince.Store(now.UnixNano())
+		slog.Info("runtime: holding the "+what+" until the drivers' inputs are live", "up_to", r.readyWait, "waiting_for", strings.Join(r.inputsPending(), ", "))
 		return false
 	}
 	if now.Sub(r.readySince) < r.readyWait {
 		return false
 	}
-	slog.Warn("runtime: inputs still not live; taking over on the inputs the drivers hold", "waited", now.Sub(r.readySince).Round(time.Millisecond))
-	r.readySince = time.Time{}
+	slog.Warn("runtime: inputs still not live; starting the "+what+" on the inputs the drivers hold", "waited", now.Sub(r.readySince).Round(time.Millisecond), "waiting_for", strings.Join(r.inputsPending(), ", "))
+	r.endWait()
 	return true
+}
+
+// tasksMayScan answers, for an additional task past its gate, whether the
+// main scan has read the inputs since the gate last opened: only the main
+// scan reads the drivers, so a task that ran first would scan the seeds
+// (#786; Fable). It applies when there is a wait for inputs at all (an
+// io.InputsReadier driver): a lone controller holds its tasks until the
+// main scan's first read, a pair's new leader until its first read as
+// leader (fresh). A task gated this way runs nothing and counts nothing.
+func (r *Runtime) tasksMayScan() bool {
+	if r.ready == nil {
+		return true
+	}
+	if r.coord != nil {
+		return r.fresh.Load()
+	}
+	return r.mainIn.Load()
+}
+
+// endWait clears a first scan's wait. Called under leadMu.
+func (r *Runtime) endWait() {
+	r.readySince = time.Time{}
+	r.waitSince.Store(0)
+}
+
+// inputsPending names the drivers whose inputs have not arrived: a set's
+// children by name (io.InputsPending), a lone driver by its package.
+func (r *Runtime) inputsPending() []string {
+	if p, ok := r.driver.(nio.InputsPending); ok {
+		return p.InputsPending()
+	}
+	if r.ready != nil && !r.ready.InputsReady() {
+		name := strings.TrimPrefix(fmt.Sprintf("%T", r.driver), "*")
+		if i := strings.IndexByte(name, '.'); i > 0 {
+			name = name[:i]
+		}
+		return []string{name}
+	}
+	return nil
 }
 
 // takeover runs once per acquisition of leadership (including process start,
@@ -297,6 +394,8 @@ func (r *Runtime) inputsReady() bool {
 // Process state is deliberately NOT replicated between replicas: config
 // travels through the retain store, process state re-derives from the field.
 func (r *Runtime) takeover() {
+	// The report goes out last, when this controller leads (LedAt).
+	defer r.reportTakeover()
 	// Forces are never carried across a takeover (see force.go): the standby
 	// never saw this replica's force table, and a leader that lost and
 	// regained the lease must not quietly resume holding values nobody may
@@ -314,6 +413,12 @@ func (r *Runtime) takeover() {
 	// the bad reading back into the logic is the bump they exist to prevent
 	// (#707).
 	if r.coord != nil {
+		// A new leadership has written no command and read no peer value
+		// (instance_push.go), its first one included: a write taken before
+		// this replica led is not this leadership's. Without a coordinator
+		// nothing came before the first scan, and a write the API took
+		// before it stands.
+		r.tags.newPushLeadership()
 		r.dropForces("takeover")
 		// READ/WRITE requests the last leadership queued are not this
 		// one's to send.
@@ -329,7 +434,9 @@ func (r *Runtime) takeover() {
 	if r.retainPreloaded {
 		r.retainPreloaded = false
 	} else if r.retainStore != nil {
-		if err := r.loadRetained(); err != nil {
+		// From the store, or on a pair member's own re-takeover from its
+		// own memory (#1801, selfload.go).
+		if err := r.loadTakeover(); err != nil {
 			r.retainLoadFailed(err)
 			// The store failed, but a pair's log still holds the alarm
 			// state: restore it, or the engine stays frozen at an earlier
@@ -373,8 +480,14 @@ func (r *Runtime) takeover() {
 			tr.prog.ResetFrame()
 		}
 		// Process state re-derives from the field, except what a program
-		// declared VAR RETAIN: it goes back into the fresh frames.
+		// declared VAR RETAIN: it goes back into the fresh frames. A
+		// global block instance is reset with them, a retained one then
+		// restored (globalinst_retain.go).
+		r.resetInstances()
 		if err := r.restoreLocals(); err != nil {
+			r.noteRetainError(err)
+		}
+		if err := r.restoreInstances(); err != nil {
 			r.noteRetainError(err)
 		}
 	}
@@ -426,16 +539,27 @@ func (r *Runtime) restorePairAlarms() {
 func (r *Runtime) loadRetained() error {
 	st, err := r.loadStore()
 	if err != nil {
-		// Unreadable, not merely a value that no longer fits: this
-		// leadership runs on initial values (RetainLoadFailed).
-		r.strm.loadFailed.Store(!mutRuntime("stream_failed_load_streams"))
-		// The failback state is unknown, not "never set": the keeper must
-		// not read it as enabled (#710 d2). A hot takeover that carries the
-		// image's retain section hands it over again, known.
-		r.failbackLoaded(nil, mutRuntime("failback_unknown_as_known"))
-		return err
+		return r.loadRetainedFailed(err)
 	}
+	// Memory is the store's now, not this process's own last save (#1801,
+	// selfload.go).
+	r.strm.ownSaved.Store(false)
 	return r.applyRetained(st)
+}
+
+// loadRetainedFailed is a load of the store that failed: it returns err.
+func (r *Runtime) loadRetainedFailed(err error) error {
+	// What the store holds is not known now (#1801): a later takeover
+	// loads it rather than go on from memory.
+	r.ownSavedFailed()
+	// Unreadable, not merely a value that no longer fits: this
+	// leadership runs on initial values (RetainLoadFailed).
+	r.strm.loadFailed.Store(!mutRuntime("stream_failed_load_streams"))
+	// The failback state is unknown, not "never set": the keeper must
+	// not read it as enabled (#710 d2). A hot takeover that carries the
+	// image's retain section hands it over again, known.
+	r.failbackLoaded(nil, mutRuntime("failback_unknown_as_known"))
+	return err
 }
 
 // applyRetained is loadRetained's application of a state: the store's,
@@ -447,7 +571,10 @@ func (r *Runtime) applyRetained(st retain.State) error { return r.applyRetainedF
 // not the alarm and substitute steps, which the pair's log owns and the
 // takeover already ran (a nil section would clear the substitute load
 // fault the failed store read raised).
-func (r *Runtime) applyRetainedCarried(st retain.State) error { return r.applyRetainedFrom(st, false) }
+func (r *Runtime) applyRetainedCarried(st retain.State) error {
+	r.strm.ownSaved.Store(false) // memory is the image's (#1801)
+	return r.applyRetainedFrom(st, false)
+}
 
 func (r *Runtime) applyRetainedFrom(st retain.State, full bool) error {
 	allowed := make(map[string]bool, len(r.retainTags))
@@ -465,9 +592,24 @@ func (r *Runtime) applyRetainedFrom(st retain.State, full bool) error {
 	} else {
 		r.failbackLoaded(st.Failback, true)
 	}
+	// An instance's retained memory members, leaf by leaf; an instance is
+	// never among the retained tags, so a value under Tags is not taken.
+	if !mutRuntime("retain_members_not_loaded") {
+		r.applyMembers(st.Members)
+	}
 	var errs []error
+	r.pendingInsts = nil
 	for name, v := range st.Tags {
 		if !allowed[name] {
+			continue
+		}
+		// A global block instance: held for takeover, which restores it
+		// over the instance's seed once it has reset it (restoreInstances).
+		if inst, ok := r.isInstance(name); ok {
+			if r.pendingInsts == nil {
+				r.pendingInsts = map[string]any{}
+			}
+			r.pendingInsts[inst] = v
 			continue
 		}
 		// A retained STRUCT or ARRAY tag: JSON collapsed it to a plain
@@ -561,6 +703,10 @@ func (r *Runtime) applyRetainedFrom(st retain.State, full bool) error {
 		}
 		r.mu.Unlock()
 	}
+	// The edits that swap in go in as one group (swapgroup.go): they were
+	// made together, and one may need another (a call moved from one
+	// program to another), so all go in or none does.
+	replay := map[string]string{}
 	for task, src := range st.Programs {
 		p := r.TaskProgram(task)
 		if p == nil {
@@ -588,9 +734,10 @@ func (r *Runtime) applyRetainedFrom(st retain.State, full bool) error {
 		case p.Hash() == edit:
 			continue // already running it (a takeover in the same process)
 		}
-		if err := p.Swap(src); err != nil {
-			errs = append(errs, fmt.Errorf("retained program for task %q: %w", task, err))
-		}
+		replay[task] = src
+	}
+	if err := r.replayEdits(replay); err != nil {
+		errs = append(errs, err)
 	}
 	// VAR RETAIN locals are held for takeover, which writes them back after
 	// it resets the frames (restoreLocals).
@@ -667,6 +814,10 @@ func (r *Runtime) retainSaver(ctx context.Context) []byte {
 			return lastSaved
 		case <-t.C:
 			lastSaved = r.saveRetained(lastSaved)
+		case <-r.saverKicks():
+			// A takeover went on from memory (#1801): its values are
+			// written now, not at the next tick.
+			lastSaved = r.saveRetained(lastSaved)
 		case req := <-r.carryRequests():
 			err := r.carry(req)
 			if err == nil {
@@ -723,6 +874,18 @@ func (r *Runtime) saveRetainedErr(lastSaved []byte) ([]byte, error) {
 	if !leading {
 		return lastSaved, ErrNotLeading
 	}
+	// Nor is leading in an earlier term (#1801): a lease lost and regained
+	// between two scans leaves leading set on the last term, and this
+	// term's takeover is still to run. Until it has, memory is the last
+	// leadership's, and the store is what the takeover decides on: a save
+	// now (a tick, SaveRetained and its retry over a conflict, Run's last
+	// save at an orderly stop) would write that leadership's memory over
+	// it, a ConfigMap save another replica made in between included. The
+	// in-flight case stays: a save that passed this check as the lease
+	// lapsed lands after it, fenced only by a ConfigMap's version.
+	if termed, ok := r.coord.(Termed); ok && termed.Term() != term && !mutRuntime("saver_ignores_term") {
+		return lastSaved, ErrNotLeading
+	}
 	st := r.retainState()
 	if r.strm.flush.Load() != nil && term != 0 && !mutRuntime("stream_leader_saves_unmarked") {
 		// A pair's leader marks its file with its term (#710 S1b): as a
@@ -731,15 +894,21 @@ func (r *Runtime) saveRetainedErr(lastSaved []byte) ([]byte, error) {
 	}
 	enc, err := json.Marshal(st)
 	if err != nil {
+		r.ownSavedFailed()
 		return lastSaved, err
 	}
 	if string(enc) == string(lastSaved) {
 		return lastSaved, nil
 	}
 	if err := r.retainStore.Save(st); err != nil {
+		r.ownSavedFailed()
 		r.noteRetainError(err)
 		return lastSaved, err
 	}
+	// The store holds this process's own save, written by nothing since
+	// (#1801): a pair member's own re-takeover may go on from memory, if
+	// the leadership that saved still leads (selfload.go).
+	r.ownSaveLanded(term, st.Stream)
 	if !mutRuntime("retain_memory_only_forgotten") {
 		r.strm.memOnly.Store(false) // the store holds this leadership's values now
 	}
@@ -776,7 +945,11 @@ func (r *Runtime) saveRetainedErr(lastSaved []byte) ([]byte, error) {
 // written by this version and read by an older one hands the old
 // loadRetained a []any, which its setAny ignores (irValue has no case for
 // one): the array keeps its seed there too, and nothing fails.
-func (r *Runtime) retainState() retain.State {
+func (r *Runtime) retainState() retain.State { return r.retainStateFor(true) }
+
+// retainStateFor is retainState, with the substitute starts still being
+// saved (pending) or without them (a self-load, selfload.go).
+func (r *Runtime) retainStateFor(pending bool) retain.State {
 	st := retain.State{}
 	for _, name := range r.retainTags {
 		// The ACTUAL value, not a forced one: forces are not retained
@@ -789,6 +962,15 @@ func (r *Runtime) retainState() retain.State {
 			continue
 		}
 		switch v.Kind {
+		case ir.TypeFB:
+			// A global block instance, as a VAR RETAIN local instance is
+			// kept (globalinst_retain.go); a clock block is not kept.
+			if m, ok := retainedInstance(v); ok && !mutRuntime("retain_global_instance_not_saved") {
+				if st.Tags == nil {
+					st.Tags = map[string]any{}
+				}
+				st.Tags[name] = m
+			}
 		case ir.TypeArray, ir.TypeStruct:
 			if !retainable(v) {
 				if _, logged := r.retainSkipped.LoadOrStore(name, true); !logged {
@@ -805,7 +987,21 @@ func (r *Runtime) retainState() retain.State {
 			st.Tags[name] = plainNumeric(v) // an enumeration as its integer: it reloads as a number
 		}
 	}
-	st.ParamBases, st.ParamEdits, st.ParamCommitted = r.params.snapshot(st.Tags)
+	// The instances' retained memory members (instance_retain.go): their
+	// own section, never under Tags.
+	members, memberVals := r.retainedMembers()
+	st.Members = members
+	pvals := st.Tags
+	if len(memberVals) > 0 {
+		pvals = make(map[string]any, len(st.Tags)+len(memberVals))
+		for k, v := range st.Tags {
+			pvals[k] = v
+		}
+		for k, v := range memberVals {
+			pvals[k] = v
+		}
+	}
+	st.ParamBases, st.ParamEdits, st.ParamCommitted = r.params.snapshot(pvals)
 	record := func(task string, p *Program) {
 		if !p.Dirty() {
 			return
@@ -817,10 +1013,12 @@ func (r *Runtime) retainState() retain.State {
 		st.Programs[task] = p.Source()
 		st.ProgramBases[task] = p.BootHash()
 	}
+	r.installMu.RLock() // all of a group of edits or none of it
 	record(MainTaskName, r.prog)
 	for _, tr := range r.tasks {
 		record(tr.name, tr.prog)
 	}
+	r.installMu.RUnlock()
 	// VAR RETAIN locals, per task. The live frame: a forced value lives in
 	// the tag store, never in a program's own variables.
 	locals := func(task string, p *Program) {
@@ -872,7 +1070,7 @@ func (r *Runtime) retainState() retain.State {
 	}
 	st.Failback = r.failbackHeld() // a pair's failback state (#710 d2)
 	// Substitutes (substitute_retain.go): their own block, last.
-	st.Substitutes = r.retainedSubstitutes()
+	st.Substitutes = r.retainedSubstitutesFor(pending)
 	return st
 }
 

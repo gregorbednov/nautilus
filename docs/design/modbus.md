@@ -2,8 +2,8 @@
 
 Status: **built** on the `modbus` branch — `modbus/` (wire, encode, plan,
 driver, status, `slave/`, `codegen/`), `naut modbus import|browse|serve|tags`,
-project wiring and schema, `examples/lift-station` (`devices.yaml`/
-`modbus_manifest.yaml`). Verified against its own
+project wiring and schema, `examples/lift-station` (its device map until
+2026-12-04; its field build now binds an I/O list, docs/design/io-list.md). Verified against its own
 in-process slave and, as a foreign implementation, against a pymodbus server
 run as a CI job (§7.5). A run against real hardware is still pending; §9's
 device quirks are argued, not yet measured.
@@ -106,7 +106,7 @@ and `encode.go` are pure functions over `[]uint16` / `[]bool`.
 
 ## 2. Wire & state machine
 
-**Per source, one goroutine, one TCP connection, requests strictly sequential.**
+**Per source, one goroutine; sources at one host:port share one TCP connection (§2.1); requests strictly sequential per unit.**
 Modbus TCP allows pipelining by transaction id, but most protocol gateways
 (Anybus, ADAM) do not; sequential is the safe default and still an order of
 magnitude faster than one-request-per-variable polling (§3).
@@ -138,6 +138,55 @@ parked ──(Enable tag true / no Enable tag)──▶ connecting ──dial ok
   silent garbage.
 - Timeout per request (`Timeout`); a timeout counts as an IO error → reconnect
   with backoff (tentacle's `retryMinDelay`/`retryMaxDelay` semantics).
+
+### 2.1 One connection per host:port (#1531)
+
+Every source of a driver whose `host:port` is the same (the host compared
+lower-cased, as spelled: `localhost` and `127.0.0.1` are two) talks over one
+TCP connection, the **link** (`modbus/link.go`). A protocol gateway fronting
+several units, or a device with a small connection table, is served one
+connection however many unit ids sit behind it. The loops stay per source
+(unit id, word and byte order, block size, enable tag, timeout); the link owns
+the socket, the dial and its backoff, and the turn each request waits for. It
+is not shared across drivers (`naut check` warns of one host two `drivers:`
+entries use) and not with a validation probe, which is grouped by `host:port`
+and runs one at a time.
+
+- **One unit on the link** behaves as before: a timeout ends the connection.
+- **Several units**: a timeout is that unit's no-answer, counted like a
+  gateway's 0x0B; the link is dead only when every unit that sends has timed
+  out and nothing at all has arrived since. A reset, EOF or desync is the
+  link's: every source goes offline by its own path (`__Online` false,
+  `__Outages` +1) and the link redials once.
+- **Turn.** Reads go at once. A write waits while a timed-out request is
+  outstanding (its late reply may still come, and a write queued behind a
+  request the gateway is still working on could run seconds late). Writes go
+  before reads, but a waiting read is passed by at most N-1 writes (N: the
+  sources on the link).
+- **Clean-resend rule.** A request sent while an earlier one was still
+  unanswered cannot say whose fault its own timeout is (it is *blind*): it
+  counts toward no streak and no outage, and its read is resent *clean*, when
+  nothing is outstanding, so its timeout has a known cause. When the line
+  clears, clean reads go first, ahead of writes (one may pass a given write;
+  after that the write goes). **Bound:** a read waits at most about one
+  `Timeout` plus the request in flight; its tags are Stale while it waits, and a
+  line held past twice a Timeout is never taken as dead for that.
+- **Suspect rule.** A source whose last connection ended while it was not
+  answering reads before it writes again: its writes wait until it answers.
+  The same hold applies to a source offline by no-answer, which polls only its
+  first due block once per backoff step (probing).
+- **A press that cannot get the line.** An `event` command (a press) waits for
+  the line at most one `Timeout`; past that it is dropped, never sent late
+  (a trigger sent late fires late). It is logged at Warn, one line per press
+  naming its source and tag (`press dropped, line busy`), and counted in the
+  source's `droppedEvents`, which the status page shows as `late commands
+  dropped`. A release (FALSE) is retried, never dropped.
+- **Bit writes** (`bit:N`) read the register again after any hold before they
+  write, so the value they merge into is never a Timeout old.
+- **Reconnect and retry bounds.** One dial per link; `retrymin` and `retrymax`
+  are the smallest the sources set (`naut check` warns when they differ, naming
+  both). The dial timeout is the largest source timeout.
+
 
 ## 3. Read plan: block reads instead of one request per variable
 
@@ -271,8 +320,9 @@ health") becomes **all drivers healthy**. ≈1 day; unblocks any second bus.
 | `tags` | regenerate the tag file only (mirrors `eip tags`) |
 
 The device map is ordinary content when written for generic devices (a
-submersible-pump VFD, a remote-I/O rack — public register-map shapes) and
-lives in `examples/lift-station/devices.yaml`.
+submersible-pump VFD, a remote-I/O rack — public register-map shapes). The
+golden test's `cmd/naut/testdata/modbus/devices.yaml` is one; lift-station's moved
+to an I/O list (io-list.md §12).
 
 ## 7. Testing
 
@@ -292,8 +342,9 @@ lives in `examples/lift-station/devices.yaml`.
    `testdata/devices.yaml` → the three files byte-for-byte; `st.Parse` +
    `st.Lower` the generated `modbus_types.st`.
 4. **`examples/lift-station`'s field build** (`field.yaml`) — a two-VFD,
-   one-remote-I/O-rack project, `naut check -m field.yaml` in CI on every
-   push (see `.github/workflows/ci.yml`).
+   one-remote-I/O-rack project whose Modbus bindings come from its I/O list,
+   `naut check -m field.yaml` in CI on every push (see
+   `.github/workflows/ci.yml`).
 5. **A foreign implementation, in CI.** Everything above tests our encoder
    against our decoder. A pymodbus server seeded with known raw words for every
    format in both word orders, plus an unimplemented range answering exception

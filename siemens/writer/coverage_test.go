@@ -316,23 +316,6 @@ func TestBitStringArithmetic(t *testing.T) {
 		"#w := UINT_TO_WORD(LINT_TO_UINT(((UINT_TO_LINT(WORD_TO_UINT(#w AND #v)) + 1) MOD LINT#65536 + LINT#65536) MOD LINT#65536));")
 }
 
-// TestSFCIsAGap: an SFC program is the writer's gap (#1302), not a parse
-// error, and its PROGRAM name still reads for the task.
-func TestSFCIsAGap(t *testing.T) {
-	src := "PROGRAM Seq\nVAR_EXTERNAL Go : BOOL; END_VAR\nSFC\n  INITIAL_STEP Idle:\n  END_STEP\nEND_SFC\nEND_PROGRAM\n"
-	p := Program{Path: "seq.sfc", Source: src}
-	if name, err := ProgramName(p); err != nil || name != "Seq" {
-		t.Fatalf("ProgramName = %q, %v", name, err)
-	}
-	_, diags, err := Write(Input{Programs: []Program{p}, Tasks: []Task{{Name: "main", Program: "Seq", Interval: time.Second}}})
-	if err != nil || len(diags) == 0 || diags[0].Rule != "siemens/sfc" || !strings.Contains(diags[0].Message, "(#1302)") {
-		t.Fatalf("%v %v", diags, err)
-	}
-	if got := ExternalTypes([]Program{p}); got["go"] != "BOOL" {
-		t.Errorf("ExternalTypes = %v", got)
-	}
-}
-
 // TestExternalTypes: the type each program binds a tag as, from VAR_EXTERNAL
 // and VAR_GLOBAL, ladder included.
 func TestExternalTypes(t *testing.T) {
@@ -348,8 +331,8 @@ func TestExternalTypes(t *testing.T) {
 // TestLibraryNamesAreWritten: the writer lowers a program with the
 // project's library ahead of it, as naut check does, so a function, block
 // or constant the library declares compiles, and the writer writes it
-// (#1301); nautilus's PID, which has no TIA instruction, is still its gap;
-// a name no source declares is nautilus's own refusal.
+// (#1301), nautilus's PID too (D2: its own SCL block, pid.go); a name no
+// source declares is nautilus's own refusal.
 func TestLibraryNamesAreWritten(t *testing.T) {
 	src := "PROGRAM P\nVAR a : REAL; END_VAR\na := Scale(a);\nEND_PROGRAM\n"
 	lib := "FUNCTION Scale : REAL\nVAR_INPUT x : REAL; END_VAR\nScale := x * 2.0;\nEND_FUNCTION\n"
@@ -365,9 +348,9 @@ func TestLibraryNamesAreWritten(t *testing.T) {
 	if _, diags, _ := Write(Input{Programs: []Program{{Path: "p.st", Source: "PROGRAM P\nVAR h : Hold; END_VAR\nh(x := TRUE);\nEND_PROGRAM\n", Libs: []string{fb}}}}); len(diags) != 0 {
 		t.Errorf("a library block: %v", diags)
 	}
-	// A block of nautilus's own library with no TIA instruction (#1301, D2).
-	_, diags, _ := Write(Input{Programs: []Program{{Path: "p.st", Source: "PROGRAM P\nVAR c : PID; END_VAR\nEND_PROGRAM\n"}}})
-	if len(diags) != 1 || diags[0].Line != 2 || !strings.Contains(diags[0].Message, "nautilus's function block PID yet (#1301)") {
+	// nautilus's PID, which TIA has no instruction for: its own block (D2).
+	out, diags, _ := Write(Input{Programs: []Program{{Path: "p.st", Source: "PROGRAM P\nVAR c : PID; END_VAR\nEND_PROGRAM\n"}}})
+	if len(diags) != 0 || !strings.Contains(fileOf(t, out, "P.scl"), "      c : \"PID\";\n") {
 		t.Errorf("PID: %v", diags)
 	}
 	_, diags, _ = Write(Input{Programs: []Program{{Path: "p.st", Source: src, Libs: []string{"(* Scale is mentioned here *)\nFUNCTION Scaled : REAL\nVAR_INPUT Scale : REAL; END_VAR\nScaled := Scale;\nEND_FUNCTION\n"}}}})
@@ -382,18 +365,21 @@ func TestLibraryNamesAreWritten(t *testing.T) {
 // collision, a task TIA cannot run) keep their wording.
 func TestEveryGapNamesItsIssue(t *testing.T) {
 	// The writer-coverage issues filed for #789, B to G and the rest.
-	issues := map[string]bool{"#1299": true, "#1300": true, "#1301": true, "#1302": true, "#1303": true, "#1304": true, "#1305": true}
+	issues := map[string]bool{"#1299": true, "#1300": true, "#1301": true, "#1303": true, "#1305": true, "#1375": true}
 	ref := regexp.MustCompile(`yet \((#\d+)(?:, (#\d+))?\)`)
 	notGaps := map[string]bool{"siemens/nautilus": true, "siemens/name": true, "siemens/program": true}
 	var diags []Diag
 	for _, src := range []string{
-		"PROGRAM P\nVAR s : STRING; t : LTIME; x : ARRAY[1..2] OF INT; d : DT; END_VAR\nEND_PROGRAM\n",
+		"PROGRAM P\nVAR s : WSTRING; t : LTIME; x : ARRAY[1..2] OF TON; END_VAR\nEND_PROGRAM\n",
+		"PROGRAM P\nVAR a : ARRAY[1..2] OF INT; i : INT; END_VAR\nREPEAT i := i + 1; UNTIL a[i] > 0 END_REPEAT;\nEND_PROGRAM\n",
 		"PROGRAM P\nFUNCTION_BLOCK H\nVAR RETAIN n : INT; END_VAR\nEND_FUNCTION_BLOCK\nVAR h : H; END_VAR\nh();\nEND_PROGRAM\n",
-		"PROGRAM P\nVAR a, b : TIME; r, q : REAL; u : ULINT; END_VAR\na := a + b;\nr := r MOD q;\nu := u + 1;\na := T#1500us;\nEND_PROGRAM\n",
-		"PROGRAM P\nVAR a : INT; r : REAL; t : TON; END_VAR\nr := ATAN2(r, r);\nt(IN := TRUE, PT := INT_TO_TIME(a + 1));\nEND_PROGRAM\n",
-		"PROGRAM P\nVAR a : LTIME; END_VAR\nEND_PROGRAM\n",
-		"TYPE Mode : (Run, Stop); END_TYPE\nPROGRAM P\nVAR a : INT; END_VAR\nEND_PROGRAM\n",
+		"PROGRAM P\nVAR a, b : TIME; r, q : REAL; u : ULINT; END_VAR\na := a + b;\nr := r MOD q;\nu := u + 1;\na := ABS(a);\nEND_PROGRAM\n",
+		"PROGRAM P\nVAR t : ARRAY[0..1] OF TON; END_VAR\nt[0](IN := TRUE, PT := T#1s);\nEND_PROGRAM\n",
+		"PROGRAM P\nVAR a : INT; c : CTU; END_VAR\nc(CU := TRUE, PV := a + 1);\nEND_PROGRAM\n",
+		"PROGRAM P\nVAR w : WSTRING; END_VAR\nEND_PROGRAM\n",
+		"TYPE Mode : (Run, Stop); END_TYPE\nPROGRAM P\nVAR a : Mode; s : STRING; END_VAR\ns := TO_STRING(a);\nEND_PROGRAM\n",
 		"FUNCTION F : INT\nF := 1;\nEND_FUNCTION\nPROGRAM P\nVAR a : INT; END_VAR\na := F();\nEND_PROGRAM\n",
+		"PROGRAM P\nVAR r : REAL; s : STRING; END_VAR\ns := REAL_TO_STRING(r);\nEND_PROGRAM\n",
 	} {
 		_, d, err := Write(Input{Programs: []Program{{Path: "p.st", Source: src}}, Tasks: []Task{{Name: "main", Program: "P", Interval: time.Second}}})
 		if err != nil {
@@ -401,7 +387,7 @@ func TestEveryGapNamesItsIssue(t *testing.T) {
 		}
 		diags = append(diags, d...)
 	}
-	_, d, _ := Write(Input{Globals: []Global{{Name: "Name", Type: "STRING"}}})
+	_, d, _ := Write(Input{Globals: []Global{{Name: "Name", Type: "WSTRING"}}})
 	diags = append(diags, d...)
 	_, d, _ = Write(Input{Globals: []Global{{Name: "A", Type: "ARRAY[1..2] OF REAL", Start: []any{1.0, 2.0}}}})
 	diags = append(diags, d...)
@@ -426,7 +412,7 @@ func TestEveryGapNamesItsIssue(t *testing.T) {
 		}
 		gaps++
 	}
-	if gaps < 11 {
+	if gaps < 12 {
 		t.Errorf("only %d gaps exercised: %v", gaps, diags)
 	}
 }
@@ -476,7 +462,7 @@ func TestDivergencesAreWarnedWhereTheyBite(t *testing.T) {
 	}
 
 	// A refused program still reports its warnings.
-	out, diags, _ = Write(Input{Programs: []Program{{Path: "p.st", Source: "PROGRAM P\nVAR a, k : INT; r : REAL; END_VAR\na := MUX(k, a, 1);\nr := ATAN2(r, r);\nEND_PROGRAM\n"}}})
+	out, diags, _ = Write(Input{Programs: []Program{{Path: "p.st", Source: "PROGRAM P\nVAR a, k : INT; r : REAL; END_VAR\na := MUX(k, a, 1);\nr := r MOD r;\nEND_PROGRAM\n"}}})
 	if len(diags) == 0 || len(out.Warnings) != 1 || len(out.Files) != 0 {
 		t.Errorf("refused: diags %v, warnings %v", diags, out.Warnings)
 	}
@@ -515,10 +501,12 @@ func TestWarningsPointAtTheDiagramLine(t *testing.T) {
 	}
 }
 
-// TestReviewFixes: a long bitwise chain types in linear time; a REAL
-// division's INT operand inside a wide comparison converts once; a bit
-// string compared with an integer compares 64-bit values, as nautilus
-// does; MIN/MAX/LIMIT of bit strings are a gap.
+// TestReviewFixes: a long bitwise chain types in linear time, and is
+// written converted once each way, so it stays inside TIA's 7 nested
+// calls at any length (#1374), with its grouping kept; a REAL division's
+// INT operand inside a wide comparison converts once; a bit string
+// compared with an integer compares 64-bit values, as nautilus does;
+// MIN/MAX/LIMIT of bit strings are a gap.
 func TestReviewFixes(t *testing.T) {
 	chain := "a" + strings.Repeat(" AND b", 40)
 	start := time.Now()
@@ -526,7 +514,10 @@ func TestReviewFixes(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("a chain of 41 ANDs took %s", d)
 	}
-	wantLines(t, scl, "WORD_TO_INT(INT_TO_WORD(WORD_TO_INT(")
+	wantLines(t, scl, "#a := WORD_TO_INT(INT_TO_WORD(#a)"+strings.Repeat(" AND INT_TO_WORD(#b)", 40)+");")
+	scl, _ = write(t, "PROGRAM P\nVAR a, b : INT; END_VAR\na := (a OR b) AND (b XOR a);\nb := a AND 255 OR b XOR a;\nEND_PROGRAM\n")
+	wantLines(t, scl, "#a := WORD_TO_INT((INT_TO_WORD(#a) OR INT_TO_WORD(#b)) AND (INT_TO_WORD(#b) XOR INT_TO_WORD(#a)));",
+		"#b := WORD_TO_INT(INT_TO_WORD(#a) AND WORD#16#FF OR INT_TO_WORD(#b) XOR INT_TO_WORD(#a));")
 
 	scl, _ = write(t, "PROGRAM P\nVAR a, b : INT; r : REAL; w : WORD; q : BOOL; END_VAR\nq := (a + b) > r / a;\nq := a = w;\nEND_PROGRAM\n")
 	wantLines(t, scl, `B := INT_TO_REAL(#a))`, "#q := INT_TO_LINT(#a) = UINT_TO_LINT(WORD_TO_UINT(#w));")
@@ -537,5 +528,71 @@ func TestReviewFixes(t *testing.T) {
 	_, diags, _ := Write(Input{Programs: []Program{{Path: "p.st", Source: "PROGRAM P\nVAR w, v : WORD; END_VAR\nw := MAX(w, v);\nEND_PROGRAM\n"}}})
 	if len(diags) != 1 || !strings.Contains(diags[0].Message, "MAX of bit strings yet (#1305)") {
 		t.Errorf("MAX of WORDs: %v", diags)
+	}
+}
+
+// TestRealTimeConversionsGoThroughDINT: TIA V21 has no REAL or LREAL
+// conversion to or from TIME (lift-station's PumpSequence hit it), so the
+// writer goes through DINT, TIA's TIME being a DINT of milliseconds, for
+// a constant that fits; anything else goes through LINT and is saturated
+// and warned as any TIME store (#1304), the CPU's TIME being 32-bit.
+func TestRealTimeConversionsGoThroughDINT(t *testing.T) {
+	scl, out := write(t, "PROGRAM P\nVAR r : REAL; l : LREAL; t : TIME; END_VAR\nt := REAL_TO_TIME(r * 1000.0);\nt := LREAL_TO_TIME(l);\nr := TIME_TO_REAL(t);\nl := TIME_TO_LREAL(t);\nt := TO_TIME(r);\nt := REAL_TO_TIME(1500.0);\nEND_PROGRAM\n")
+	wantLines(t, scl,
+		"#t := LINT_TO_TIME(LIMIT(MN := LINT#-2147483648, IN := REAL_TO_LINT(#r * 1000.0), MX := LINT#2147483647));",
+		"#t := LINT_TO_TIME(LIMIT(MN := LINT#-2147483648, IN := LREAL_TO_LINT(#l), MX := LINT#2147483647));",
+		"#r := DINT_TO_REAL(TIME_TO_DINT(#t));",
+		"#l := DINT_TO_LREAL(TIME_TO_DINT(#t));",
+		"#t := LINT_TO_TIME(LIMIT(MN := LINT#-2147483648, IN := REAL_TO_LINT(#r), MX := LINT#2147483647));",
+		"#t := DINT_TO_TIME(REAL_TO_DINT(1500.0));")
+	var lines []int
+	for _, w := range out.Warnings {
+		if w.Rule == TimeRangeRule && strings.Contains(w.Message, "32-bit milliseconds") {
+			lines = append(lines, w.Line)
+		}
+	}
+	if fmt.Sprint(lines) != "[3 4 7]" {
+		t.Errorf("TIME range warnings on lines %v, want [3 4 7]: %v", lines, out.Warnings)
+	}
+	// A constant beyond the CPU's 32-bit TIME is refused, as T#35d is:
+	// nautilus has the right TIME and the CPU cannot hold it.
+	for _, c := range []string{"3.0E9", "-2147483649.0"} {
+		_, diags, err := Write(Input{Programs: []Program{{Path: "p.st", Source: "PROGRAM P\nVAR t : TIME; END_VAR\nt := REAL_TO_TIME(" + c + ");\nEND_PROGRAM\n"}}, BlockPrefix: "naut_"})
+		if err != nil || len(diags) == 0 || diags[0].Rule != "siemens/time" || !strings.Contains(diags[0].Message, "beyond the CPU's TIME (32-bit") || strings.Contains(diags[0].Message, "#1304") {
+			t.Errorf("REAL_TO_TIME(%s): %v %v", c, diags, err)
+		}
+	}
+	scl, _ = write(t, "PROGRAM P\nVAR t : TIME; END_VAR\nt := REAL_TO_TIME(-2147483648.0);\nEND_PROGRAM\n")
+	wantLines(t, scl, "#t := DINT_TO_TIME(REAL_TO_DINT(-2147483648.0));")
+}
+
+// A read of a runtime system tag is refused by name, at its line, not as
+// a generic undeclared identifier (#1808).
+func TestRuntimeSystemTagReadIsRefusedByName(t *testing.T) {
+	for _, tag := range []string{"__SubstitutesUnacked", "__Substitute_Expired", "__Substitute_Fault", "LS_1__Substituted"} {
+		src := "PROGRAM P\nVAR a : BOOL; END_VAR\na := NOT " + tag + ";\nEND_PROGRAM\n"
+		_, diags, _ := Write(Input{Programs: []Program{{Path: "p.st", Source: src}}})
+		if len(diags) != 1 || diags[0].Rule != "siemens/nautilus" || diags[0].Line != 3 ||
+			!strings.Contains(diags[0].Message, tag+" is a nautilus runtime system tag") ||
+			!strings.Contains(diags[0].Message, "Siemens target does not provide it yet (#1808)") ||
+			strings.Contains(diags[0].Message, "undeclared") {
+			t.Errorf("%s: %v", tag, diags)
+		}
+	}
+	// A variable the program declares itself under such a name is its own.
+	src := "PROGRAM P\nVAR a : BOOL; __Substitute_Fault : BOOL; END_VAR\na := __Substitute_Fault;\nEND_PROGRAM\n"
+	if _, diags, _ := Write(Input{Programs: []Program{{Path: "p.st", Source: src}}}); len(diags) != 0 {
+		t.Errorf("declared: %v", diags)
+	}
+}
+
+// A manifest tag a user named with the suffix is theirs, not the runtime's.
+func TestManifestTagWithSystemSuffixIsNotRefused(t *testing.T) {
+	src := "PROGRAM P\nVAR a : BOOL; END_VAR\na := Pump__Substituted;\nEND_PROGRAM\n"
+	in := Input{Globals: []Global{{Name: "Pump__Substituted", Type: "BOOL"}}, Programs: []Program{{Path: "p.st", Source: src}}}
+	for _, d := range func() []Diag { _, d, _ := Write(in); return d }() {
+		if strings.Contains(d.Message, "system tag") {
+			t.Errorf("refused a user tag: %v", d)
+		}
 	}
 }

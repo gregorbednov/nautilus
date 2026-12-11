@@ -30,6 +30,7 @@ type TextEdit struct {
 // EditOp is one structural edit, addressed by render-model ids:
 //
 //	setLiteral  Node (a k: constant chip), Value
+//	setPinLiteral  To/ToPin, Value
 //	toggleNot   To/ToPin (+From/FromPin to disambiguate fan-in)
 //	rewire      To/ToPin (+From/FromPin), Source node id (+SourcePin for FBs)
 //	rename      Node (b:w.* wire or f:* instance), NewName
@@ -95,9 +96,47 @@ func ApplyEdit(src string, op EditOp, libs ...string) ([]TextEdit, error) {
 	if err != nil {
 		return nil, err
 	}
+	edits, err := b.applyOp(op)
+	if err == nil && len(edits) > 0 && b.refsLegacy && !b.refsWritten {
+		// Imported before the literal-refs list: this edit writes it, from
+		// the placed literals as they were, before a drag or an auto
+		// layout could change which literals are placed (literalrefs.go).
+		if lay, lerr := b.writeLiteralRefs(b.m.LiteralRefs); lerr == nil {
+			edits = append(edits, lay...)
+		}
+	}
+	if err != nil || len(edits) == 0 || !b.literalKeysMigrated {
+		return edits, err
+	}
+	// The file's @layout still has ordinal literal keys (k:0, …), read
+	// against this text: store them by consumer now, with this edit, before
+	// one that adds or removes a literal shifts what the ordinals name.
+	for _, e := range edits {
+		if e.EndLine >= b.layoutStart && e.Line <= b.layoutEnd+1 {
+			return edits, nil // the op wrote the block itself, from b.layout
+		}
+	}
+	lay, err := b.writeLayout(b.layout)
+	if err != nil {
+		return edits, nil
+	}
+	return append(edits, lay...), nil
+}
+
+// applyOp is ApplyEdit's op on a built model.
+func (b *modelBuilder) applyOp(op EditOp) ([]TextEdit, error) {
 	switch op.Type {
 	case "setLiteral":
 		return b.opSetLiteral(op)
+	case "setPinLiteral":
+		if !nativeInstructions {
+			break
+		}
+		value := strings.TrimSpace(op.Value)
+		if !isLiteral(value) {
+			return nil, fmt.Errorf("fbd edit: %q is not a literal value", value)
+		}
+		return b.rewireInput(op, value)
 	case "toggleNot":
 		return b.opToggleNot(op)
 	case "rewire":
@@ -113,6 +152,8 @@ func ApplyEdit(src string, op EditOp, libs ...string) ([]TextEdit, error) {
 		return nil, nil // already a POU — nothing to seed
 	case "insertStatement":
 		return b.opInsert(op)
+	case "literalRef":
+		return b.opLiteralRef(op)
 	case "setLayout":
 		return b.opSetLayout(op)
 	case "clearLayout":
@@ -238,32 +279,63 @@ func (b *modelBuilder) opRewire(op EditOp) ([]TextEdit, error) {
 	if strings.HasPrefix(op.To, "g:out.") {
 		return b.wireGhostCoil(op)
 	}
-	e, err := b.findEdge(op)
-	if err != nil {
-		// Dropping a wire on a currently-unwired FB input pin ADDS the named
-		// argument to the call — how a freshly inserted block gets hooked up.
-		if strings.HasPrefix(op.To, "f:") && strings.Contains(err.Error(), "no connection") {
-			return b.wireNewFBPin(op)
-		}
-		if strings.EqualFold(op.ToPin, "EN") && strings.Contains(err.Error(), "no connection") {
-			return b.wireNewEN(op)
-		}
-		return nil, err
-	}
 	ref, err := b.refText(op.Source, op.SourcePin)
 	if err != nil {
 		return nil, err
 	}
+	return b.rewireInput(op, ref)
+}
+
+func (b *modelBuilder) rewireInput(op EditOp, ref string) ([]TextEdit, error) {
+	e, err := b.findEdge(op)
+	if err != nil {
+		// Dropping a wire on a currently-unwired FB input pin ADDS the named
+		// argument to the call — how a freshly inserted block gets hooked up.
+		var edits []TextEdit
+		switch {
+		case strings.HasPrefix(op.To, "f:") && strings.Contains(err.Error(), "no connection"):
+			edits, err = b.wireNewFBPin(op, ref)
+		case strings.EqualFold(op.ToPin, "EN") && strings.Contains(err.Error(), "no connection"):
+			edits, err = b.wireNewEN(op, ref)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return append(edits, b.ghostConsumed(op.Source)...), nil
+	}
 	if ref == e.Arg.Text {
 		return nil, nil
 	}
+	// The read at this place is now another source: an own box Studio drew
+	// for the old one goes (ownboxes.go).
+	own := "k:" + e.At
+	dropOwn := func(already func(string) (string, bool)) []TextEdit {
+		if _, ok := b.own["r:"+e.At]; !ok || e.At == "" {
+			return nil
+		}
+		if already != nil {
+			if _, keep := already(own); !keep {
+				return nil // the layout remap drops it
+			}
+		}
+		return b.remapOwnBoxes(func(id string) (string, bool) { return id, id != own })
+	}
 	// A ghost source just became real text: its pin moves to the real chip id.
-	return append([]TextEdit{spanEdit(e.Arg, ref)}, b.ghostConsumed(op.Source)...), nil
+	if lay := b.ghostConsumed(op.Source); lay != nil {
+		return append(append([]TextEdit{spanEdit(e.Arg, ref)}, lay...), dropOwn(nil)...), nil
+	}
+	// A literal rewired away from its pin takes its layout entry along, or
+	// a literal put there later would inherit its place.
+	if strings.HasPrefix(e.From, "k:") {
+		drop := idPrefixDrop(e.From)
+		return append(append([]TextEdit{spanEdit(e.Arg, ref)}, b.remapLayout(drop)...), dropOwn(drop)...), nil
+	}
+	return append([]TextEdit{spanEdit(e.Arg, ref)}, dropOwn(nil)...), nil
 }
 
 // wireNewFBPin appends "PIN := ref" to an FB call for a pin that has no
 // argument yet.
-func (b *modelBuilder) wireNewFBPin(op EditOp) ([]TextEdit, error) {
+func (b *modelBuilder) wireNewFBPin(op EditOp, ref string) ([]TextEdit, error) {
 	inst := strings.TrimPrefix(op.To, "f:")
 	fbNode, ok := b.nodes[op.To]
 	if !ok {
@@ -279,15 +351,15 @@ func (b *modelBuilder) wireNewFBPin(op EditOp) ([]TextEdit, error) {
 	if !valid {
 		return nil, fmt.Errorf("fbd edit: %s has no input pin %q", inst, op.ToPin)
 	}
-	ref, err := b.refText(op.Source, op.SourcePin)
-	if err != nil {
-		return nil, err
-	}
 	for _, n := range b.nl.nodes {
-		if n.isCall && n.inst == inst && len(n.args) > 0 {
-			l, c := n.args[len(n.args)-1].val.end()
-			return append([]TextEdit{{Line: l, Col: c, EndLine: l, EndCol: c,
-				NewText: ", " + op.ToPin + " := " + ref}}, b.ghostConsumed(op.Source)...), nil
+		if n.isCall && n.inst == inst {
+			l, c := n.close.line, n.close.col
+			text := op.ToPin + " := " + ref
+			if len(n.args) > 0 {
+				l, c = n.args[len(n.args)-1].val.end()
+				text = ", " + text
+			}
+			return []TextEdit{{Line: l, Col: c, EndLine: l, EndCol: c, NewText: text}}, nil
 		}
 	}
 	return nil, fmt.Errorf("fbd edit: %s has no call statement to extend", inst)
@@ -295,22 +367,17 @@ func (b *modelBuilder) wireNewFBPin(op EditOp) ([]TextEdit, error) {
 
 // wireNewEN binds a function block's EN (its execution control) for the
 // first time: `EN := ref` goes in first, where the diagram draws the pin.
-func (b *modelBuilder) wireNewEN(op EditOp) ([]TextEdit, error) {
+func (b *modelBuilder) wireNewEN(op EditOp, ref string) ([]TextEdit, error) {
 	call, ok := b.exprOf[op.To]
 	if !ok {
 		return nil, fmt.Errorf("fbd edit: %q has no EN to wire", op.To)
-	}
-	ref, err := b.refText(op.Source, op.SourcePin)
-	if err != nil {
-		return nil, err
 	}
 	text := "EN := " + ref
 	if len(call.items) > 0 {
 		text += ", "
 	}
 	at := call.open
-	return append([]TextEdit{{Line: at.line, Col: at.col, EndLine: at.line, EndCol: at.col, NewText: text}},
-		b.ghostConsumed(op.Source)...), nil
+	return []TextEdit{{Line: at.line, Col: at.col, EndLine: at.line, EndCol: at.col, NewText: text}}, nil
 }
 
 // refText is the netlist expression that reads a node's output: the variable
@@ -321,7 +388,12 @@ func (b *modelBuilder) refText(nodeID, pin string) (string, error) {
 		return "", fmt.Errorf("fbd edit: unknown source %q", nodeID)
 	}
 	switch n.Kind {
-	case "input", "coil":
+	case "input":
+		if n.Wire != "" {
+			return n.Wire, nil
+		}
+		return n.Label, nil
+	case "coil":
 		return n.Label, nil
 	case "fb":
 		if pin == "" {
@@ -411,7 +483,15 @@ func (b *modelBuilder) renameWire(name, newName string) ([]TextEdit, error) {
 			edits = append(edits, posEdit(r.exprPos, newName))
 		}
 	})
-	edits = append(edits, b.remapLayout(idPrefixRewrite("b:w."+name, "b:w."+newName))...)
+	// The wire's block and the literals read into it (k:w.<name>.<i>)
+	// are keyed by its name.
+	wireRewrite := idPrefixRewrite("b:w."+name, "b:w."+newName)
+	litRewrite := idPrefixRewrite("k:w."+name, "k:w."+newName)
+	edits = append(edits, b.remapLayout(func(id string) (string, bool) {
+		id, _ = wireRewrite(id)
+		id, _ = litRewrite(id)
+		return id, true
+	})...)
 	return edits, nil
 }
 
@@ -433,7 +513,7 @@ func idPrefixRewrite(oldPrefix, newPrefix string) func(string) (string, bool) {
 func idPrefixDrop(prefixes ...string) func(string) (string, bool) {
 	return func(id string) (string, bool) {
 		for _, p := range prefixes {
-			if id == p || strings.HasPrefix(id, p+".") || strings.HasPrefix(id, p+"#") {
+			if id == p || strings.HasPrefix(id, p+".") || strings.HasPrefix(id, p+"#") || strings.HasPrefix(id, p+"~") {
 				return "", false
 			}
 		}
@@ -477,9 +557,11 @@ func (b *modelBuilder) renameInstance(inst, newName string) ([]TextEdit, error) 
 	})
 	instRewrite := idPrefixRewrite("f:"+inst, "f:"+newName)
 	argRewrite := idPrefixRewrite("b:f."+inst, "b:f."+newName)
+	litRewrite := idPrefixRewrite("k:f."+inst, "k:f."+newName)
 	edits = append(edits, b.remapLayout(func(id string) (string, bool) {
 		id, _ = instRewrite(id)
 		id, _ = argRewrite(id)
+		id, _ = litRewrite(id)
 		return id, true
 	})...)
 	return edits, nil
@@ -604,6 +686,13 @@ func (b *modelBuilder) opDeleteNodes(ids []string) ([]TextEdit, error) {
 		_, _, err := b.deleteTargets(rideAlong[0])
 		return nil, err
 	}
+	// A deleted statement's literals (k:w.hot.1 of b:w.hot) go with it, or
+	// a later statement of the same name would inherit their positions.
+	for _, d := range drop {
+		if rest, ok := strings.CutPrefix(d, "b:"); ok {
+			drop = append(drop, "k:"+rest)
+		}
+	}
 	dropFn := idPrefixDrop(drop...)
 	return append(mergeDeletes(edits), b.remapLayout(func(id string) (string, bool) {
 		nid, keep := dropFn(id)
@@ -661,6 +750,13 @@ func mergeDeletes(edits []TextEdit) []TextEdit {
 // the layout-id prefixes the deletion orphans.
 func (b *modelBuilder) deleteTargets(id string) ([]TextEdit, []string, error) {
 	switch {
+	case nativeInstructions && strings.HasPrefix(id, "b:n."):
+		for _, n := range b.nl.nodes {
+			if n.native && nativeNodeID(n) == id {
+				return []TextEdit{b.deleteSpan(n.span)}, []string{id}, nil
+			}
+		}
+		return nil, nil, fmt.Errorf("fbd edit: no such CJ1 instruction %q", id)
 	case strings.HasPrefix(id, "b:w."):
 		name := strings.TrimPrefix(id, "b:w.")
 		span, ok := b.nl.wireSpan[name]
@@ -802,16 +898,19 @@ func (b *modelBuilder) opDisconnect(op EditOp) ([]TextEdit, error) {
 				if a.pin != op.ToPin {
 					continue
 				}
+				// The pin's literal (k:f.t1.PT) and inline blocks go with it,
+				// or a literal put there later would inherit their place.
+				lay := b.remapLayout(idPrefixDrop("k:f."+inst+"."+a.pin, "b:f."+inst+"."+a.pin))
 				if len(n.args) == 1 {
 					// The call needs an argument list to stay parseable — a
 					// placeholder leaves the open pin as a diagnostic.
 					l, c := n.args[i].val.pos()
 					el, ec := n.args[i].val.end()
-					return []TextEdit{posEdit(exprPos{l, c, el, ec}, "_")}, nil
+					return append([]TextEdit{posEdit(exprPos{l, c, el, ec}, "_")}, lay...), nil
 				}
-				return []TextEdit{argRemoval(i, len(n.args),
+				return append([]TextEdit{argRemoval(i, len(n.args),
 					func(j int) exprPos { return n.args[j].pinPos },
-					func(j int) expr { return n.args[j].val })}, nil
+					func(j int) expr { return n.args[j].val })}, lay...), nil
 			}
 		}
 		return nil, fmt.Errorf("fbd edit: %s has no argument for pin %q", inst, op.ToPin)
@@ -855,7 +954,12 @@ func (b *modelBuilder) opDisconnect(op EditOp) ([]TextEdit, error) {
 		}
 		if strings.EqualFold(op.ToPin, "EN") {
 			// Unbinding EN: the block runs every scan again (EN = TRUE).
-			return removeItem(func(it argItem) bool { return it.pin == "EN" })
+			edits, err := removeItem(func(it argItem) bool { return it.pin == "EN" })
+			if err != nil {
+				return nil, err
+			}
+			rest := strings.TrimPrefix(op.To, "b:")
+			return append(edits, b.remapLayout(idPrefixDrop("k:"+rest+".en", "b:"+rest+".en"))...), nil
 		}
 		idx := -1
 		for i, p := range b.pinsOf(call) {
@@ -872,14 +976,21 @@ func (b *modelBuilder) opDisconnect(op EditOp) ([]TextEdit, error) {
 			// placeholder — removing the arg would silently shift the others.
 			l, c := call.args[idx].pos()
 			el, ec := call.args[idx].end()
-			return []TextEdit{posEdit(exprPos{l, c, el, ec}, "_")}, nil
+			return append([]TextEdit{posEdit(exprPos{l, c, el, ec}, "_")},
+				b.remapLayout(argKeyRewrite(op.To, idx, false))...), nil
 		}
 		target := call.args[idx]
-		return removeItem(func(it argItem) bool {
+		edits, err := removeItem(func(it argItem) bool {
 			l, c := it.val.pos()
 			tl, tc := target.pos()
 			return l == tl && c == tc && it.pin != "EN" && it.pin != "ENO"
 		})
+		if err != nil {
+			return nil, err
+		}
+		// The later arguments move down one place in the text; their
+		// literals' and inline blocks' ids (keyed by place) move with them.
+		return append(edits, b.remapLayout(argKeyRewrite(op.To, idx, true))...), nil
 	}
 }
 

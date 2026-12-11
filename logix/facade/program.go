@@ -29,16 +29,27 @@ import (
 // command that does it.
 //
 // POST /api/logix/deploy is the same flow with its progress streamed, and
-// the one route to a DOWNLOAD from the editor: {mode: "online"|"download",
-// source, baseHash, programMode, resetValues, yes}. A download stops the
-// controller and, unless resetValues is set, keeps its tag values (the
-// rule is logix/deploy's PlanValues), so
-// it needs "yes": true in the body — the extension sends it only after a
-// modal that says so — and it is never what the plain PUT does. The answer
-// is NDJSON: {"event":"progress","message":…} lines as the deploy logs,
-// then one {"event":"done",…report} or {"event":"error","status":…,
-// "error":…}. Refusals that need no controller (a stale base, a deploy
-// already running, no "yes") are ordinary HTTP errors before the stream.
+// the one route to a DOWNLOAD from the editor: {mode: "online"|"plan"|
+// "download", source, baseHash, programMode, resetValues, removeModules,
+// confirm, plan}. A download stops the controller and, unless resetValues
+// is set, keeps its tag values (logix/deploy's PlanValues), so it goes in
+// two steps (Logix part 4): mode "plan" builds the project and answers
+// with what the download will do (logix/deploy.DownloadPlan: the mode
+// change, the I/O modules, what is removed, the values kept and reset,
+// the logic differences) and its token; mode "download" must then carry
+// "confirm", the controller's name as the person typed it, and "plan",
+// the token of the plan they read. A wrong name, or a controller that no
+// longer matches the plan, is refused with nothing sent; a download
+// without them (an older extension's "yes": true) is refused before the
+// stream. It is never what the plain PUT does. The answer is NDJSON:
+// {"event":"progress","message":…} lines as the deploy logs, then one
+// {"event":"done",…report} or {"event":"error","status":…,"error":…}.
+// Refusals that need no controller (a stale base, a deploy already
+// running, no confirmation) are ordinary HTTP errors before the stream.
+//
+// POST /api/logix/run puts the controller back in Run after a verified
+// download from this plane, and only when it was in Run before it: the
+// editor's second confirmation.
 //
 // The headers go out at once, and the report goes out the moment the
 // deploy has verified. A download's stream may go on after its report:
@@ -56,6 +67,31 @@ type DownloadOptions struct {
 	// ResetValues starts every tag at the project's value instead of
 	// keeping the controller's.
 	ResetValues bool
+	// RemoveModules lets the download take away I/O modules the project
+	// does not list.
+	RemoveModules bool
+	// Confirm is the controller's name as the person typed it, and Plan
+	// the token of the plan they read (deploy.Options).
+	Confirm, Plan string
+	Requester
+}
+
+// Requester names who asked for a write, for its audit entry (#1795).
+type Requester struct {
+	// Caller is who the request acts as, in the journal's words
+	// (server.PrincipalOf: "anonymous", "token", "token:<name>",
+	// "user:<name>" or "oidc:<name>"), and From its remote address. Both
+	// name; neither authorizes.
+	Caller, From string
+}
+
+// requester names r.
+func (p *programPlane) requester(r *http.Request) Requester {
+	who := Requester{From: r.RemoteAddr}
+	if p.principal != nil {
+		who.Caller = p.principal(r)
+	}
+	return who
 }
 
 // ProgramPlane is the deployable program behind the program endpoints.
@@ -72,6 +108,14 @@ type ProgramPlane struct {
 	// controller — and reports. Nil leaves POST /api/logix/deploy's
 	// download mode refused.
 	Download func(ctx context.Context, src string, o DownloadOptions, progress func(string)) (*deploy.Report, error)
+	// Plan, when set, builds src and reports what a download of it would
+	// do (Report.Plan), touching nothing. Without it a download is
+	// refused: the person must see the plan first.
+	Plan func(ctx context.Context, src string, o DownloadOptions, progress func(string)) (*deploy.Report, error)
+	// RunAfter, when set, puts the controller back in Run and answers its
+	// mode (POST /api/logix/run). who names the request, for its audit
+	// entry (#1837): Caller and From as a download's.
+	RunAfter func(ctx context.Context, who Requester) (string, error)
 	// Warm, when set, runs after a download's report is sent, on the
 	// same stream: what the next online edit needs ready (the serve opens
 	// its online session here). The plane is free while it runs, so a
@@ -80,6 +124,9 @@ type ProgramPlane struct {
 	// Controller and CommPath name the target on GET /api/program, so a
 	// confirmation can say where a download goes.
 	Controller, CommPath string
+	// Language is the program's language, "ld" (the default), "st" or
+	// "fbd", as GET /api/program answers it (#1755).
+	Language string
 	// Timeout bounds one deploy (default 15 minutes).
 	Timeout time.Duration
 }
@@ -88,17 +135,40 @@ type programPlane struct {
 	cfg ProgramPlane
 	// auth is the server's authorization for perm (server.Authorize):
 	// an online edit needs edit, a download deploy (#708).
-	auth   func(r *http.Request, perm string) (int, string)
-	mu     sync.Mutex
-	source string
-	busy   bool
-	last   *deploy.Report
-	lastAt time.Time
+	auth func(r *http.Request, perm string) (int, string)
+	// principal names who r acts as (server.PrincipalOf); nil: unnamed.
+	principal func(r *http.Request) string
+	// deployed, when set, is told of each deploy that may have changed
+	// the controller: one that worked, or one whose outcome is in doubt.
+	deployed func()
+	mu       sync.Mutex
+	source   string
+	busy     bool
+	last     *deploy.Report
+	lastAt   time.Time
+	// runnable says the last deploy was a verified download of a
+	// controller that was in Run: POST /api/logix/run may put it back,
+	// until runnableUntil. Any deploy or plan that begins clears it, so a
+	// download that ends in doubt never leaves an earlier one's offer.
+	runnable      bool
+	runnableUntil time.Time
 }
+
+// runAfterWindow is how long after a verified download POST
+// /api/logix/run may put the controller back in Run.
+var runAfterWindow = 10 * time.Minute
 
 func sourceHash(src string) string {
 	sum := sha256.Sum256([]byte(src))
 	return hex.EncodeToString(sum[:6])
+}
+
+// language is the program's language for GET /api/program.
+func (p *programPlane) language() string {
+	if l := strings.ToLower(strings.TrimSpace(p.cfg.Language)); l != "" {
+		return l
+	}
+	return "ld"
 }
 
 // programInfo mirrors server's GET /api/program shape, with what is true
@@ -121,15 +191,19 @@ type programInfo struct {
 	Controller  string `json:"controller,omitempty"`
 	CommPath    string `json:"commPath,omitempty"`
 	CanDownload bool   `json:"canDownload"`
+	// CanPlan says downloads go plan first, with a typed confirmation
+	// (part 4): an extension that does not know it is refused.
+	CanPlan bool `json:"canPlan"`
 }
 
 func (p *programPlane) get(w http.ResponseWriter, _ *http.Request) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	info := programInfo{
-		Task: "main", POU: runtime.POUOf(p.source), Source: p.source, Language: "ld",
+		Task: "main", POU: runtime.POUOf(p.source), Source: p.source, Language: p.language(),
 		Hash: sourceHash(p.source), Editable: true,
-		Target: "logix", Controller: p.cfg.Controller, CommPath: p.cfg.CommPath, CanDownload: p.cfg.Download != nil,
+		Target: "logix", Controller: p.cfg.Controller, CommPath: p.cfg.CommPath, CanDownload: p.cfg.Download != nil && p.cfg.Plan != nil,
+		CanPlan: p.cfg.Plan != nil,
 	}
 	if !p.lastAt.IsZero() {
 		info.CompiledAt = p.lastAt.UnixMilli()
@@ -138,6 +212,42 @@ func (p *programPlane) get(w http.ResponseWriter, _ *http.Request) {
 		info.Error = "a deploy is in progress"
 	}
 	writeAny(w, http.StatusOK, info)
+}
+
+// auditTarget names what a program write acts on for the journal: the
+// controller, the hash it runs now, and a hash of the source sent (never
+// the source itself, which can be large).
+func (p *programPlane) auditTarget(deploy bool) func(*http.Request, []byte) server.AuditTarget {
+	return func(_ *http.Request, body []byte) server.AuditTarget {
+		var req struct {
+			Mode   string `json:"mode"`
+			Source string `json:"source"`
+		}
+		_ = json.Unmarshal(body, &req)
+		p.mu.Lock()
+		before := sourceHash(p.source)
+		p.mu.Unlock()
+		t := server.AuditTarget{Target: "main", Before: before}
+		if p.cfg.Controller != "" {
+			t.Target = p.cfg.Controller
+		}
+		if req.Source != "" {
+			sum := sha256.Sum256([]byte(req.Source))
+			t.After = hex.EncodeToString(sum[:6])
+			t.Detail = map[string]any{"sha256": hex.EncodeToString(sum[:]), "bytes": len(req.Source)}
+		}
+		if deploy {
+			if t.Detail == nil {
+				t.Detail = map[string]any{}
+			}
+			mode := "other" // the client's own words are never journalled
+			if req.Mode == "online" || req.Mode == "plan" || req.Mode == "download" {
+				mode = req.Mode
+			}
+			t.Detail["mode"] = mode
+		}
+		return t
+	}
 }
 
 func (p *programPlane) put(w http.ResponseWriter, r *http.Request) {
@@ -161,12 +271,27 @@ func (p *programPlane) put(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), p.timeout())
 	defer cancel()
 	rep, err := p.cfg.Deploy(ctx, req.Source, func(string) {})
+	p.changed(err)
 	if err != nil {
+		if outcomeUnknown(err) {
+			server.MarkOutcomeUnknown(w)
+		}
 		code, msg := deployError(err)
 		writeJSON(w, code, msg)
 		return
 	}
+	if rep.ModeWarning != "" {
+		server.JournalWarning(w, rep.ModeWarning)
+	}
 	writeAny(w, http.StatusOK, p.applied(req.Source, rep, started))
+}
+
+// changed tells deployed of a deploy that ended in err, unless err says
+// the controller was not touched.
+func (p *programPlane) changed(err error) {
+	if p.deployed != nil && (err == nil || outcomeUnknown(err)) {
+		p.deployed()
+	}
 }
 
 // begin claims the plane for one deploy, or answers why not: another
@@ -184,7 +309,7 @@ func (p *programPlane) begin(w http.ResponseWriter, baseHash string) bool {
 		})
 		return false
 	}
-	p.busy = true
+	p.busy, p.runnable = true, false
 	return true
 }
 
@@ -209,6 +334,8 @@ func (p *programPlane) applied(src string, rep *deploy.Report, started time.Time
 	p.source = src
 	p.last = rep
 	p.lastAt = time.Now()
+	p.runnable = rep.Applied == deploy.Download && rep.Verified && inRun(rep.ModeBefore) && !inRun(rep.ModeAfter)
+	p.runnableUntil = time.Now().Add(runAfterWindow)
 	hash := sourceHash(p.source)
 	p.mu.Unlock()
 	body := map[string]any{
@@ -218,6 +345,9 @@ func (p *programPlane) applied(src string, rep *deploy.Report, started time.Time
 	}
 	// valuesKept and resets are a download's: an online edit carries every
 	// value, so it has nothing to say about them (#391).
+	if rep.ModeWarning != "" {
+		body["modeWarning"] = rep.ModeWarning
+	}
 	if rep.Applied == deploy.Download {
 		body["resets"] = resets(rep)
 		body["valuesKept"] = valuesKept(rep)
@@ -226,14 +356,15 @@ func (p *programPlane) applied(src string, rep *deploy.Report, started time.Time
 }
 
 // resets are the tags whose values a download put back to the project's,
-// each with its reason; valuesKept counts the ones it kept, -1 when the
+// each with its reason, and the Add-On Instruction instances whose locals
+// it started at a new definition (their parameters kept); valuesKept counts the ones it kept, -1 when the
 // values were not kept at all (an online edit, or a download asked to
 // reset them).
 func resets(rep *deploy.Report) []string {
 	if rep.Values == nil || rep.Applied != deploy.Download {
 		return []string{}
 	}
-	return append([]string{}, rep.Values.Reset...)
+	return append(append([]string{}, rep.Values.Reset...), rep.Values.Fresh...)
 }
 
 func valuesKept(rep *deploy.Report) int {
@@ -250,17 +381,40 @@ func deployError(err error) (int, string) {
 	var nd *deploy.NeedsDownloadError
 	var ve *deploy.VerifyError
 	var se *deploy.StartStateError
+	var ou *deploy.OutcomeUnknownError
 	switch {
+	case errors.As(err, &ou):
+		// Before every other case: a verify that found the controller
+		// different is, after a write, in doubt first (#1404).
+		msg := ou.Error()
+		if errors.As(err, &ve) {
+			msg += ". The verify found: " + strings.Join(ve.Diffs, "; ")
+		}
+		return http.StatusBadGateway, msg
 	case errors.As(err, &se):
 		return http.StatusConflict, se.Error()
+	case errors.As(err, new(*deploy.KeyswitchError)), errors.As(err, new(*deploy.PlanChangedError)),
+		errors.As(err, new(*deploy.ConfirmError)), errors.As(err, new(*deploy.MismatchError)),
+		errors.As(err, new(*deploy.ModulesRemovedError)), errors.As(err, new(*deploy.RunAfterError)),
+		errors.As(err, new(*deploy.ControllerChangedError)), errors.As(err, new(*deploy.ReadBackError)):
+		// Refused before anything was sent (a keyswitch: before the
+		// download, the controller still running).
+		return http.StatusConflict, err.Error()
 	case errors.As(err, &de):
 		var lines []string
 		for _, d := range de.Diags {
 			lines = append(lines, d.String())
 		}
 		return http.StatusUnprocessableEntity, "outside the Logix v1 subset:\n" + strings.Join(lines, "\n")
+	case errors.As(err, new(*deploy.FBDRefusedError)), errors.As(err, new(*deploy.FBDDownloadRefusedError)):
+		return http.StatusUnprocessableEntity, err.Error()
 	case errors.As(err, &nd):
-		return http.StatusUnprocessableEntity, err.Error() + ". Download the project to the controller (nautilus: Download Project to Logix Controller, or `naut logix deploy --download --yes`) — it stops the controller."
+		return http.StatusUnprocessableEntity, err.Error() + ". Download the project to the controller (nautilus: Download Project to Logix Controller, or `naut logix deploy --download` for its plan) — it stops the controller."
+	case errors.As(err, new(*deploy.SessionChangedError)):
+		// An online edit refused unsent: the controller changed since the
+		// session read it (#1757). One whose new plan needs a download is
+		// answered as that, above, with its message.
+		return http.StatusConflict, err.Error()
 	case errors.As(err, &ve):
 		return http.StatusBadGateway, err.Error() + ": " + strings.Join(ve.Diffs, "; ")
 	default:
@@ -275,6 +429,9 @@ func deployError(err error) (int, string) {
 func errorEvent(err error) map[string]any {
 	code, msg := deployError(err)
 	ev := map[string]any{"event": "error", "status": code, "error": msg}
+	if outcomeUnknown(err) {
+		ev["outcome"] = "unknown"
+	}
 	var se *deploy.StartStateError
 	if errors.As(err, &se) {
 		ev["needsProgramMode"] = true
@@ -283,6 +440,13 @@ func errorEvent(err error) map[string]any {
 		}
 	}
 	return ev
+}
+
+// outcomeUnknown says a deploy failed after its write to the controller
+// began: the controller may hold the new program (#1404).
+func outcomeUnknown(err error) bool {
+	var ou *deploy.OutcomeUnknownError
+	return errors.As(err, &ou)
 }
 
 // deployStream is POST /api/logix/deploy: an online edit or a download,
@@ -294,30 +458,32 @@ func (p *programPlane) deployStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Mode        string `json:"mode"`
-		Source      string `json:"source"`
-		BaseHash    string `json:"baseHash"`
-		ProgramMode bool   `json:"programMode"`
-		ResetValues bool   `json:"resetValues"`
-		Yes         bool   `json:"yes"`
+		Mode          string `json:"mode"`
+		Source        string `json:"source"`
+		BaseHash      string `json:"baseHash"`
+		ProgramMode   bool   `json:"programMode"`
+		ResetValues   bool   `json:"resetValues"`
+		RemoveModules bool   `json:"removeModules"`
+		Confirm       string `json:"confirm"`
+		Plan          string `json:"plan"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Source == "" {
-		writeJSON(w, http.StatusBadRequest, "body must be {\"mode\": \"online\"|\"download\", \"source\": \"...\"}")
+		writeJSON(w, http.StatusBadRequest, "body must be {\"mode\": \"online\"|\"plan\"|\"download\", \"source\": \"...\"}")
 		return
 	}
 	switch req.Mode {
 	case "online":
-	case "download":
-		if p.cfg.Download == nil {
-			writeJSON(w, http.StatusNotImplemented, "this server does not download; run `naut logix deploy --download --yes`")
+	case "plan", "download":
+		if p.cfg.Download == nil || p.cfg.Plan == nil {
+			writeJSON(w, http.StatusNotImplemented, "this server does not download; run `naut logix deploy --download`")
 			return
 		}
-		if !req.Yes {
-			writeJSON(w, http.StatusBadRequest, "a download STOPS the controller (and, with \"resetValues\", resets its tags to project values); send \"yes\": true when you mean it")
+		if req.Mode == "download" && (strings.TrimSpace(req.Confirm) == "" || req.Plan == "") {
+			writeJSON(w, http.StatusBadRequest, "a download STOPS the controller, so it needs the plan it was reviewed on and the controller's name typed to confirm it. Update the Nautilus extension: downloads now need a typed confirm (\"plan\" and \"confirm\" in the body; \"yes\" is no longer enough)")
 			return
 		}
 	default:
-		writeJSON(w, http.StatusBadRequest, "mode must be \"online\" or \"download\"")
+		writeJSON(w, http.StatusBadRequest, "mode must be \"online\", \"plan\" or \"download\"")
 		return
 	}
 	if !p.begin(w, req.BaseHash) {
@@ -357,28 +523,96 @@ func (p *programPlane) deployStream(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var rep *deploy.Report
 	var err error
+	do := DownloadOptions{ProgramMode: req.ProgramMode, ResetValues: req.ResetValues, RemoveModules: req.RemoveModules, Confirm: req.Confirm, Plan: req.Plan, Requester: p.requester(r)}
+	if req.Mode == "plan" {
+		progress("working out what a download to " + p.where() + " would do (nothing is sent)")
+		rep, err = p.cfg.Plan(ctx, req.Source, do, progress)
+		if err == nil && rep.Plan == nil {
+			err = errors.New("the build reported no download plan")
+		}
+		if err != nil {
+			emit(errorEvent(err))
+			return
+		}
+		emit(map[string]any{"event": "done", "applied": "plan", "plan": rep.Plan, "lines": rep.Plan.Lines(),
+			"confirm": rep.Plan.Confirmation(), "elapsedMs": time.Since(started).Milliseconds()})
+		return
+	}
 	if req.Mode == "download" {
 		progress("starting a download to " + p.where())
-		rep, err = p.cfg.Download(ctx, req.Source, DownloadOptions{ProgramMode: req.ProgramMode, ResetValues: req.ResetValues}, progress)
+		rep, err = p.cfg.Download(ctx, req.Source, do, progress)
 	} else {
 		progress("starting an online edit on " + p.where())
 		rep, err = p.cfg.Deploy(ctx, req.Source, progress)
 	}
+	p.changed(err)
 	if err != nil {
+		if outcomeUnknown(err) {
+			server.MarkOutcomeUnknown(w)
+		}
 		emit(errorEvent(err))
 		return
 	}
 	body := p.applied(req.Source, rep, started)
 	body["event"] = "done"
+	if rep.ModeWarning != "" {
+		server.JournalWarning(w, rep.ModeWarning)
+	}
 	emit(body)
 	if req.Mode != "download" || p.cfg.Warm == nil {
 		return
 	}
 	// The report is out and the plane free; the warm-up is the next
-	// edit's. Like the deploy, it stops if the request goes away (a
-	// stopping serve), and the next edit then opens the session itself.
+	// edit's. Unlike a deploy past its write to the controller (#1404),
+	// it stops if the request goes away (a stopping serve), and the next
+	// edit then opens the session itself.
 	end()
 	p.cfg.Warm(ctx, progress)
+}
+
+// runAfter is POST /api/logix/run: the controller back in Run after a
+// verified download from this plane that found it running.
+func (p *programPlane) runAfter(w http.ResponseWriter, r *http.Request) {
+	if code, msg := p.auth(r, server.PermDeploy); code != 0 {
+		server.WriteRefusal(w, code, msg)
+		return
+	}
+	if p.cfg.RunAfter == nil {
+		writeJSON(w, http.StatusNotImplemented, "this server does not change the controller's mode; run `naut logix mode --yes run`")
+		return
+	}
+	p.mu.Lock()
+	if p.busy {
+		p.mu.Unlock()
+		writeJSON(w, http.StatusConflict, "a deploy is in progress on this controller")
+		return
+	}
+	if !p.runnable || time.Now().After(p.runnableUntil) {
+		p.runnable = false
+		p.mu.Unlock()
+		writeJSON(w, http.StatusConflict, "nautilus puts the controller back in Run only right after a verified download that found it running; use `naut logix mode --yes run`")
+		return
+	}
+	p.busy, p.runnable = true, false
+	p.mu.Unlock()
+	defer p.end()
+	ctx, cancel := context.WithTimeout(r.Context(), p.timeout())
+	defer cancel()
+	mode, err := p.cfg.RunAfter(ctx, p.requester(r))
+	if p.deployed != nil {
+		p.deployed()
+	}
+	if err != nil {
+		writeAny(w, http.StatusBadGateway, map[string]string{"error": "putting the controller in Run: " + err.Error(), "mode": mode})
+		return
+	}
+	writeAny(w, http.StatusOK, map[string]string{"mode": mode})
+}
+
+// inRun says a controller mode is Run or Remote Run.
+func inRun(mode string) bool {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	return m == "run" || m == "remote run"
 }
 
 // where names the controller a deploy goes to, for its first line.

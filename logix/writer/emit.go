@@ -220,7 +220,7 @@ func emitTags(b *strings.Builder, tags []tagDef) {
 				w(`%s`, cdata(t.Desc))
 				w(`</Description>`)
 			}
-			if m := t.Message; m != nil {
+			if m := t.Message; m != nil && !t.noData {
 				w(`<Data Format="Message">`)
 				cache := ""
 				if m.Cache != "" {
@@ -251,6 +251,10 @@ func emitTags(b *strings.Builder, tags []tagDef) {
 				w(`%s`, cdata(t.Desc))
 				w(`</Description>`)
 			}
+			if t.noData {
+				w(`</Tag>`)
+				continue
+			}
 			// Decorated only: the L5K spelling of a structure packs its
 			// BOOLs into hidden host bytes in layout order, and the
 			// Decorated form is the one the importer reads.
@@ -260,14 +264,14 @@ func emitTags(b *strings.Builder, tags []tagDef) {
 				for i := 0; i < t.Dim; i++ {
 					w(`<Element Index="[%d]">`, i)
 					w(`<Structure DataType="%s">`, t.DataType)
-					structValue(t.Struct, nil, w)
+					structValue(t.Struct, listAt(initList(t.Init), i), t.Struct.Start, w)
 					w(`</Structure>`)
 					w(`</Element>`)
 				}
 				w(`</Array>`)
 			} else {
 				w(`<Structure DataType="%s">`, t.DataType)
-				structValue(t.Struct, t.Init, w)
+				structValue(t.Struct, t.Init, t.Struct.Start, w)
 				w(`</Structure>`)
 			}
 			w(`</Data>`)
@@ -284,8 +288,18 @@ func emitTags(b *strings.Builder, tags []tagDef) {
 			w(`%s`, cdata(t.Desc))
 			w(`</Description>`)
 		}
-		if strings.HasPrefix(t.DataType, "FBD_") || t.AOI {
-			// No initial data: the structure's layout is the SDK's.
+		if t.AOI && t.AOIData != nil {
+			// Decorated only, as for a structure: the L5K form packs the
+			// block's locals too, in the SDK's layout.
+			w(`<Data Format="Decorated">`)
+			writeAOIStructure(w, t.DataType, t.AOIData)
+			w(`</Data>`)
+			w(`</Tag>`)
+			continue
+		}
+		if strings.HasPrefix(t.DataType, "FBD_") || t.AOI || t.noData {
+			// No initial data: the structure's layout is the SDK's (or,
+			// online, the controller's value stands).
 			w(`</Tag>`)
 			continue
 		}
@@ -295,23 +309,7 @@ func emitTags(b *strings.Builder, tags []tagDef) {
 		w(`<Data Format="Decorated">`)
 		switch {
 		case (t.DataType == "TIMER" || t.DataType == "COUNTER") && t.Dim > 0:
-			w(`<Array DataType="%s" Dimensions="%d">`, t.DataType, t.Dim)
-			for i := 0; i < t.Dim; i++ {
-				w(`<Element Index="[%d]">`, i)
-				w(`<Structure DataType="%s">`, t.DataType)
-				w(`<DataValueMember Name="PRE" DataType="DINT" Radix="Decimal" Value="%d"/>`, t.Presets[i])
-				w(`<DataValueMember Name="ACC" DataType="DINT" Radix="Decimal" Value="0"/>`)
-				members := []string{"EN", "TT", "DN"}
-				if t.DataType == "COUNTER" {
-					members = []string{"CU", "CD", "DN", "OV", "UN"}
-				}
-				for _, m := range members {
-					w(`<DataValueMember Name="%s" DataType="BOOL" Value="0"/>`, m)
-				}
-				w(`</Structure>`)
-				w(`</Element>`)
-			}
-			w(`</Array>`)
+			blockArray(t, w)
 		case t.DataType == "TIMER":
 			w(`<Structure DataType="TIMER">`)
 			w(`<DataValueMember Name="PRE" DataType="DINT" Radix="Decimal" Value="%d"/>`, t.Preset)
@@ -352,6 +350,12 @@ func radixOf(dt string) string {
 	default:
 		return "Decimal"
 	}
+}
+
+// initList is an array tag's manifest init: its elements' values.
+func initList(v any) []any {
+	l, _ := v.([]any)
+	return l
 }
 
 func zeroOf(dt string) string {
@@ -478,6 +482,9 @@ func cdata(s string) string {
 // not an online edit's to create — a program whose tag set changed needs
 // a download, which deploy decides by comparing tag sets.
 func WriteRungs(src string, opts Options) ([]byte, []Diag, error) {
+	if err := errUploadNotFBD(opts); err != nil {
+		return nil, nil, err
+	}
 	m, err := ld.Graph(src, opts.Libs...)
 	if err != nil {
 		return nil, nil, err
@@ -512,12 +519,12 @@ func emitRungs(lw *lowered, o Options) []byte {
 	}
 	w(`</DataTypes>`)
 	if len(lw.ctrlTags) > 0 {
-		emitContextTags(&b, lw.ctrlTags)
+		emitContextTags(&b, onlineTags(lw.ctrlTags))
 	}
 	w(`<Programs Use="Context">`)
 	w(`<Program Use="Context" Name="%s">`, attr(o.Program))
 	if len(lw.progTags) > 0 {
-		emitContextTags(&b, lw.progTags)
+		emitContextTags(&b, onlineTags(lw.progTags))
 	}
 	w(`<Routines Use="Context">`)
 	w(`<Routine Use="Context" Name="%s">`, attr(o.Routine))
@@ -542,6 +549,23 @@ func emitRungs(lw *lowered, o Options) []byte {
 	w(`</Controller>`)
 	w(`</RSLogix5000Content>`)
 	return []byte(b.String())
+}
+
+// onlineTags is a tag list as an online edit's partial carries it: every
+// tag without its data. An online edit refuses any tag change
+// (logix/deploy), so each tag it names is on the controller already, and
+// the value there is the plant's. Studio ignores a context tag's data on
+// an online import (measured on Echo, 2026-12-02), and logix/deploy
+// refuses an online partial that carries any: an online edit never
+// writes a value.
+func onlineTags(tags []tagDef) []tagDef {
+	out := make([]tagDef, len(tags))
+	for i, t := range tags {
+		t.AOIData = nil
+		t.noData = true
+		out[i] = t
+	}
+	return out
 }
 
 // emitContextTags writes a tag list marked Use="Context": the exporter's
@@ -574,9 +598,17 @@ func WriteRoutine(path, src string, opts Options) ([]byte, []Diag, error) {
 	var lw *lowered
 	var err error
 	switch Language(path) {
+	case "fbd":
+		return writeFBDRoutine(src, opts)
 	case "st":
+		if err := errUploadNotFBD(opts); err != nil {
+			return nil, nil, err
+		}
 		lw, err = lowerST(src, opts)
 	case "ld":
+		if err := errUploadNotFBD(opts); err != nil {
+			return nil, nil, err
+		}
 		m, gerr := ld.Graph(src, opts.Libs...)
 		if gerr != nil {
 			return nil, nil, gerr
@@ -587,7 +619,7 @@ func WriteRoutine(path, src string, opts Options) ([]byte, []Diag, error) {
 		lw = lowerSrc(m, src, opts.withDefaults(m.Name))
 		lw.opts = opts.withDefaults(m.Name)
 	default:
-		return nil, nil, fmt.Errorf("%s: only ladder (.ld) and structured text (.st) programs are in the Logix subset", path)
+		return nil, nil, fmt.Errorf("%s: only ladder (.ld), structured text (.st) and function block diagram (.fbd) routines are in the Logix subset", path)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -618,12 +650,12 @@ func WriteRoutine(path, src string, opts Options) ([]byte, []Diag, error) {
 	}
 	w(`</DataTypes>`)
 	if len(lw.ctrlTags) > 0 {
-		emitContextTags(&b, lw.ctrlTags)
+		emitContextTags(&b, onlineTags(lw.ctrlTags))
 	}
 	w(`<Programs Use="Context">`)
 	w(`<Program Use="Context" Name="%s">`, attr(o.Program))
 	if len(lw.progTags) > 0 {
-		emitContextTags(&b, lw.progTags)
+		emitContextTags(&b, onlineTags(lw.progTags))
 	}
 	w(`<Routines Use="Context">`)
 	if lw.st {
@@ -701,20 +733,22 @@ func emitAOIs(b *strings.Builder, lw *lowered, o Options) {
 			switch p.Usage {
 			case "Input":
 				w(`<Parameter Name="%s" TagType="Base" DataType="%s"%s Usage="Input" Radix="%s" Required="true" Visible="true" ExternalAccess="Read/Write">`, attr(p.Name), p.DataType, dims, radixOf(p.DataType))
+				def := paramDefault(p)
 				w(`<DefaultData Format="L5K">`)
-				w(`%s`, cdata(l5kZero(p.DataType)))
+				w(`%s`, cdata(l5kScalar(p.DataType, def)))
 				w(`</DefaultData>`)
 				w(`<DefaultData Format="Decorated">`)
-				w(`<DataValue DataType="%s" Radix="%s" Value="%s"/>`, p.DataType, radixOf(p.DataType), zeroOf(p.DataType))
+				w(`<DataValue DataType="%s" Radix="%s" Value="%s"/>`, p.DataType, radixOf(p.DataType), def)
 				w(`</DefaultData>`)
 				w(`</Parameter>`)
 			case "Output":
 				w(`<Parameter Name="%s" TagType="Base" DataType="%s"%s Usage="Output" Radix="%s" Required="false" Visible="true" ExternalAccess="Read Only">`, attr(p.Name), p.DataType, dims, radixOf(p.DataType))
+				def := paramDefault(p)
 				w(`<DefaultData Format="L5K">`)
-				w(`%s`, cdata(l5kZero(p.DataType)))
+				w(`%s`, cdata(l5kScalar(p.DataType, def)))
 				w(`</DefaultData>`)
 				w(`<DefaultData Format="Decorated">`)
-				w(`<DataValue DataType="%s" Radix="%s" Value="%s"/>`, p.DataType, radixOf(p.DataType), zeroOf(p.DataType))
+				w(`<DataValue DataType="%s" Radix="%s" Value="%s"/>`, p.DataType, radixOf(p.DataType), def)
 				w(`</DefaultData>`)
 				w(`</Parameter>`)
 			case "InOut":
@@ -784,6 +818,13 @@ func emitLocalTag(b *strings.Builder, t tagDef) {
 	} else {
 		w(`<LocalTag Name="%s" DataType="%s"%s ExternalAccess="None">`, attr(t.Name), t.DataType, dims)
 	}
+	if t.AOI && t.AOIData != nil {
+		w(`<DefaultData Format="Decorated">`)
+		writeAOIStructure(w, t.DataType, t.AOIData)
+		w(`</DefaultData>`)
+		w(`</LocalTag>`)
+		return
+	}
 	if strings.HasPrefix(t.DataType, "FBD_") || t.AOI {
 		w(`</LocalTag>`)
 		return
@@ -793,6 +834,11 @@ func emitLocalTag(b *strings.Builder, t tagDef) {
 	w(`</DefaultData>`)
 	w(`<DefaultData Format="Decorated">`)
 	switch {
+	case (t.DataType == "TIMER" || t.DataType == "COUNTER") && t.Dim > 0:
+		// An array of them: one element each, as a tag's (#1699: a single
+		// structure here read as one preset against the controller's
+		// array of them).
+		blockArray(t, w)
 	case t.DataType == "TIMER":
 		w(`<Structure DataType="TIMER">`)
 		w(`<DataValueMember Name="PRE" DataType="DINT" Radix="Decimal" Value="%d"/>`, t.Preset)
@@ -811,7 +857,7 @@ func emitLocalTag(b *strings.Builder, t tagDef) {
 		w(`</Structure>`)
 	case t.Struct != nil:
 		w(`<Structure DataType="%s">`, t.DataType)
-		structValue(t.Struct, t.Init, w)
+		structValue(t.Struct, t.Init, t.Struct.Start, w)
 		w(`</Structure>`)
 	case t.Dim > 0:
 		w(`<Array DataType="%s" Dimensions="%d" Radix="%s">`, t.DataType, t.Dim, radix)
@@ -826,8 +872,33 @@ func emitLocalTag(b *strings.Builder, t tagDef) {
 	w(`</LocalTag>`)
 }
 
+// blockArray writes an array of TIMER or COUNTER as Decorated data: each
+// element's preset, its accumulator and status bits at zero.
+func blockArray(t tagDef, w func(string, ...any)) {
+	w(`<Array DataType="%s" Dimensions="%d">`, t.DataType, t.Dim)
+	for i := 0; i < t.Dim; i++ {
+		w(`<Element Index="[%d]">`, i)
+		w(`<Structure DataType="%s">`, t.DataType)
+		w(`<DataValueMember Name="PRE" DataType="DINT" Radix="Decimal" Value="%d"/>`, t.Presets[i])
+		w(`<DataValueMember Name="ACC" DataType="DINT" Radix="Decimal" Value="0"/>`)
+		members := []string{"EN", "TT", "DN"}
+		if t.DataType == "COUNTER" {
+			members = []string{"CU", "CD", "DN", "OV", "UN"}
+		}
+		for _, m := range members {
+			w(`<DataValueMember Name="%s" DataType="BOOL" Value="0"/>`, m)
+		}
+		w(`</Structure>`)
+		w(`</Element>`)
+	}
+	w(`</Array>`)
+}
+
 // lowerAny lowers a program in whichever language its path says.
 func lowerAny(path, src string, opts Options) (*lowered, error) {
+	if err := errUploadNotFBD(opts); err != nil {
+		return nil, err
+	}
 	switch Language(path) {
 	case "st":
 		return lowerST(src, opts)

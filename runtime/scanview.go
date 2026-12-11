@@ -34,10 +34,11 @@ import (
 //
 // Stored values are immutable by convention (the VM copies before it
 // mutates an aggregate, see ir.CopyValue), so the snapshot is a shallow
-// copy with no allocation per scalar. Function-block instances are
-// identity, not value (ir.FBInstance), so an FB bound as a global and
-// stepped from two tasks is shared state those two tasks race on — New
-// warns about such a binding.
+// copy with no allocation per scalar. A global block instance is the
+// exception: the store keeps it live and copies writes into it, so the
+// snapshot takes the view's own copy of it, refreshed only when it moved
+// (instance_store.go), and the program that calls it steps a working
+// instance of its own (globalinst.go).
 type scanView struct {
 	store *Tags
 	vals  map[string]ir.Value
@@ -64,10 +65,19 @@ type scanView struct {
 	// The ir.RedundancyInfo answers for the scan in progress (redstate.go).
 	takeoverScan, hotTakeover, peerReady, hold bool
 	takeovers                                  int64
+	// calls are the global block instances the program calls, and owned
+	// their working instances keyed by the store's spelling
+	// (globalinst.go).
+	calls []ownedCall
+	owned map[string]*ownedInst
+	// insts are the view's copies of the instances it reads but does not
+	// call (instance_store.go), keyed by the store's spelling.
+	insts map[string]*viewInst
 }
 
 func newScanView(store *Tags) *scanView {
-	return &scanView{store: store, vals: map[string]ir.Value{}, dirty: map[string]*writeMask{}, masks: map[string]*writeMask{}, alias: map[string]string{}}
+	return &scanView{store: store, vals: map[string]ir.Value{}, dirty: map[string]*writeMask{}, masks: map[string]*writeMask{}, alias: map[string]string{},
+		owned: map[string]*ownedInst{}, insts: map[string]*viewInst{}}
 }
 
 // snapshot copies the named externals in. A name the store does not hold
@@ -81,7 +91,11 @@ func (v *scanView) snapshot(names []string) {
 	v.snapGen = v.store.gen
 	for _, name := range names {
 		if tv, ok := v.store.vals[name]; ok {
-			v.vals[name] = tv.v
+			if tv.isInst() {
+				v.vals[name] = v.instanceLocked(name, tv)
+			} else {
+				v.vals[name] = tv.v
+			}
 			continue
 		}
 		key, ok := v.alias[name]
@@ -93,10 +107,33 @@ func (v *scanView) snapshot(names []string) {
 			}
 		}
 		if ok {
-			v.vals[key] = v.store.vals[key].v
+			if tv := v.store.vals[key]; tv.isInst() {
+				v.vals[key] = v.instanceLocked(key, tv)
+			} else {
+				v.vals[key] = tv.v
+			}
 		}
 	}
+	if len(v.calls) > 0 {
+		v.snapshotOwned()
+	}
 	v.store.mu.RUnlock()
+}
+
+// storeKeyLocked is the store's spelling of name (#197), as snapshot
+// resolves it. The caller holds store.mu.
+func (v *scanView) storeKeyLocked(name string) string {
+	if _, ok := v.store.vals[name]; ok {
+		return name
+	}
+	if key, ok := v.alias[name]; ok {
+		return key
+	}
+	if key, ok := v.store.fold[ir.NameKey(name)]; ok {
+		v.alias[name] = key
+		return key
+	}
+	return name
 }
 
 // commit writes every assigned external back as one unit. Equal values are
@@ -107,12 +144,37 @@ func (v *scanView) snapshot(names []string) {
 // substituted members do not leak into what the tag returns to when the
 // force or substitute ends); see membermerge.go and substitute.go.
 func (v *scanView) commit() {
-	if len(v.dirty) == 0 {
+	if len(v.dirty) == 0 && len(v.owned) == 0 {
 		return
 	}
 	v.store.mu.Lock()
+	if len(v.owned) > 0 {
+		v.commitOwned()
+	}
 	for name, m := range v.dirty {
 		val := v.vals[name]
+		if in := v.store.instanceOf(name); in != nil {
+			// An instance always merges onto the stored value, and its
+			// read-only members keep what the store holds whatever the
+			// program assigned (instance.go).
+			if cur, key, ok := v.store.lookupLocked(name); ok {
+				base := v.store.writeBase(key, cur)
+				if m != nil && !m.all {
+					val = m.merge(base, val)
+				}
+				val = in.stripReadOnly(val, base)
+			}
+			v.store.writeLocked(name, val)
+			// What the program assigned is written in this leadership,
+			// the value it already held included (instance_push.go).
+			v.store.markMaskWrittenLocked(in, m)
+			v.store.keepRefusedLocked(in)
+			if m != nil {
+				m.reset()
+			}
+			delete(v.dirty, name)
+			continue
+		}
 		if m != nil {
 			if !m.all {
 				if cur, key, ok := v.store.lookupLocked(name); ok && (cur.gen > v.snapGen || cur.forced || cur.substituted) {
@@ -147,6 +209,9 @@ func (v *scanView) WriteGlobal(name string, val ir.Value) error {
 			name = key
 		}
 	}
+	if len(v.owned) > 0 && v.writeOwned(name, val) {
+		return nil
+	}
 	v.vals[name] = val
 	if m := v.dirty[name]; m != nil {
 		m.all = true // keep the mask: commit resets what it marked
@@ -166,6 +231,9 @@ func (v *scanView) WriteGlobalMember(name string, val ir.Value, path ir.MemberPa
 			name = key
 		}
 	}
+	if len(v.owned) > 0 && v.writeOwned(name, val) {
+		return nil
+	}
 	v.vals[name] = val
 	m, ok := v.dirty[name]
 	if ok && m == nil {
@@ -179,6 +247,36 @@ func (v *scanView) WriteGlobalMember(name string, val ir.Value, path ir.MemberPa
 		v.dirty[name] = m
 	}
 	m.mark(val, path)
+	return nil
+}
+
+// WriteGlobalInOut is the VM's optional ir.InOutWriter: the copy-back of a
+// VAR_IN_OUT pin bound to a global, with what the block assigned on this
+// call. For a struct instance (instance.go) only those parts are the
+// program's this scan, so a block that only reads the instance commands
+// nothing and an operator's mid-scan write to a member it did not assign
+// survives (docs/design/one-struct-model.md §2.4). Every other global keeps
+// the old rule, the pin's part whole, which is what the VM does for a host
+// without this method (design question 7: plain structs are unchanged).
+func (v *scanView) WriteGlobalInOut(name string, whole ir.Value, base ir.MemberPath, assigned []ir.MemberPath, all bool) error {
+	pinWhole := func() error {
+		if base.Len() == 0 && base.Bits() == 0 {
+			return v.WriteGlobal(name, whole)
+		}
+		return v.WriteGlobalMember(name, whole, base)
+	}
+	if v.store.instanceOf(name) == nil || all {
+		return pinWhole()
+	}
+	for _, p := range assigned {
+		j, ok := base.Join(p)
+		if !ok {
+			return pinWhole()
+		}
+		if err := v.WriteGlobalMember(name, whole, j); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

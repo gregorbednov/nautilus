@@ -340,18 +340,43 @@ func TestIOValidateRefuses(t *testing.T) {
 			"  - {name: A_C1, source: DEV_A, table: coil, address: 2, writable: true}\n"+
 				"  - {name: A_C2, source: DEV_A, table: coil, address: 2, writable: true}\n")), false},
 		{"nothing changed", "changes", files, false},
+		// a device added is also checked for what needs no running baseline: it
+		// writes the register DEV_A's Cmd writes, on the same endpoint
+		{"a new device writing another device's point", "outputs", withFile(files, "modbus.yaml", modbusYAML(pa, pb, mbSource("DEV_C", pa),
+			"  - {name: C_Cmd, source: DEV_C, table: holding, address: 10, format: int16, writable: true}\n")), false},
+		// a device added, with a program edit that does not compile: the whole
+		// candidate is loaded, not only the I/O sections
+		{"a new device with a broken program", "load", withFile(withFile(files, "modbus.yaml", modbusYAML(pa, pb, mbSource("DEV_C", pb), "")),
+			"main.st", "PROGRAM Main\nthis is not structured text\nEND_PROGRAM\n"), false},
+		// a device added with a program edit that compiles: a save would not
+		// write it, so the screen does not offer one
+		{"a new device with a program edit", "topology", withFile(withFile(files, "modbus.yaml", modbusYAML(pa, pb, mbSource("DEV_C", pb), "")),
+			"main.st", strings.Replace(string(files["main.st"].Data), "A_In + 1", "A_In + 2", 1)), false},
+		// a device added with a change outside the I/O sections: saved from the
+		// repository, not this screen
+		{"a new device with a manifest change outside the I/O", "topology", withFile(withFile(files, "modbus.yaml", modbusYAML(pa, pb, mbSource("DEV_C", pb), "")),
+			"nautilus.yaml", strings.Replace(string(files["nautilus.yaml"].Data), "name: io", "name: renamed", 1)), false},
 		{"a redundant project with no retain: block", "kept", withFile(files, "modbus.yaml", modbusYAML(pb, pa, "", "")), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := startIORig(t, files, false)
 			if tc.redundant {
-				r.p.Redundancy = &RedundancyConfig{}
+				// A pair: the Lease mode refuses every live apply (#1013),
+				// which would hide the no-retain: refusal under test.
+				r.p.Redundancy = &RedundancyConfig{Peers: map[string]string{"a": "127.0.0.1:7001", "b": "127.0.0.1:7002"}}
 			}
 			c := r.io.Stage(tc.files, "upload", "tester")
 			v := r.io.Validate(c)
 			if v.Valid || !strings.Contains(" "+strings.Join(failed(v), " ")+" ", " "+tc.check+" ") {
 				t.Fatalf("valid %v, failed %v; want %s to fail: %+v", v.Valid, failed(v), tc.check, v.Checks)
+			}
+			// Only what is fixed while the runtime runs fails for these: a restart
+			// would apply them, so they can be saved for one (#711). Every other
+			// refusal is not that.
+			restart := tc.name == "a new device" || tc.name == "a new tag" || tc.name == "a retyped tag"
+			if v.NeedsRestart != restart {
+				t.Fatalf("NeedsRestart = %v, want %v (failed %v)", v.NeedsRestart, restart, failed(v))
 			}
 			if _, err := r.io.Apply(r.ctx, c, "tester"); err == nil {
 				t.Fatal("an invalid candidate was applied")
@@ -583,6 +608,60 @@ tags:
 		t.Fatal(err)
 	}
 	eventually(t, "the second drive's current", amps(33.2, 33.4))
+
+	c = r.io.Stage(devicesProject(t, manifest(d2.Addr(), `, points: ["Current"]`), program), "upload", "tester")
+	if v := r.io.Validate(c); v.Valid || !strings.Contains(strings.Join(failed(v), " "), "device-type") {
+		t.Fatalf("a points change: valid %v, failed %v; want device-type to fail", v.Valid, failed(v))
+	}
+}
+
+// In members mode (#1458 slice 10), a devices: row is still the unit of a per-device
+// apply: a new endpoint applies through the driver carrying devices, and
+// the struct tag reads the new drive. Changing its points, which changes
+// its struct, is refused.
+func TestIOApplyDeviceRowMembers(t *testing.T) {
+	d1, d2 := newSlave(t, 0), newSlave(t, 0)
+	d1.Unit(1).SetHolding(103, 125) // 12.5 A
+	d2.Unit(1).SetHolding(103, 333) // 33.3 A
+	manifest := func(addr, points string) string {
+		return `name: d
+tasks: [{ program: main.st, scan: 5ms }]
+drivers: [{ type: modbus, scan-rate: 10ms }]
+device-commands: members
+devices:
+  - { name: CONV, profile: abb-acs355-fmbt21, endpoint: "` + addr + `"` + points + ` }
+tags:
+  - { name: Amps, role: state, type: REAL }
+  - { name: Word, role: setpoint, type: WORD, init: 0 }
+`
+	}
+	program := "PROGRAM Main\nAmps := CONV.Current;\nCONV.Cmd.ControlWord := Word;\nEND_PROGRAM\n"
+	files := devicesProject(t, manifest(d1.Addr(), ""), program)
+	r := startIORig(t, files, false)
+	amps := func(lo, hi float64) func() bool {
+		return func() bool { a := r.rt.Tags().Real("Amps"); return a > lo && a < hi }
+	}
+	eventually(t, "the first drive's current", amps(12.4, 12.6))
+
+	c := r.io.Stage(devicesProject(t, manifest(d2.Addr(), ""), program), "upload", "tester")
+	v := r.io.Validate(c)
+	if !v.Valid || len(v.Changes) != 1 || v.Changes[0].Device != "CONV" {
+		t.Fatalf("validate: valid %v changes %+v checks %+v", v.Valid, v.Changes, v.Checks)
+	}
+	if _, err := r.io.Apply(r.ctx, c, "tester"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the second drive's current", amps(33.2, 33.4))
+	// No stale connection writes to the old address: a command after the
+	// apply reaches the new drive and never the old one.
+	if err := r.rt.Tags().SetPath("Word", int64(0x0476)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the command reaches the new drive", func() bool { return d2.Unit(1).Holding(0) == 0x0476 })
+	time.Sleep(200 * time.Millisecond)
+	if got := d1.Unit(1).Holding(0); got != 0 {
+		t.Fatalf("the old drive was commanded after the apply: %#x", got)
+	}
 
 	c = r.io.Stage(devicesProject(t, manifest(d2.Addr(), `, points: ["Current"]`), program), "upload", "tester")
 	if v := r.io.Validate(c); v.Valid || !strings.Contains(strings.Join(failed(v), " "), "device-type") {
@@ -1112,5 +1191,91 @@ devices:
 		if v.Valid || !strings.Contains(detail, "desc") || !strings.Contains(detail, "PF1.Serial") {
 			t.Fatalf("a profile desc edit: valid %v, fields %q; want PF1.Serial's desc refused", v.Valid, detail)
 		}
+	}
+}
+
+// In members mode (#1458 slice 10) the same edits apply and are refused alike.
+func TestIOApplyOPCUADeviceRowsMembers(t *testing.T) {
+	ice3, err := os.ReadFile("../../devprofile/profiles/pepperl-fuchs-ice3.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const manifest = `name: d
+tasks: [{ program: main.st, scan: 20ms }]
+device-commands: members
+devices:
+  - { name: PF1, profile: pepperl-fuchs-ice3, endpoint: "127.0.0.1:1", validate: static }
+  - { name: PF2, profile: pepperl-fuchs-ice3, endpoint: "127.0.0.1:2", validate: static }
+`
+	project := func(manifest, profile string) fstest.MapFS {
+		fsys := devicesProject(t, manifest, "PROGRAM Main\nEND_PROGRAM\n")
+		fsys["profiles/pepperl-fuchs-ice3.yaml"] = &fstest.MapFile{Data: []byte(profile)}
+		return fsys
+	}
+	nodeEdit := strings.Replace(string(ice3), `node-id: "ns=1;s=IOLM/Serial"`, `node-id: "ns=1;s=IOLM/SerialNumber"`, 1)
+	descEdit := strings.Replace(string(ice3), `desc: "IO-Link master serial number"`, `desc: "the serial number"`, 1)
+	if nodeEdit == string(ice3) || descEdit == string(ice3) {
+		t.Fatal("the profile edits did not apply; the fixture moved")
+	}
+	files := project(manifest, string(ice3))
+	r := startIORig(t, files, false)
+
+	// A profile node-id edit alone: both devices change, and apply.
+	c := r.io.Stage(project(manifest, nodeEdit), "upload", "tester")
+	v := r.io.Validate(c)
+	if !v.Valid || fmt.Sprint(v.Changes) == "[]" || len(v.Changes) != 2 {
+		t.Fatalf("a profile node-id edit: valid %v changes %+v checks %+v", v.Valid, v.Changes, v.Checks)
+	}
+	if _, err := r.io.Apply(r.ctx, c, "tester"); err != nil {
+		t.Fatal(err)
+	}
+	if d := r.io.Differs(); len(d) != 2 {
+		t.Fatalf("differs = %+v, want PF1 and PF2", d)
+	}
+
+	// A description edit, with an endpoint change and without: refused by
+	// the per-binding check, naming the field.
+	moved := strings.Replace(manifest, `endpoint: "127.0.0.1:1"`, `endpoint: "127.0.0.1:3"`, 1)
+	for _, m := range []string{moved, manifest} {
+		v := r.io.Validate(r.io.Stage(project(m, descEdit), "upload", "tester"))
+		var detail string
+		for _, ck := range v.Checks {
+			if ck.Name == "fields" {
+				detail = ck.Detail
+			}
+		}
+		if v.Valid || !strings.Contains(detail, "desc") || !strings.Contains(detail, "PF1.Serial") {
+			t.Fatalf("a profile desc edit: valid %v, fields %q; want PF1.Serial's desc refused", v.Valid, detail)
+		}
+	}
+}
+
+// A save for restart may change the I/O sections of the manifest and nothing
+// else: the check reads the documents, so a device row added to nautilus.yaml
+// (what the configuration screen writes) is not "more than I/O", while any
+// other key changing is, and unreadable text counts as different (#711).
+func TestChangesBeyondIOComparesTheDocumentsMinusTheIOSections(t *testing.T) {
+	fsOf := func(text string) fs.FS { return fstest.MapFS{"nautilus.yaml": {Data: []byte(text)}} }
+	const boot = "name: x\ntasks:\n  - { program: main.st }\ndriver:\n  type: modbus\n  manifest: modbus.yaml\n"
+	io := &IOConfig{manifest: "nautilus.yaml", bootFS: fsOf(boot)}
+	for _, c := range []struct {
+		name, cand string
+		beyond     bool
+	}{
+		{"nothing changed", boot, false},
+		{"a device row added", boot + "devices:\n  - { name: D, profile: p, endpoint: 127.0.0.1 }\n", false},
+		{"a driver setting changed", strings.Replace(boot, "modbus.yaml", "other.yaml", 1), false},
+		{"a second driver", strings.Replace(boot, "driver:\n  type: modbus\n  manifest: modbus.yaml\n", "drivers:\n  - { type: modbus, manifest: modbus.yaml }\n  - { type: opcua-client, endpoint: 'opc.tcp://h:4840', manifest: o.yaml }\n", 1), false},
+		{"the name changed", strings.Replace(boot, "name: x", "name: y", 1), true},
+		{"a task changed", strings.Replace(boot, "main.st", "other.st", 1), true},
+		{"a section added", boot + "alarms:\n  defs: []\n", true},
+		{"not yaml", "name: [x\n", true},
+	} {
+		if got := io.changesBeyondIO(&IOCandidate{fsys: fsOf(c.cand)}); got != c.beyond {
+			t.Errorf("%s: changesBeyondIO = %v, want %v", c.name, got, c.beyond)
+		}
+	}
+	if !io.changesBeyondIO(&IOCandidate{fsys: fstest.MapFS{}}) {
+		t.Error("a candidate with no manifest counts as unchanged")
 	}
 }

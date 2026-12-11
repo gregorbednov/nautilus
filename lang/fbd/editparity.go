@@ -194,6 +194,8 @@ func (b *modelBuilder) duplicateText(ids []string, inUse func(string) bool, keep
 		own   []string // names this statement introduces
 		exprs []expr   // argument/source trees — out-of-selection leaves sever
 		from  map[string]bool
+		clear []exprPos // additional operands that must be chosen for the copy
+		exact bool      // native calls can share a line with another statement
 	}
 	var stmts []*stmt
 	seen := map[exprPos]*stmt{}
@@ -222,8 +224,35 @@ func (b *modelBuilder) duplicateText(ids []string, inUse func(string) bool, keep
 			}
 		}
 	}
+	var literals []*Node
 	for _, id := range ids {
 		switch {
+		case nativeInstructions && strings.HasPrefix(id, "k:"):
+			if n := b.nodes[id]; n != nil && n.Src != nil && !slices.Contains(literals, n) {
+				literals = append(literals, n)
+			}
+		case nativeInstructions && strings.HasPrefix(id, "b:n."):
+			for _, n := range b.nl.nodes {
+				if !n.native || nativeNodeID(n) != id {
+					continue
+				}
+				var args []expr
+				for _, arg := range n.args {
+					args = append(args, arg.val)
+				}
+				addSpan(n.span, "node", args)
+				stmt := seen[n.span]
+				stmt.exact = true
+				if !keepRefs {
+					switch strings.ToUpper(n.inst) {
+					case "CJ1_TIM", "CJ1_TIMX", "CJ1_TIMH", "CJ1_TIMHX":
+						stmt.clear = nativeSlotSpan(n.args, 1)
+					case "CJ1_CNT", "CJ1_CNTX":
+						stmt.clear = nativeSlotSpan(n.args, 2)
+					}
+				}
+				break
+			}
 		case strings.HasPrefix(id, "b:w."):
 			name := strings.TrimPrefix(id, "b:w.")
 			if span, ok := b.nl.wireSpan[name]; ok {
@@ -269,6 +298,9 @@ func (b *modelBuilder) duplicateText(ids []string, inUse func(string) bool, keep
 		// whatever references them; skipping them keeps the gesture forgiving.
 	}
 	if len(stmts) == 0 {
+		if nativeInstructions && len(literals) > 0 {
+			return b.duplicateLiterals(literals, inUse)
+		}
 		return "", 0, fmt.Errorf("fbd edit: nothing copyable selected (blocks, coils, and instances copy; input chips ride their consumers)")
 	}
 	sort.Slice(stmts, func(i, j int) bool {
@@ -317,12 +349,15 @@ func (b *modelBuilder) duplicateText(ids []string, inUse func(string) bool, keep
 	var out strings.Builder
 	for _, s := range stmts {
 		var cut []exprPos
+		if nativeInstructions {
+			cut = append(cut, s.clear...)
+		}
 		if !keepRefs {
 			for _, e := range s.exprs {
 				severRefs(e, owned, &cut)
 			}
 		}
-		text := b.stmtLines(s.span, cut)
+		text := b.stmtLines(s.span, cut, s.exact)
 		for old, fresh := range renames {
 			if old == fresh {
 				continue
@@ -335,6 +370,38 @@ func (b *modelBuilder) duplicateText(ids []string, inUse func(string) bool, keep
 		}
 	}
 	return out.String(), last, nil
+}
+
+// The slot is a PLC storage address. A duplicate should get a new slot
+// explicitly; moving the only instruction with Cut/Paste keeps its slot.
+func nativeSlotSpan(args []namedArg, index int) []exprPos {
+	if index >= len(args) {
+		return nil
+	}
+	line, col := args[index].val.pos()
+	endLine, endCol := args[index].val.end()
+	return []exprPos{{line: line, col: col, endLine: endLine, endCol: endCol}}
+}
+
+func (b *modelBuilder) duplicateLiterals(literals []*Node, inUse func(string) bool) (string, int, error) {
+	var out strings.Builder
+	last, next := 0, 1
+	for _, n := range literals {
+		name := fmt.Sprintf("constant%d", next)
+		for inUse(name) || b.nameTaken(name) {
+			next++
+			name = fmt.Sprintf("constant%d", next)
+		}
+		next++
+		fmt.Fprintf(&out, "  %s = %s\n", name, n.Src.Text)
+		last = max(last, n.Src.EndLine)
+	}
+	for i := last; i < len(b.srcStripped); i++ {
+		if strings.EqualFold(strings.TrimSpace(b.srcStripped[i]), "END_FBD") {
+			return out.String(), i, nil
+		}
+	}
+	return "", 0, fmt.Errorf("fbd edit: no END_FBD to paste before")
 }
 
 // severRefs collects the spans of reference leaves (variables, wires,
@@ -366,10 +433,21 @@ func severRefs(e expr, owned map[string]bool, out *[]exprPos) {
 // stmtLines is the statement's full source lines (newline-terminated) — the
 // copy keeps the author's formatting — with the given leaf spans replaced
 // by `_` (applied right-to-left so earlier positions stay valid).
-func (b *modelBuilder) stmtLines(span exprPos, cut []exprPos) string {
+func (b *modelBuilder) stmtLines(span exprPos, cut []exprPos, exact bool) string {
 	lines := make([]string, 0, span.endLine-span.line+1)
 	for i := span.line; i <= span.endLine && i-1 < len(b.src); i++ {
 		lines = append(lines, b.src[i-1])
+	}
+	if nativeInstructions && exact {
+		last := len(lines) - 1
+		lines[last] = lines[last][:span.endCol-1]
+		lines[0] = lines[0][span.col-1:]
+		for i := range cut {
+			if cut[i].line == span.line {
+				cut[i].col -= span.col - 1
+				cut[i].endCol -= span.col - 1
+			}
+		}
 	}
 	sort.Slice(cut, func(i, j int) bool {
 		if cut[i].line != cut[j].line {
@@ -397,6 +475,9 @@ func (b *modelBuilder) stmtLines(span exprPos, cut []exprPos) string {
 		prevLine, prevCol = p.line, p.col
 	}
 	var out strings.Builder
+	if nativeInstructions && exact {
+		out.WriteString("  ")
+	}
 	for _, l := range lines {
 		out.WriteString(l + "\n")
 	}
@@ -488,13 +569,16 @@ func (b *modelBuilder) ghostRevert(e *Edge, target string, live []LayoutOpEntry)
 		}
 	}
 	entries := map[string]layoutEntry{}
-	inline := "b:c." + target
+	inline, lit := "b:c."+target, "k:c."+target
 	for id, pos := range b.layout {
 		if _, isEndpoint := ghosts[id]; isEndpoint {
 			continue // re-added under its ghost id below
 		}
 		if id == inline || strings.HasPrefix(id, inline+".") {
 			continue // inline blocks die with the statement
+		}
+		if id == lit || strings.HasPrefix(id, lit+".") || strings.HasPrefix(id, lit+"~") {
+			continue // and its literals, or a later one there inherits their place
 		}
 		entries[id] = pos
 	}
@@ -514,7 +598,12 @@ func (b *modelBuilder) ghostRevert(e *Edge, target string, live []LayoutOpEntry)
 	if err != nil {
 		return nil
 	}
-	return edits
+	// The statement's literals leave the literal-refs list with it, and
+	// the own boxes read at its places (r:X follows k:X) the own-boxes one.
+	gone := func(id string) (string, bool) {
+		return id, !(id == lit || strings.HasPrefix(id, lit+".") || strings.HasPrefix(id, lit+"~"))
+	}
+	return append(append(b.remapLiteralRefs(gone), b.remapOwnBoxes(gone)...), edits...)
 }
 
 // wireGhostCoil realizes a ghost output reference: dropping a wire on it

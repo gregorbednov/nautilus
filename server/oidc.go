@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -144,6 +145,28 @@ func (f *oidcFlows) put(state string, fl oidcFlow) bool {
 	fl.at = now
 	f.m[state] = fl
 	return true
+}
+
+// peek is the sign-in state names, left in place: the callback checks the
+// request is the browser that started it (the binding cookie) before it
+// spends the state, so a request that fails that check (another browser,
+// a link opened elsewhere) cannot use it up (#1573). An expired one is
+// removed, and is no sign-in.
+func (f *oidcFlows) peek(state string) (oidcFlow, bool) {
+	if state == "" {
+		return oidcFlow{}, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fl, ok := f.m[state]
+	if !ok {
+		return oidcFlow{}, false
+	}
+	if f.now().Sub(fl.at) >= oidcFlowLife {
+		delete(f.m, state)
+		return oidcFlow{}, false
+	}
+	return fl, true
 }
 
 // take hands over the sign-in state names, once: it is gone afterwards,
@@ -342,19 +365,27 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	next := "/"
 	state := r.URL.Query().Get("state")
 	detail := map[string]any{"method": "oidc"}
+	// keep: the state is not spent, so its cookie stays for the browser
+	// that started the sign-in (a refusal before the binding check).
+	keep := false
 	refuse := func(status int, msg, reason string) {
 		detail["status"], detail["reason"] = status, reason
 		e.Detail = detail
 		s.audit.record(e)
-		s.clearOIDCCookie(w, r, state)
+		if !keep {
+			s.clearOIDCCookie(w, r, state)
+		}
 		s.signInPage(w, r, status, msg, next)
 	}
 	if !s.signInTransport(r) {
+		keep = true
 		refuse(http.StatusForbidden, "OIDC sign-in needs HTTPS: set server.tls, or name the TLS proxy in server.trusted-proxies", "not over TLS")
 		return
 	}
 	q := r.URL.Query()
-	fl, ok := s.oidcFlows.take(state)
+	// Looked at, not yet spent: only the browser that started the flow
+	// (its binding cookie) spends the state (#1573).
+	fl, ok := s.oidcFlows.peek(state)
 	if !ok {
 		refuse(http.StatusBadRequest, "this sign-in has expired or was already used: start it again", "unknown or expired state")
 		return
@@ -365,7 +396,12 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	next = fl.next
 	if !s.oidcBound(r, state, fl.binding) {
+		keep = true
 		refuse(http.StatusBadRequest, "this sign-in was started in another browser, or its cookie was blocked: start it again here", "binding cookie missing or wrong")
+		return
+	}
+	if _, ok := s.oidcFlows.take(state); !ok {
+		refuse(http.StatusBadRequest, "this sign-in has expired or was already used: start it again", "unknown or expired state")
 		return
 	}
 	if code := q.Get("error"); code != "" {
@@ -435,7 +471,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !pin.Same(id.Issuer, id.Subject) {
-		refuse(http.StatusForbidden, "oidc:"+name+" is pinned to another account at this provider; if this is a re-created account, run naut users unpin "+name+" on the controller", "pinned to another account")
+		refuse(http.StatusForbidden, "oidc:"+name+" is pinned to another account at this provider; if this is a re-created account, run naut users unpin "+name+" on the controller (on a redundant pair, on both controllers)", "pinned to another account")
 		return
 	}
 	// A fresh id at every sign-in. The session cookie is SameSite=Strict,
@@ -546,3 +582,56 @@ const oidcHopPageHTML = `<!doctype html>
 <style>:root{color-scheme:light dark;font-family:system-ui,sans-serif}body{margin:0;min-height:100vh;display:grid;place-items:center;background:Canvas;color:CanvasText}</style>
 </head><body><main><p>{{.Msg}} <a href="{{.Next}}">Continue</a></p></main></body></html>
 `
+
+// pinFromLog pins the name of an OIDC session the operator log brought
+// from the other controller of a pair (#710): its sign-in there pinned the
+// name to that account, and this controller holds the same pin, so the
+// session acts here after a takeover and no other account can take the
+// name here first. Only a session that would stand here is used: this
+// controller's issuer, not signed out here, still held, the log synced. A name pinned here to
+// another account keeps its pin: the session does not act here, and the
+// journal names the fix. Nothing is pinned that the session's own
+// sign-in did not (a sign-out or an unpin ended it before it was adopted).
+func (s *Server) pinFromLog(se session) {
+	if !se.oidc || s.oidc == nil || s.users == nil || !s.policy.OIDC() {
+		return
+	}
+	// Only a session held now, from a copy of the log known complete: one
+	// adopted while this copy caught up may be ended by an entry still to
+	// come. It is pinned at its first use instead (sessionStands).
+	if !s.sessions.has(se.hash) || !s.sessions.syncedNow() {
+		return
+	}
+	target := se.key()
+	refused := func(reason, fix string) {
+		slog.Warn("auth: a sign-in from the other controller does not act here", "user", target, "reason", reason, "fix", fix)
+		s.audit.record(audit.Entry{User: "system", Source: audit.SourceSystem, Action: "auth.pin", Target: target, Session: se.hash,
+			Result: audit.ResultRefused, Detail: map[string]any{"from": "the other controller", "reason": reason, "fix": fix}})
+	}
+	if s.oidcIssuer == "" || se.issuer != s.oidcIssuer {
+		refused("signed in at issuer "+se.issuer+", not this controller's auth.oidc.issuer "+s.oidcIssuer,
+			"give both controllers the same auth.oidc.issuer (deploy the same project to both), then sign in again")
+		return
+	}
+	at, out, err := s.users.SignedOut(target)
+	if err != nil {
+		refused("this controller cannot read its sign-outs: "+err.Error(),
+			"see the journal's users.unavailable entry for which file in this controller's state directory to fix, then sign in again")
+		return
+	}
+	if out && !se.created.After(at) {
+		return // signed out here: it acts nowhere, nothing to pin
+	}
+	pin, fresh, err := s.users.PinFirst(se.user, se.issuer, se.sub, s.sessions.clock())
+	switch {
+	case err != nil:
+		refused("this controller cannot record which account "+se.user+" is: "+err.Error(),
+			"see the journal's users.unavailable entry for which file in this controller's state directory to fix, then sign in again")
+	case !pin.Same(se.issuer, se.sub):
+		refused("the name is pinned to another account at the provider on this controller",
+			"if the account was re-created at the provider, run naut users unpin "+se.user+" on both controllers, then sign in again")
+	case fresh:
+		s.audit.record(audit.Entry{User: "system", Source: audit.SourceSystem, Action: "auth.pin", Target: target, Session: se.hash,
+			Result: audit.ResultOK, Detail: map[string]any{"from": "the other controller", "issuer": se.issuer, "subject": se.sub}})
+	}
+}

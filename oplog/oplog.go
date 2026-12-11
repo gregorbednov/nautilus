@@ -29,13 +29,14 @@
 // replication is refused.
 //
 // Each instance keeps the log in memory and appends it to a local file
-// (synced per write; a torn final line from a crash is dropped), which
+// (synced per batch of entries; a torn final line from a crash is dropped), which
 // survives a process restart but not a reschedule. There is no durable
 // copy on the cluster being watched, on purpose: the log must not depend
 // on the platform it reports on. Two instances of three cannot form a
 // majority, so a split leaves exactly one side writable, and the other
-// says so (Status). The log is not compacted; at operator rates it grows
-// by kilobytes a day.
+// says so (Status). The log is not compacted (#1455): about 225 bytes per
+// entry on disk and 0.5 MB per 1,000 in memory, at a busy plant's rate
+// about 2,400 entries a day.
 //
 // Replica-to-replica calls require a shared token (constant-time compared)
 // whenever there is more than one peer, and replication is accepted only
@@ -317,6 +318,14 @@ const (
 	// before it can lead.
 	KindSession = "session"
 
+	// KindGrants is a role grant, revoke or reset made on the running
+	// controller (#1568): the server's liveChange, as JSON in Value, so a
+	// build from before it keeps the entry whole and applies it once it is
+	// upgraded and replays. It names a person and roles, never a
+	// credential. It never lapses: a revoke that commits late still
+	// applies.
+	KindGrants = "grants"
+
 	// KindNoop is a new leader's empty entry of its own term (SyncLeader):
 	// committing it commits everything before it, which is how a leader
 	// commits entries an earlier term stored but never committed (Raft
@@ -332,7 +341,12 @@ const (
 	// Lapsed), deciding by this entry alone, never by its own clock, so
 	// they all agree; and Apply sees the KindLapse itself, so a replica
 	// that had already carried out a named entry (its commit was known
-	// only outside the majority the new leader heard) ends it.
+	// only outside the majority the new leader heard) ends it. A lapse
+	// counts only for entries committed in the same range as it, so every
+	// replica moves its commit index only to one some leader committed at
+	// (#1466): the lapse's leader, and every later one, commits it and its
+	// entries together. (An earlier term's commit past a named entry,
+	// known only outside the new leader's majority, is the case above.)
 	KindLapse = "lapse"
 )
 
@@ -407,6 +421,14 @@ type Options struct {
 	// node (Options.Node) at the URL from, comes from that member by its
 	// peer TLS certificate. A refusal is answered 403.
 	Sender func(r *http.Request, node, from string) bool
+	// Proposer, when set, binds a forwarded proposal (POST
+	// /api/oplog/propose) to its connection: it reports whether r comes
+	// from the member whose URL is origin (the proposal's Origin, its
+	// Self) by its peer TLS certificate, and whether that member takes
+	// operator writes at all (a controller, never the witness). A refusal
+	// is answered 403. Nil: any holder of the cluster token proposes, as
+	// any origin.
+	Proposer func(r *http.Request, origin string) bool
 	// Timeout bounds one replica call (default 2s).
 	Timeout time.Duration
 	Now     func() time.Time
@@ -480,10 +502,33 @@ type Options struct {
 	// waits for the next start (Mark.SupersedeTo).
 	ResetInPlace bool
 
-	transport     http.RoundTripper // tests: an in-process network
-	afterVouchAsk func()            // tests: Vouch, between its asks and its mark
-	lim           limits            // tests: smaller chunks and bounds
-	markWrite     func(Mark) error  // tests: fails a mark write
+	// CompactRules is this build's compaction keep-rules version (#1455,
+	// docs/design/oplog-compaction.md §3): 0, compaction is off: nothing is
+	// advertised and nothing proposes a compaction. Any later change to a
+	// keep rule or an Entry field bumps it. A copy that may lead needs
+	// Compact with it; the witness, which never leads, sets it alone (it
+	// says the copy can take a compacted log and its installs).
+	CompactRules int
+	// Compact is the keep decision (#1455 §3; the server's, which knows the
+	// kinds): the leader asks it, on its own goroutine, which committed
+	// entries up to in.Through are kept, once the gate holds. Nil: this
+	// copy never proposes a compaction.
+	Compact Compactor
+	// Base, when set, is told the base's Through before a compacted log is
+	// replayed into Apply (at open, and when an install lands): everything
+	// up to it has been delivered, though only its kept entries are
+	// replayed, so a consumer's high-water marks start at it. Called under
+	// the node's lock; it must not call the node.
+	Base func(through uint64)
+
+	transport     http.RoundTripper               // tests: an in-process network
+	afterVouchAsk func()                          // tests: Vouch, between its asks and its mark
+	lim           limits                          // tests: smaller chunks and bounds
+	markWrite     func(Mark) error                // tests: fails a mark write
+	fileSync      func(*os.File) error            // tests: observes or fails a log file sync
+	compactCrash  func(step string) bool          // tests: a crash point in a physical compaction
+	decide        decideLimits                    // tests: the decision's timings and thresholds
+	freeDisk      func(dir string) (int64, error) // tests: the free disk a compaction checks
 }
 
 // Mark is a replica's log mark, kept in Options.Mark.
@@ -542,6 +587,14 @@ type Mark struct {
 	// not yet dropped (RetainedDropped): set in the same write, so a crash
 	// in between drops them at the next start.
 	DropRetained bool `json:"dropRetained,omitempty"`
+	// Base is the compacted base the log file was last rewritten to
+	// (#1455): a file whose base is lower was put back from before it, and
+	// is a lost log.
+	Base *MarkBase `json:"base,omitempty"`
+	// Diverged says why this copy's log is not the others' (a committed
+	// compaction did not fit it): it counts for nothing, and its next start
+	// moves it aside as File+".diverged-<unix>" and starts empty.
+	Diverged string `json:"diverged,omitempty"`
 }
 
 // Lineage is a log history (Mark.Lineage): its number, the random id it
@@ -643,6 +696,8 @@ const (
 type limits struct {
 	chunkEntries, chunkBytes, rounds int
 	body, resp                       int64
+	compactDelay                     func() time.Duration // before a physical compaction (default: random, up to a minute)
+	compactRetry                     time.Duration        // after one fails (default an hour)
 }
 
 // ErrTooLarge refuses a proposal whose entry is over maxEntryBytes. It was
@@ -665,10 +720,10 @@ type Node struct {
 	seqMu sync.Mutex
 	// mu guards the state below.
 	mu          sync.Mutex
-	entries     []Entry
-	commit      uint64 // applied up to here
-	term        uint64 // highest term seen
-	syncedTerm  uint64 // the term this leader last caught up for
+	entries     []stored // the log, in order (see stored)
+	commit      uint64   // applied up to here
+	term        uint64   // highest term seen
+	syncedTerm  uint64   // the term this leader last caught up for
 	file        *os.File
 	lastContact map[string]time.Time
 	// leaderHeard is when a leader's replication last matched here
@@ -687,6 +742,27 @@ type Node struct {
 	// spendOwed: a vouch's one-shot was spent in memory but the mark that
 	// records it could not be written (usedVouchLocked retries).
 	spendOwed bool
+
+	// Compaction (compact.go): cut is the newest committed base, carried
+	// out logically; disk the one the file (and memory's entries) hold.
+	// floor: every entry up to it is committed (a held K's Through). gen
+	// counts the file's rewrites. The worker rewrites the file to cut.
+	cut, disk      baseState
+	floor          uint64
+	gen            uint64
+	kick, done     chan struct{}
+	closeOnce      sync.Once
+	worker         sync.WaitGroup
+	workerOn       bool
+	closed         bool
+	compactRefused string
+	resets         uint64 // in-place starts over (resetDivergedLocked)
+	built          bool   // New is done: the worker may start
+	kickOwed       bool   // a kick from before then
+	// divergedAtStart: this process's start moved a diverged log aside, so
+	// a restart for a later one is a person's call (as supersededAtStart).
+	divergedAtStart bool
+	wireNode        // compaction on the wire (compact_wire.go)
 }
 
 // peerInfo is what a peer's last answer said of its log.
@@ -735,10 +811,24 @@ type Status struct {
 	// another override): neither counts the other until a person chooses
 	// one (naut redundancy vouch).
 	Forked []Fork `json:"forked,omitempty"`
+	// Compaction (#1455): CompactThrough is the base (0: none), Pending
+	// that the file is not rewritten to it yet, Refused why it waits (too
+	// little free disk); Diverged why this copy's log is not the others'.
+	CompactThrough uint64 `json:"compactThrough,omitempty"`
+	CompactPending bool   `json:"compactPending,omitempty"`
+	CompactRefused string `json:"compactRefused,omitempty"`
+	Diverged       string `json:"diverged,omitempty"`
+	wireStatus
 }
 
 // ErrReadOnly says this instance cannot commit a write right now.
 var ErrReadOnly = errors.New("oplog: read-only: no quorum reachable")
+
+// ErrNoLeader says a proposal was refused before anything was sent: this
+// instance is not the leader and knows none to forward to. It wraps
+// ErrReadOnly (errors.Is matches both), and unlike a forwarding failure it
+// is a definite no: nothing reached any peer.
+var ErrNoLeader = fmt.Errorf("%w: no leader known, nothing was sent", ErrReadOnly)
 
 // ErrUnconfirmed says a write was stored by the leader but not confirmed
 // by a majority: it may still be committed and applied later, so the
@@ -810,18 +900,32 @@ func New(o Options) (*Node, error) {
 			}}}
 	}
 	n := &Node{o: o, client: &http.Client{Timeout: o.Timeout, Transport: rt}, log: o.Log,
-		lastContact: map[string]time.Time{}, peers: map[string]peerInfo{}, pending: o.Pending}
+		lastContact: map[string]time.Time{}, peers: map[string]peerInfo{}, pending: o.Pending,
+		kick: make(chan struct{}, 1), done: make(chan struct{})}
 	if o.Mark != "" {
 		if err := n.openMarked(); err != nil {
 			return nil, err
 		}
-		return n, nil
-	}
-	if o.File != "" {
+	} else if o.File != "" {
 		if _, err := n.open(); err != nil {
 			return nil, err
 		}
 	}
+	if o.File != "" {
+		// A compaction's temp file a crash left (compactOnce): the log is
+		// whole without it, and it is as large as the log.
+		stray, _ := filepath.Glob(o.File + ".*.compact")
+		for _, f := range stray {
+			os.Remove(f)
+		}
+	}
+	n.mu.Lock()
+	n.built = true
+	if n.kickOwed {
+		n.kickCompact() // a committed compaction the file is not rewritten to
+	}
+	n.startDecide()
+	n.mu.Unlock()
 	return n, nil
 }
 
@@ -876,14 +980,50 @@ func (n *Node) openMarked() error {
 			return err
 		}
 		n.supersededAtStart = true
+	case m.Diverged != "" && !mutOplog("diverged_not_reset"):
+		// A committed compaction did not fit this log (divergeLocked):
+		// moved aside before it is replayed, started empty and unsynced, as
+		// a superseded one is; what the runtime retained of it is dropped.
+		kept, err := n.moveAside(".diverged-")
+		if err != nil {
+			return err
+		}
+		n.log.Error("oplog: this copy's operator-intent log DIVERGED from the others' and is moved aside: starting empty; it syncs from the leader", "kept", kept, "why", m.Diverged)
+		n.divergedAtStart = true
+		m, write = Mark{Identity: m.Identity, Term: m.Term, Lineage: m.Lineage, Lost: cmp(kept, "(missing)"), Superseded: m.Superseded, DropRetained: !n.o.ResetInPlace}, true
 	}
 	_, statErr := os.Stat(n.o.File)
 	missing := errors.Is(statErr, os.ErrNotExist)
+	// The replay may carry out a committed compaction that does not fit
+	// this log (divergeLocked), which records it in the mark: held in
+	// memory first, so it records it in this one.
+	n.mark = m
 	damaged, err := n.open()
 	if err != nil {
 		return err
 	}
-	if damaged || m.Held && (missing || len(n.entries) == 0) && !mutOplog("log_loss_silent") {
+	if d := n.mark.Diverged; d != "" && !mutOplog("diverged_at_open_dropped") {
+		m.Diverged, m.Synced, m.Alone, m.Accept, write = d, false, false, nil, true
+		if n.o.ResetInPlace && !mutOplog("witness_diverged_waits") {
+			// The witness applies nothing: it starts over now, not at a
+			// second start.
+			n.file.Close()
+			n.file, n.entries, n.commit, n.term = nil, nil, 0, 0
+			kept, err := n.moveAside(".diverged-")
+			if err != nil {
+				return err
+			}
+			if _, err := n.open(); err != nil {
+				return err
+			}
+			n.log.Error("oplog: this copy's operator-intent log DIVERGED from the others' and is moved aside: starting empty; it syncs from the leader", "kept", kept, "why", d)
+			m = Mark{Identity: m.Identity, Term: m.Term, Lineage: m.Lineage, Lost: cmp(kept, "(missing)"), Superseded: m.Superseded}
+		}
+	}
+	// A file put back from before its last compaction (its base lower than
+	// the mark's) is lost too: the entries since were acknowledged.
+	behind := m.Base != nil && n.disk.Through < m.Base.Through && !mutOplog("compact_lost_rule_off")
+	if damaged || m.Held && (missing || len(n.entries) == 0 && n.disk.Through == 0 || behind) && !mutOplog("log_loss_silent") {
 		// Lost under the held mark (or damaged, which loses its tail):
 		// this replica acknowledged entries it no longer has. Keep what
 		// is there, start empty, count for nothing until a synced leader
@@ -892,6 +1032,7 @@ func (n *Node) openMarked() error {
 			n.file.Close()
 		}
 		n.file, n.entries, n.commit, n.term = nil, nil, 0, 0
+		n.cut, n.disk, n.floor = baseState{}, baseState{}, 0
 		kept := "(missing)"
 		if !missing {
 			if kept, err = n.moveAside(".lost-"); err != nil {
@@ -1136,7 +1277,7 @@ func (n *Node) writeMarkFile(m Mark) error {
 // syncedLocked: this replica's log is known to hold every committed entry
 // (always, without a mark). Caller holds mu.
 func (n *Node) syncedLocked() bool {
-	return n.o.Mark == "" || n.mark.Synced && !n.pending && !n.supersedingLocked()
+	return !n.stoppedLocked() && (n.o.Mark == "" || n.mark.Synced && !n.pending)
 }
 
 // supersedingLocked: this copy heard a higher log history and moves its
@@ -1258,7 +1399,7 @@ func (n *Node) RetainedStale() bool {
 // review). Caller holds mu, or is New.
 func (n *Node) setMarkMem(m Mark) {
 	n.mark = m
-	n.stale.Store(n.supersedingLocked() || m.DropRetained)
+	n.stale.Store(n.stoppedLocked() || m.DropRetained)
 }
 
 // RetainedDropped records that the caller dropped what the runtime
@@ -1429,63 +1570,88 @@ func (n *Node) countsLocked(peer string) bool {
 
 // fileLine is one line of the local copy: an entry, or a commit mark.
 type fileLine struct {
-	E *Entry  `json:"e,omitempty"`
-	C *uint64 `json:"c,omitempty"`
+	E *Entry      `json:"e,omitempty"`
+	C *uint64     `json:"c,omitempty"`
+	B *baseHeader `json:"b,omitempty"` // a compacted log's first line
 }
 
 // open reads the file, dropping a torn final line, and replays the
-// committed prefix. damaged: a line before the last could not be read
-// (not a torn write, which is only ever the last line); everything from it
-// on was dropped. With a mark that is a lost log (openMarked).
+// committed prefix. It streams the file, one line at a time (#1455).
+// damaged: a line before the last could not be read (not a torn write,
+// which is only ever the last line); everything from it on was dropped.
+// With a mark that is a lost log (openMarked).
 func (n *Node) open() (damaged bool, err error) {
 	f, err := os.OpenFile(n.o.File, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return false, err
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		f.Close()
-		return false, err
-	}
-	good := 0
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	for sc.Scan() {
-		line := sc.Bytes()
-		var l fileLine
-		if err := json.Unmarshal(line, &l); err != nil {
-			break // a torn last line: keep what parsed, drop the rest
+	n.gen++
+	n.cut, n.disk, n.floor = baseState{}, baseState{}, 0
+	first := true
+	var hdr baseHeader
+	var kept []uint64
+	good, size, damaged, err := scanLines(f, func(line []byte) (bool, error) {
+		if first {
+			// A compacted log's header, only ever its first line (#1455).
+			first = false
+			h, is, err := readHeader(line)
+			if err != nil {
+				return false, fmt.Errorf("oplog: %s: %w", n.o.File, err)
+			}
+			if is {
+				hdr = h
+				return true, nil
+			}
 		}
-		good += len(line) + 1
+		e, c, old, ok := storedLine(line)
 		switch {
-		case l.E != nil:
-			n.entries = append(n.entries, *l.E)
-			if l.E.Term > n.term {
-				n.term = l.E.Term
+		case !ok:
+			return false, nil // a torn last line: keep what parsed, drop the rest
+		case e != nil:
+			if hdr.Through > 0 && e.Seq <= hdr.Through {
+				kept = append(kept, e.Seq)
 			}
-		case l.C != nil:
-			n.commit = *l.C
-		default:
-			// The first format wrote one bare Entry per line, every one
-			// applied as written: load it as committed.
-			var e Entry
-			if err := json.Unmarshal(line, &e); err == nil && e.Seq > 0 {
-				n.entries = append(n.entries, e)
+			n.entries = append(n.entries, *e)
+			n.noteFloorLocked(*e)
+			n.term = max(n.term, e.Term)
+			if old {
+				// The first format wrote one bare Entry per line, every
+				// one applied as written: load it as committed.
 				n.commit = e.Seq
-				continue
 			}
-			f.Close()
+		case c != nil:
+			n.commit = *c
+		default:
 			return false, fmt.Errorf("oplog: %s: unrecognised line %q", n.o.File, truncateStr(string(line), 80))
 		}
+		return true, nil
+	})
+	if err != nil {
+		f.Close()
+		n.entries, n.commit, n.term, n.floor = nil, 0, 0, 0
+		return false, err
 	}
-	if good < len(data) {
-		// A torn write is only ever the last line: each line goes out in
-		// one write, synced before it is acknowledged. A bad line with
-		// more after it is damage.
-		rest := data[good:]
-		if i := bytes.IndexByte(rest, '\n'); i >= 0 && len(bytes.TrimSpace(rest[i+1:])) > 0 {
-			damaged = true
+	if hdr.Through > 0 {
+		// The base the header names must be the kept entries the file
+		// holds: else the file is damaged (a lost log, with a mark).
+		b := baseState{Through: hdr.Through, ThroughTerm: hdr.ThroughTerm, Compact: hdr.Compact, Kept: kept, Digest: hdr.Digest, Rules: hdr.Rules, K: hdr.K}
+		n.disk, n.cut = b, b
+		if dg := pairDigest(kept, n.termLocked); (len(kept) != hdr.Kept || dg != hdr.Digest) && !mutOplog("compact_header_unchecked") {
+			why := fmt.Errorf("oplog: %s: the compacted base holds %d entries (digest %.12s), its header names %d (%.12s)", n.o.File, len(kept), dg, hdr.Kept, hdr.Digest)
+			f.Close()
+			n.entries, n.commit, n.term, n.floor = nil, 0, 0, 0
+			n.cut, n.disk = baseState{}, baseState{}
+			if n.o.Mark != "" {
+				n.log.Error("oplog: the log file is damaged", "error", why)
+				return true, nil
+			}
+			return false, why
 		}
+	}
+	if good < size {
+		// A torn write is only ever at the end: lines go out in one write
+		// (appendLines), newline last, synced before any is acknowledged.
+		// A bad line with more after it is damage.
 		if damaged && n.o.Mark != "" {
 			// Nothing applied, nothing truncated: openMarked keeps the
 			// file whole, aside, and starts empty.
@@ -1493,8 +1659,8 @@ func (n *Node) open() (damaged bool, err error) {
 			n.entries, n.commit, n.term = nil, 0, 0
 			return true, nil
 		}
-		n.log.Warn("oplog: dropping a torn final line", "file", n.o.File, "bytes", len(data)-good, "damaged", damaged)
-		if err := f.Truncate(int64(good)); err != nil {
+		n.log.Warn("oplog: dropping a torn final line", "file", n.o.File, "bytes", size-good, "damaged", damaged)
+		if err := f.Truncate(good); err != nil {
 			f.Close()
 			return false, err
 		}
@@ -1504,6 +1670,12 @@ func (n *Node) open() (damaged bool, err error) {
 		return false, err
 	}
 	n.file = f
+	// Everything up to the base, and up to any held K's Through, is
+	// committed (the commit floor): a catch-up commits only at its last
+	// page, and a failed commit line only warns, so the file's own commit
+	// line may say less.
+	n.commit = min(max(n.commit, n.disk.Through, n.floor), n.lastLocked())
+	n.baseLocked(n.disk.Through)
 	n.applyRange(n.entries, n.commit)
 	return damaged, nil
 }
@@ -1511,29 +1683,42 @@ func (n *Node) open() (damaged bool, err error) {
 // ReadCommitted reads a log file without opening a node: the entries it
 // holds that are committed, in order. A tool that reads a stopped
 // controller's log (naut notes export) uses it. A torn final line is
-// ignored; a file that does not parse before its end is an error.
+// ignored; a file that does not parse before its end is an error. It
+// streams the file (#1455); what it returns is the committed log.
 func ReadCommitted(path string) ([]Entry, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
 	var es []Entry
-	var commit uint64
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	good := 0
-	for sc.Scan() {
-		line := sc.Bytes()
+	var commit, floor uint64
+	var bad string
+	first := true
+	_, _, damaged, err := scanLines(f, func(line []byte) (bool, error) {
+		if first {
+			first = false
+			if h, is, err := readHeader(line); is {
+				if err != nil {
+					return false, fmt.Errorf("oplog: %s: %w", path, err)
+				}
+				floor = h.Through // a compacted log: its base is committed
+				return true, nil
+			}
+		}
 		var l fileLine
 		if err := json.Unmarshal(line, &l); err != nil {
-			if rest := data[good:]; bytes.IndexByte(rest, '\n') >= 0 && len(bytes.TrimSpace(rest[bytes.IndexByte(rest, '\n')+1:])) > 0 {
-				return nil, fmt.Errorf("oplog: %s: unrecognised line %q", path, truncateStr(string(line), 80))
-			}
-			break
+			bad = truncateStr(string(line), 80)
+			return false, nil
 		}
-		good += len(line) + 1
 		switch {
 		case l.E != nil:
+			if l.E.Kind == KindCompact {
+				var b compactBody
+				if json.Unmarshal(l.E.Value, &b) == nil {
+					floor = max(floor, b.Through) // a held K's Through is committed
+				}
+			}
 			es = append(es, *l.E)
 		case l.C != nil:
 			commit = *l.C
@@ -1544,6 +1729,19 @@ func ReadCommitted(path string) ([]Entry, error) {
 				commit = e.Seq
 			}
 		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if damaged {
+		if bad == "" {
+			bad = "(a line over 1 MiB)"
+		}
+		return nil, fmt.Errorf("oplog: %s: unrecognised line %q", path, bad)
+	}
+	if len(es) > 0 {
+		commit = min(max(commit, floor), es[len(es)-1].Seq)
 	}
 	out := es[:0]
 	for _, e := range es {
@@ -1554,8 +1752,17 @@ func ReadCommitted(path string) ([]Entry, error) {
 	return out, nil
 }
 
-// Close releases the file.
+// Close stops the compaction worker and releases the file.
 func (n *Node) Close() error {
+	n.mu.Lock()
+	n.closed = true
+	n.mu.Unlock()
+	n.closeOnce.Do(func() {
+		if n.done != nil {
+			close(n.done)
+		}
+	})
+	n.worker.Wait()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.file != nil {
@@ -1605,11 +1812,18 @@ func (n *Node) Commit() uint64 {
 	return n.commit
 }
 
+// entriesForTest is every stored entry, decoded. Tests only.
+func (n *Node) entriesForTest() []Entry {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.afterLocked(0)
+}
+
 func (n *Node) lastLocked() uint64 {
 	if len(n.entries) == 0 {
-		return 0
+		return n.cut.Through
 	}
-	return n.entries[len(n.entries)-1].Seq
+	return max(n.entries[len(n.entries)-1].Seq, n.cut.Through)
 }
 
 // After returns the entries after seq.
@@ -1620,22 +1834,67 @@ func (n *Node) After(seq uint64) []Entry {
 }
 
 func (n *Node) afterLocked(seq uint64) []Entry {
-	i := sort.Search(len(n.entries), func(i int) bool { return n.entries[i].Seq > seq })
-	out := make([]Entry, len(n.entries)-i)
-	copy(out, n.entries[i:])
+	return decodeAll(n.entries[n.indexAfterLocked(seq):])
+}
+
+// indexAfterLocked is the index of the first entry after seq. Caller
+// holds mu.
+func (n *Node) indexAfterLocked(seq uint64) int {
+	return sort.Search(len(n.entries), func(i int) bool { return n.entries[i].Seq > seq })
+}
+
+// decodeAll decodes stored entries.
+func decodeAll(ss []stored) []Entry {
+	out := make([]Entry, len(ss))
+	for i, s := range ss {
+		out[i] = s.entry()
+	}
 	return out
 }
 
 // writeLine appends one line to the file and syncs it. Caller holds mu.
 func (n *Node) writeLine(l fileLine) error {
-	if n.file == nil {
+	return n.appendLines(appendLine(nil, l))
+}
+
+// appendLine adds l to buf as one line of the file.
+func appendLine(buf []byte, l fileLine) []byte {
+	b, _ := json.Marshal(l)
+	return append(append(buf, b...), '\n')
+}
+
+// appendLines appends whole lines to the file in one write and syncs
+// once: a crash leaves the lines before it and, at most, the last one cut
+// short (a torn write, which open drops). Nothing they hold counts as
+// stored until it returns. A failed write or sync cuts the file back to
+// where it was, so a line that may not be on disk is not on it later
+// either; if even that fails the file is closed, and every later write
+// fails, so nothing more is stored or acknowledged here. Caller holds mu.
+func (n *Node) appendLines(buf []byte) error {
+	if n.file == nil || len(buf) == 0 {
 		return nil
 	}
-	b, _ := json.Marshal(l)
-	if _, err := n.file.Write(append(b, '\n')); err != nil {
+	end, err := n.file.Seek(0, io.SeekEnd)
+	if err != nil {
 		return err
 	}
-	return n.file.Sync()
+	_, err = n.file.Write(buf)
+	switch {
+	case err != nil || mutOplog("batch_not_synced"):
+	default:
+		if n.o.fileSync != nil {
+			err = n.o.fileSync(n.file)
+		} else {
+			err = n.file.Sync()
+		}
+	}
+	if err != nil {
+		if terr := n.file.Truncate(end); terr != nil {
+			n.file.Close()
+			return errors.Join(err, terr)
+		}
+	}
+	return err
 }
 
 // rewrite replaces the file with the current entries and commit mark,
@@ -1658,10 +1917,17 @@ func (n *Node) rewrite() error {
 		return err
 	}
 	w := bufio.NewWriter(tmp)
-	for i := range n.entries {
-		e := n.entries[i]
-		b, _ := json.Marshal(fileLine{E: &e})
-		if _, err := w.Write(append(b, '\n')); err != nil {
+	n.gen++
+	if d := n.disk; d.Compact > 0 {
+		if _, err := w.Write(appendLine(nil, fileLine{B: &baseHeader{Why: compactWhy, Through: d.Through, ThroughTerm: d.ThroughTerm,
+			Compact: d.Compact, Kept: len(d.Kept), Digest: d.Digest, Rules: d.Rules, Lineage: n.mark.Lineage, K: d.K}})); err != nil {
+			return fail(err)
+		}
+	}
+	var line []byte
+	for _, s := range n.entries {
+		line = s.line(line[:0])
+		if _, err := w.Write(line); err != nil {
 			return fail(err)
 		}
 	}
@@ -1691,10 +1957,16 @@ func (n *Node) rewrite() error {
 		_ = d.Sync() // not supported on Windows; NTFS journals the rename
 		d.Close()
 	}
-	f, err := os.OpenFile(n.o.File, os.O_RDWR|os.O_APPEND, 0o600)
+	// Not O_APPEND: appendLines seeks to the end before each write, and on
+	// Windows an append-only handle cannot truncate, so a failed write
+	// could not be cut back (#1455).
+	f, err := os.OpenFile(n.o.File, os.O_RDWR, 0o600)
 	if err != nil {
 		// n.file stays the closed handle, so every later write fails
 		// loudly rather than being skipped as if there were no file.
+		if renameErr == nil {
+			err = fmt.Errorf("%w: %w", errRewritten, err) // the new file is in place
+		}
 		return errors.Join(renameErr, err)
 	}
 	n.file = f
@@ -1709,6 +1981,10 @@ func truncateStr(s string, n int) string {
 }
 
 var errGap = errors.New("gap")
+
+// errRewritten: rewrite put the new file in place, then could not reopen
+// it. The file holds what memory does; nothing more can be written.
+var errRewritten = errors.New("oplog: the log was rewritten but could not be reopened")
 
 // errTermNotSynced: this leader has not caught up for its term, so it
 // sends nothing (replicateTo) and a follower takes nothing from it
@@ -1735,8 +2011,7 @@ var errMismatch = errors.New("mismatch")
 // (leaderCatchUp). An older term's uncommitted entry can sit at a seq where
 // that log holds a lower term's entry, so a term comparison here would
 // refuse the very replacement that keeps the logs equal.
-func (n *Node) acceptLocked(es []Entry) (int, error) {
-	fresh := 0
+func (n *Node) acceptLocked(es []Entry) (fresh int, err error) {
 	if len(es) > 0 && n.o.Mark != "" && !n.mark.Held {
 		// Held before the first entry is stored, so it is durable before
 		// any entry is acknowledged: a log lost after that is seen.
@@ -1746,16 +2021,35 @@ func (n *Node) acceptLocked(es []Entry) (int, error) {
 			return 0, fmt.Errorf("oplog: the log's mark: %w", err)
 		}
 	}
+	// The new lines go out together, in one write and one sync, on every
+	// way out (#1455: one fsync per batch, not per entry): an entry taken
+	// into memory is counted by the next answer that carries this log's
+	// last seq, so it is on disk before this returns, error or not.
+	// If they can't be written and synced, the entries they hold leave
+	// memory too: an answer must never count what the disk may not hold.
+	var buf []byte
+	durable := len(n.entries)
+	defer func() {
+		if ferr := n.appendLines(buf); ferr != nil {
+			if !mutOplog("batch_kept_on_sync_failure") {
+				n.entries = n.entries[:durable]
+			}
+			err = errors.Join(err, ferr)
+		}
+	}()
 	for _, e := range es {
+		if e.Seq <= n.cut.Through && !mutOplog("compact_accept_below_base") {
+			continue // committed, and compacted here: what the base holds of it is the log's
+		}
 		last := n.lastLocked()
 		switch {
 		case e.Seq > last+1:
 			return fresh, fmt.Errorf("%w: have %d, got %d", errGap, last, e.Seq)
 		case e.Seq == last+1:
-			n.entries = append(n.entries, e)
-			if err := n.writeLine(fileLine{E: &e}); err != nil {
-				return fresh, err
-			}
+			s := storedOf(e)
+			n.entries = append(n.entries, s)
+			n.noteFloorLocked(s)
+			buf = s.line(buf)
 			fresh++
 		default:
 			i := sort.Search(len(n.entries), func(i int) bool { return n.entries[i].Seq >= e.Seq })
@@ -1766,11 +2060,28 @@ func (n *Node) acceptLocked(es []Entry) (int, error) {
 			if e.Seq <= n.commit {
 				return fresh, fmt.Errorf("%w: a different entry at committed seq %d", errConflict, e.Seq)
 			}
-			// Replace the uncommitted suffix.
-			n.entries = append(n.entries[:i:i], e)
-			if err := n.rewrite(); err != nil {
+			// Replace the uncommitted suffix. The lines so far go to the
+			// file first, as each did before the batch, so a rewrite that
+			// fails leaves the file as it would have been.
+			if err := n.appendLines(buf); err != nil {
+				buf = nil
+				n.entries = n.entries[:durable]
 				return fresh, err
 			}
+			buf = nil
+			// A new slice (capacity i), so the old one is whole if the
+			// rewrite fails: then the file still holds the old suffix, and
+			// so must memory (Fable, #1455 review).
+			before := n.entries
+			n.entries = append(n.entries[:i:i], storedOf(e))
+			n.noteFloorLocked(n.entries[i])
+			if err := n.rewrite(); err != nil {
+				if !errors.Is(err, errRewritten) && !mutOplog("rewrite_failure_kept") {
+					n.entries = before
+				}
+				return fresh, err
+			}
+			durable = len(n.entries)
 			fresh++
 		}
 		if err := n.raiseTermLocked(e.Term); err != nil {
@@ -1782,45 +2093,86 @@ func (n *Node) acceptLocked(es []Entry) (int, error) {
 
 // commitTo applies entries up to seq (bounded by what is stored) and
 // records the mark. Caller holds mu.
-func (n *Node) commitTo(seq uint64) {
+func (n *Node) commitTo(seq uint64) error {
+	if n.mark.Diverged != "" && !mutOplog("diverged_counts") {
+		return errDiverged // it commits and applies nothing more
+	}
 	if seq > n.lastLocked() {
 		seq = n.lastLocked()
 	}
 	if seq <= n.commit {
-		return
+		return nil
 	}
-	n.applyRange(n.afterLocked(n.commit), seq)
+	n.applyRange(n.entries[n.indexAfterLocked(n.commit):], seq)
+	if n.mark.Diverged != "" {
+		// A compaction in the range did not fit this log: nothing more is
+		// committed here. The witness's copy starts over at once.
+		if n.o.ResetInPlace {
+			if err := n.resetDivergedLocked(); err != nil {
+				n.log.Error("oplog: moving the diverged log aside", "error", err)
+			}
+		}
+		return errDiverged
+	}
 	n.commit = seq
 	c := seq
 	if err := n.writeLine(fileLine{C: &c}); err != nil {
 		n.log.Warn("oplog: commit mark", "error", err)
 	}
+	return nil
 }
 
 // applyRange applies the entries of es up to seq, the range being
 // committed, in order. An entry a KindLapse in that same range names is
 // applied as Lapsed: the look ahead stops at seq, since an uncommitted
 // KindLapse may yet be replaced by a newer term's leader.
-func (n *Node) applyRange(es []Entry, seq uint64) {
+func (n *Node) applyRange(es []stored, seq uint64) {
+	// Two passes over the stored range, each decoding one entry at a time
+	// (#1455): at open the range is the whole log.
 	lapsed := map[uint64]bool{}
-	for _, e := range es {
-		if e.Seq <= seq && e.Kind == KindLapse && !mutOplog("lapse_ignored") {
+	for _, s := range es {
+		if s.Seq > seq {
+			break
+		}
+		if !s.mayLapse() {
+			continue
+		}
+		if e := s.entry(); e.Kind == KindLapse && !mutOplog("lapse_ignored") {
 			for _, r := range e.Refs {
 				lapsed[r] = true
 			}
 		}
 	}
-	for _, e := range es {
-		if e.Seq > seq {
+	for _, s := range es {
+		if s.Seq > seq {
 			break
+		}
+		e := s.entry()
+		if e.Kind == KindCompact || e.Seq == n.cut.Compact && e.Seq != 0 && !mutOplog("install_k_tail_unchecked") {
+			// Carried out by the log, never applied (compact.go); an entry
+			// at the seq of the compaction that made the base must be it.
+			n.carryOutLocked(e)
+			if n.mark.Diverged != "" {
+				return
+			}
+			continue
 		}
 		e.Lapsed = lapsed[e.Seq] && e.Kind != KindLapse
 		n.apply(e)
 	}
 }
 
+// baseLocked tells Options.Base that everything up to through (a
+// compacted base's, 0: none) is delivered, before its kept entries are
+// replayed. Caller holds mu.
+func (n *Node) baseLocked(through uint64) {
+	if through > 0 && n.o.Base != nil && !mutOplog("base_hook_skipped") {
+		n.o.Base(through)
+	}
+}
+
 func (n *Node) apply(e Entry) {
-	if n.o.Apply == nil || e.Kind == KindNoop {
+	if n.o.Apply == nil || e.Kind == KindNoop || e.Kind == KindCompact {
 		return
 	}
 	if err := n.o.Apply(e); err != nil {
@@ -1853,6 +2205,9 @@ type replicateReq struct {
 	// "forked"); one at a lower one is superseded (#1029 3c-3c-2a).
 	// Omitted (0) by a build from before.
 	Lineage
+	// Install: a page of the sender's compacted base, for a copy behind it
+	// that advertised a rules version (compact_wire.go).
+	Install *installReq `json:"install,omitempty"`
 }
 
 type replicateResp struct {
@@ -1866,6 +2221,7 @@ type replicateResp struct {
 	// Lineage is the follower's log history; on a 409 "history",
 	// "forked" or "superseded" it says which.
 	Lineage
+	compactWire
 }
 
 type proposeResp struct {
@@ -1897,6 +2253,7 @@ type afterResp struct {
 	// SetAside: it started over another identity's log that held entries
 	// and has not synced since (Mark.SetAside).
 	SetAside bool `json:"setAside,omitempty"`
+	compactWire
 }
 
 // Propose takes an operator event from this instance's client: sequenced
@@ -1912,7 +2269,7 @@ func (n *Node) Propose(ctx context.Context, e Entry) (Entry, error) {
 	}
 	leader := n.leaderAddr()
 	if leader == "" {
-		return Entry{}, ErrReadOnly
+		return Entry{}, ErrNoLeader
 	}
 	var out proposeResp
 	if err := n.call(ctx, leader, "/api/oplog/propose", e, &out); err != nil {
@@ -1928,252 +2285,6 @@ func (n *Node) Propose(ctx context.Context, e Entry) (Entry, error) {
 		n.log.Warn("oplog: catch-up after propose", "error", err)
 	}
 	return out.Entry, nil
-}
-
-// leaderCatchUp is what a new leader does before its first write of a
-// term: fetch from every peer whatever is after our last entry and take
-// the most advanced answer, so an instance that lost its file (a
-// reschedule) and then took the lease does not number its first write
-// over entries its peers already committed. Raft restricts votes to the
-// most advanced log; here the leader is elected elsewhere, so it catches
-// up instead. Caller holds seqMu.
-//
-// It succeeds only when the peers that answered and this instance make a
-// majority: a committed entry is stored on a majority, and any majority
-// meets it, so then the most advanced answer holds every committed entry.
-// Fewer answers and it returns ErrReadOnly and the term stays unsynced, so
-// the next call asks again.
-func (n *Node) leaderCatchUp(ctx context.Context, term uint64) error {
-	n.mu.Lock()
-	if n.syncedTerm == term {
-		n.mu.Unlock()
-		return nil
-	}
-	if n.supersedingLocked() {
-		n.mu.Unlock()
-		return fmt.Errorf("%w: %w", ErrReadOnly, errSuperseded)
-	}
-	// From the COMMIT index, not the last entry: an uncommitted suffix of
-	// this leader's own may be stale (stored, never replicated, and since
-	// overtaken by a committed entry at the same seq), and only answers
-	// from its commit on carry the entries that replace it. Its own suffix
-	// is one of the candidates, when it counts.
-	from := n.commit
-	last := n.lastLocked()
-	own := afterResp{Entries: n.afterLocked(from), Commit: n.commit, LastSeq: last, LastTerm: n.termAtLocked(last)}
-	selfCounts := n.syncedLocked() || mutOplog("unsynced_self_counted")
-	// A vouched log's first catch-up as leader (Vouch): it waits for every
-	// peer, and only when EVERY peer answered, takes the most up-to-date
-	// log among itself and those that count, even when that is itself
-	// alone. Once. A silent peer may hold a write a majority committed
-	// without this log (#1053 review: two vouched controllers, one silent
-	// witness): then it fails, and the vouch is kept for when it answers,
-	// unless the person accepted that peer's loss (Mark.Accept).
-	alone := selfCounts && n.mark.Alone
-	accept := n.mark.Accept
-	hist := n.mark.Lineage
-	n.mu.Unlock()
-	// The most advanced log is Raft's "up to date", compared on each WHOLE
-	// log's last entry: the higher term wins, then the higher seq, so an
-	// older term's uncommitted leftovers never outrank a newer term's
-	// committed log, even one that ends at the commit index (and so sends
-	// no entries). This leader's own log wins a tie.
-	better := func(a, b afterResp) bool {
-		return a.LastTerm > b.LastTerm || a.LastTerm == b.LastTerm && a.LastSeq > b.LastSeq
-	}
-	// Only a replica that counts is a candidate, or counts toward the
-	// majority: one whose log is not synced (lost, rebuilt, another
-	// identity) may lack committed entries, and a majority that counted
-	// it might hold them nowhere (#710 3b-4).
-	var best afterResp
-	bestSelf, answered, commit := false, 0, uint64(0)
-	if selfCounts {
-		best, bestSelf = own, true
-		answered, commit = 1, own.Commit
-	}
-	var errs []string
-	var newer error
-	var silent []string
-	type ahead struct {
-		p   string
-		got afterResp
-	}
-	var uncounted []ahead // answers that don't count, at this history
-	var forked []string   // copies whose log forked from this one
-	type answer struct {
-		got afterResp
-		err error
-	}
-	// Every peer at once; decided once a majority that counts answered
-	// (any majority meets the commit majority, so its most advanced log
-	// holds every committed entry), after a short wait for the rest. A
-	// straggler that has seen a newer term is not waited for: this
-	// leader's own lease ends it, and its replication is refused by term.
-	fanOut(ctx, n, n.others(), func(ctx context.Context, p string) answer {
-		got, err := n.fetchAfter(ctx, p, from)
-		return answer{got, err}
-	}, func(p string, a answer) bool {
-		switch {
-		case a.err != nil:
-			errs = append(errs, p+": "+a.err.Error())
-			silent = append(silent, p)
-		case a.got.History > hist.History:
-			// A newer log history (a person accepted a loss elsewhere):
-			// this copy's log is superseded (fetchAfter has learnt it).
-			newer = fmt.Errorf("%w: %s holds a newer log history (%d; this copy %d): %w", ErrReadOnly, n.name(p), a.got.History, hist.History, errSuperseded)
-			return true
-		case a.got.Term > term:
-			// A peer has seen a newer term: this leadership is over.
-			newer = fmt.Errorf("%w: a peer is at term %d, this leader at %d", ErrReadOnly, a.got.Term, term)
-			return true
-		case a.got.History < hist.History && !mutOplog("history_lower_counted"):
-			// An older history's copy: its loss was accepted when this one
-			// started; it neither counts nor holds anything to wait for.
-			errs = append(errs, p+": its log is an older history's (superseded)")
-		case a.got.Lineage.forks(hist) && !mutOplog("history_fork_counted"):
-			// Another override's log at the same number: it never counts,
-			// and only a person's choice (a vouch here, its catch-up
-			// overriding it) ends the fork.
-			errs = append(errs, fmt.Sprintf("%s: its log forked from this one at history %d (accepted by %s)", p, a.got.History, a.got.HistoryBy))
-			forked = append(forked, p)
-		case !n.counts(p, a.got.Unsynced, a.got.Identity, a.got.Lineage, hist):
-			errs = append(errs, p+": its log is not synced")
-			uncounted = append(uncounted, ahead{p, a.got})
-		default:
-			answered++
-			commit = max(commit, a.got.Commit)
-			if better(a.got, best) {
-				best, bestSelf = a.got, false
-			}
-		}
-		return !alone && answered >= n.majority()
-	})
-	if newer != nil {
-		return newer
-	}
-	// What going ahead alone would override: a silent peer (it may hold a
-	// write a majority committed without this log), and a copy that
-	// answers but doesn't count yet with a later log (a witness in its
-	// quiet period after a re-commission, #1053), whose entries would be
-	// lost. Each only as the person accepted (Mark.Accept), else it waits.
-	var outside []string
-	for _, p := range silent {
-		if !accept.covers(p, true, false, 0, 0) && !mutOplog("vouch_alone_partial") {
-			outside = append(outside, n.name(p)+" does not answer")
-		}
-	}
-	overrides := len(silent) > 0
-	waitAhead := ""
-	for _, u := range uncounted {
-		if !better(u.got, best) {
-			continue
-		}
-		overrides = true
-		if accept.covers(u.p, false, false, u.got.LastTerm, u.got.LastSeq) || mutOplog("vouch_alone_ignores_ahead") {
-			continue
-		}
-		if accept == nil {
-			waitAhead = fmt.Sprintf("%s holds a later log (term %d, seq %d) but does not count yet", n.name(u.p), u.got.LastTerm, u.got.LastSeq)
-		}
-		outside = append(outside, fmt.Sprintf("%s holds a later log (term %d, seq %d) that does not count", n.name(u.p), u.got.LastTerm, u.got.LastSeq))
-	}
-	// A fork the person accepted at the vouch is overridden by this
-	// catch-up even with a majority that counts: the only case a vouch
-	// acts on a synced copy whose majority counts, since choosing one side
-	// of a fork is what it is for. A fork not accepted waits.
-	resolves := false
-	for _, p := range forked {
-		switch {
-		case alone && accept.covers(p, false, true, 0, 0):
-			resolves = !mutOplog("fork_resolved_without_bump")
-		case alone:
-			outside = append(outside, n.name(p)+"'s log forked from this one")
-		}
-	}
-	useVouch := answered < n.majority() && alone
-	if (useVouch || alone && len(forked) > 0) && len(outside) > 0 {
-		if waitAhead != "" && len(outside) == 1 {
-			return fmt.Errorf("%w: a vouched catch-up waits: %s", ErrReadOnly, waitAhead)
-		}
-		if accept == nil {
-			return fmt.Errorf("%w: catch-up heard from %d of %d that count (%s); a vouched catch-up needs every copy to answer", ErrReadOnly, answered, len(n.o.Peers), strings.Join(errs, "; "))
-		}
-		sort.Strings(outside)
-		return fmt.Errorf("%w: a vouched catch-up waits: not what was accepted (%s): naut redundancy vouch again", ErrReadOnly, strings.Join(outside, "; "))
-	}
-	if useVouch && overrides && len(silent) == len(n.others()) && !mutOplog("override_all_silent") {
-		// Every other copy silent (naut-lead, 3c-3c-2a (i)): the new
-		// history would sit on this copy alone, and the other two, back at
-		// the old one, could commit there and lose it all at first contact.
-		// Alone this copy commits nothing anyway.
-		return fmt.Errorf("%w: a loss accepted with every other copy silent would leave the new history on this copy alone: bring one back or rebuild it (a rebuilt witness answers), then naut redundancy vouch again", ErrReadOnly)
-	}
-	if answered < n.majority() && !useVouch {
-		why := ""
-		switch {
-		case !selfCounts:
-			why = "; this replica's own log is not synced"
-		case alone:
-			why = "; a vouched catch-up needs every copy to answer"
-		}
-		return fmt.Errorf("%w: catch-up heard from %d of %d that count (%s)%s", ErrReadOnly, answered, len(n.o.Peers), strings.Join(errs, "; "), why)
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if !n.mark.Lineage.same(hist) || n.supersedingLocked() {
-		// A newer history was heard while the peers were asked.
-		return fmt.Errorf("%w: the log history moved during the catch-up", ErrReadOnly)
-	}
-	// A counting copy's entries (the same history's) are taken first: a
-	// crash before the bump below then leaves this copy at the old history
-	// with them and its one-shot pending, never at the new one without
-	// them (#1177 review nit).
-	if !bestSelf && len(best.Entries) > 0 {
-		if _, err := n.acceptLocked(best.Entries); err != nil {
-			n.log.Warn("oplog: leader catch-up", "error", err)
-			return err
-		}
-	}
-	if useVouch || resolves {
-		// Spent before it is used: a mark that can't record that never
-		// leaves a second use. An override starts a new log history in
-		// the same write, durable before this copy is synced or takes or
-		// sequences anything at it: the copies it overrides then count for
-		// nothing, and are moved aside when they meet it.
-		m := n.mark
-		if !mutOplog("vouch_alone_kept") {
-			m.Alone = false
-		}
-		m.Accept = nil
-		bump := (overrides && useVouch || resolves) && !mutOplog("history_not_bumped") && !mutOplog("history_after_write")
-		if bump {
-			m.Lineage = newLineage(hist, accept)
-		}
-		if err := n.setMarkLocked(m); err != nil {
-			return fmt.Errorf("oplog: recording that the vouch's catch-up is used: %w", err)
-		}
-		if bump {
-			n.log.Warn("oplog: a vouched catch-up overrode a copy, as a person accepted: a new log history starts; the overridden copies count for nothing and are moved aside when they meet it", "history", m.History)
-		}
-	}
-	// The best log a majority answered with holds every committed entry,
-	// so any commit index one of them reported is safe here.
-	n.commitTo(commit)
-	n.syncedTerm = term
-	n.becomeSyncedLocked("caught up from a majority as leader")
-	if useVouch && overrides && mutOplog("history_after_write") {
-		m := n.mark
-		m.Lineage = newLineage(hist, accept)
-		if err := n.setMarkLocked(m); err != nil {
-			n.syncedTerm = 0
-			return fmt.Errorf("oplog: recording the new log history: %w", err)
-		}
-	}
-	if useVouch {
-		n.log.Warn("oplog: caught up on a vouched log, without a majority that counts", "answered", answered, "commit", n.commit)
-	}
-	n.usedVouchLocked()
-	return nil
 }
 
 // newLineage is the history an override starts after hist: the next
@@ -2208,7 +2319,12 @@ func (n *Node) carrierLocked(term uint64) Entry {
 	if n.o.Lapse != nil {
 		now := n.o.Now()
 		for _, e := range n.afterLocked(n.commit) {
-			if e.Term >= term || e.Kind == KindNoop || e.Kind == KindLapse {
+			// Nor a K (dead stays dead), nor anything up to the commit
+			// floor: a held K's Through was committed (compact.go).
+			if e.Term >= term || e.Kind == KindNoop || e.Kind == KindLapse || e.Kind == KindCompact && !mutOplog("compact_carrier_lapses") {
+				continue
+			}
+			if e.Seq <= n.floor && !mutOplog("compact_carrier_lapses") {
 				continue
 			}
 			if n.o.Lapse(e, now) {
@@ -2216,10 +2332,19 @@ func (n *Node) carrierLocked(term uint64) Entry {
 			}
 		}
 	}
+	e := Entry{Kind: KindNoop, By: "system", Origin: n.o.Self}
 	if len(refs) > 0 {
-		return Entry{Kind: KindLapse, Refs: refs, By: "system", Origin: n.o.Self}
+		e = Entry{Kind: KindLapse, Refs: refs, By: "system", Origin: n.o.Self}
 	}
-	return Entry{Kind: KindNoop, By: "system", Origin: n.o.Self}
+	// A leader on compaction's rules says so in its term's first entry
+	// (#1455: since when a compaction waits is counted from the first, so a
+	// rolling upgrade raises nothing). In Value, which every build keeps
+	// as it is: a follower on a build from before re-marshals entries and
+	// drops fields it doesn't know.
+	if r := n.o.CompactRules; r > 0 && n.o.Compact != nil && !mutOplog("carrier_unmarked") {
+		e.Value = json.RawMessage(fmt.Sprintf(`{"rules":%d}`, r))
+	}
+	return e
 }
 
 // Self is this instance's base URL (Options.Self).
@@ -2267,6 +2392,9 @@ func (n *Node) SyncLeader(ctx context.Context) error {
 	c := n.carrierLocked(n.currentTerm())
 	n.mu.Unlock()
 	_, err := n.sequenceLocked(ctx, c)
+	if err == nil && len(c.Value) > 0 {
+		n.rulesMarkedNow()
+	}
 	return err
 }
 
@@ -2427,9 +2555,10 @@ func (n *Node) Vouch(ctx context.Context, by string, counts func(peer, identity 
 	n.seqMu.Lock()
 	defer n.seqMu.Unlock()
 	n.mu.Lock()
-	if n.supersedingLocked() {
+	if n.stoppedLocked() {
+		err := n.stopErrLocked()
 		n.mu.Unlock()
-		return Vouch{}, Picture{}, fmt.Errorf("%w: %w", ErrVouchRefused, errSuperseded)
+		return Vouch{}, Picture{}, fmt.Errorf("%w: %w", ErrVouchRefused, err)
 	}
 	synced, alone, lost, last := n.syncedLocked(), n.mark.Alone, n.mark.Lost, n.lastLocked()
 	setAside := n.mark.SetAside != ""
@@ -2570,7 +2699,7 @@ func (n *Node) Vouch(ctx context.Context, by string, counts func(peer, identity 
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.mark.Lineage.same(hist) || n.supersedingLocked() {
+	if !n.mark.Lineage.same(hist) || n.stoppedLocked() {
 		return Vouch{}, pic, fmt.Errorf("%w: the log history moved during the vouch: run it again", ErrVouchRefused)
 	}
 	if !synced && n.syncedLocked() {
@@ -2652,9 +2781,10 @@ func (n *Node) sequenceLocked(ctx context.Context, e Entry) (Entry, error) {
 	}
 	term := n.currentTerm()
 	n.mu.Lock()
-	if n.supersedingLocked() {
+	if n.stoppedLocked() {
+		err := n.stopErrLocked()
 		n.mu.Unlock()
-		return Entry{}, fmt.Errorf("%w: %w", ErrReadOnly, errSuperseded)
+		return Entry{}, fmt.Errorf("%w: %w", ErrReadOnly, err)
 	}
 	hist := n.mark.Lineage
 	e.Seq = n.lastLocked() + 1
@@ -2704,12 +2834,13 @@ func (n *Node) sequenceLocked(ctx context.Context, e Entry) (Entry, error) {
 	// otherwise let a superseded leader apply an old-history entry (#1177
 	// review).
 	n.mu.Lock()
-	moved := !n.mark.Lineage.same(hist) || n.supersedingLocked()
+	moved := !n.mark.Lineage.same(hist) || n.stoppedLocked()
 	if moved && !mutOplog("history_moved_commits") {
 		// A newer log history was heard while replicating: this copy is
-		// superseded, and what it stored is the old history's.
+		// superseded, and what it stored is the old history's (or it
+		// diverged meanwhile).
 		stored = 0
-		errs = append(errs, errSuperseded.Error())
+		errs = append(errs, n.stopErrLocked().Error())
 	}
 	if stored < n.majority() {
 		// Kept, not truncated: a follower whose reply was lost may hold
@@ -2721,7 +2852,13 @@ func (n *Node) sequenceLocked(ctx context.Context, e Entry) (Entry, error) {
 		n.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: %w: %d of %d stored (%s)", ErrReadOnly, ErrUnconfirmed, stored, len(n.o.Peers), strings.Join(errs, "; "))
 	}
-	n.commitTo(e.Seq)
+	if err := n.commitTo(e.Seq); err != nil {
+		// A majority holds it, but this copy found it can't commit (its log
+		// diverged): the outcome is the next leader's.
+		n.syncedTerm = 0
+		n.mu.Unlock()
+		return Entry{}, fmt.Errorf("%w: %w: %w", ErrReadOnly, ErrUnconfirmed, err)
+	}
 	n.mu.Unlock()
 	// The followers stored the entry under the commit index from before
 	// it: tell those that hold it that it is committed before the proposer
@@ -2753,7 +2890,7 @@ func (n *Node) sequenceLocked(ctx context.Context, e Entry) (Entry, error) {
 // against an older one. A new entry is sent before it is committed, so
 // it goes out under the commit index from before it.
 func (n *Node) replicateTo(ctx context.Context, peer string, es []Entry, term uint64) (replicateResp, error) {
-	send := func(es []Entry) (replicateResp, error) {
+	send := func(es []Entry, in *installReq) (replicateResp, error) {
 		n.mu.Lock()
 		prev := n.lastLocked() // a heartbeat: the leader's last entry
 		if len(es) > 0 {
@@ -2762,7 +2899,7 @@ func (n *Node) replicateTo(ctx context.Context, peer string, es []Entry, term ui
 		pt := n.termAtLocked(prev)
 		commit := n.commit
 		synced := n.syncedLocked() && n.syncedTerm == term
-		termSynced := n.syncedTerm == term && !n.supersedingLocked()
+		termSynced := n.syncedTerm == term && !n.stoppedLocked()
 		hist := n.mark.Lineage
 		n.mu.Unlock()
 		// Nothing leaves a leader that has not caught up for this term
@@ -2774,8 +2911,13 @@ func (n *Node) replicateTo(ctx context.Context, peer string, es []Entry, term ui
 		}
 		var resp replicateResp
 		err := n.call(ctx, peer, "/api/oplog/replicate",
-			replicateReq{From: n.o.Self, Node: n.o.Node, Synced: synced, Term: term, Commit: commit, PrevSeq: prev, PrevTerm: pt, Entries: es, Lineage: hist}, &resp)
+			replicateReq{From: n.o.Self, Node: n.o.Node, Synced: synced, Term: term, Commit: commit, PrevSeq: prev, PrevTerm: pt, Entries: es, Lineage: hist, Install: in}, &resp)
 		var he *httpError
+		if err == nil || errors.As(err, &he) && he.code == http.StatusConflict {
+			n.mu.Lock()
+			n.notePeerWireLocked(peer, resp.compactWire, resp.Commit, resp.Have)
+			n.mu.Unlock()
+		}
 		switch {
 		case err == nil:
 			n.mu.Lock()
@@ -2796,15 +2938,18 @@ func (n *Node) replicateTo(ctx context.Context, peer string, es []Entry, term ui
 		}
 		return resp, err
 	}
-	resp, err := send(es)
+	resp, err := send(es, nil)
 	// The peer is behind (a gap: Have is its last entry) or its entry
 	// before these is not ours (a mismatch: Have is its commit index), or
-	// it took a chunk that stops short of our last entry: send what is
-	// after Have, a chunk at a time, and again from what the peer answers
-	// (a gap's resend can meet a mismatch below it), until it has them.
-	// Each step moves Have, to the peer's commit index at worst, where the
-	// logs agree; the bound only guards a peer that answers nonsense, and
-	// the next heartbeat goes on (a rebuilt replica is filled over several).
+	// it took a chunk that stops short of our last entry (Have is as far
+	// as the request proved its log ours): send what is after Have, a
+	// chunk at a time, and again from what the peer answers (a gap's
+	// resend can meet a mismatch below it), until it has them. Each step
+	// after a mismatch moves Have past the chunk just taken, so a stale
+	// tail of the peer's within the rounds' reach of its commit index is
+	// reached and replaced (one further off, by its own pull); the bound
+	// guards a peer that answers nonsense, and the next heartbeat goes on
+	// (a rebuilt replica is filled over several).
 	for range n.o.lim.rounds {
 		var he *httpError
 		var from uint64
@@ -2823,15 +2968,28 @@ func (n *Node) replicateTo(ctx context.Context, peer string, es []Entry, term ui
 			return resp, err
 		}
 		n.mu.Lock()
-		missing := n.afterLocked(from)
+		if from < n.cut.Through && !mutOplog("compact_resend_below_base") {
+			// The peer needs entries this copy compacted away: never a
+			// sparse page as if it were the log, but an install, a page a
+			// round (compact_wire.go).
+			n.mu.Unlock()
+			var stop bool
+			if resp, err, stop = n.installStep(ctx, peer, resp, send); stop {
+				return resp, err
+			}
+			continue
+		}
+		var missing []Entry
+		if mutOplog("resend_unchunked") {
+			missing = n.afterLocked(from)
+		} else {
+			missing, _ = n.pageLocked(from)
+		}
 		n.mu.Unlock()
 		if len(missing) == 0 {
 			return resp, err
 		}
-		if !mutOplog("resend_unchunked") {
-			missing, _ = n.chunk(missing)
-		}
-		resp, err = send(missing)
+		resp, err = send(missing, nil)
 	}
 	if err == nil && !mutOplog("behind_counted") {
 		// Out of rounds with the peer still short of our last entry
@@ -2864,19 +3022,22 @@ func (n *Node) replicateToErr(ctx context.Context, peer string, es []Entry, term
 	return err
 }
 
-// chunk is the head of es one request carries: at most the limits' chunk
-// entries, and about their chunk bytes (always at least one entry). more:
-// es goes on.
-func (n *Node) chunk(es []Entry) (head []Entry, more bool) {
+// pageLocked is one page of the log after seq, for a reader that reads it
+// page by page (a catch-up) or a lagging peer's resend: at most
+// chunkEntries entries and chunkBytes of them, at least one. It copies
+// only the page, never the whole tail (#1455: a replacement's catch-up
+// asked for every page with the whole log copied each time). more: the
+// log goes on past it. Caller holds mu.
+func (n *Node) pageLocked(seq uint64) (page []Entry, more bool) {
+	i := n.indexAfterLocked(seq)
 	size := 0
-	for i, e := range es {
-		b, _ := json.Marshal(e)
-		size += len(b) + 1
-		if i > 0 && (i >= n.o.lim.chunkEntries || size > n.o.lim.chunkBytes) {
-			return es[:i], true
+	for k := i; k < len(n.entries); k++ {
+		size += len(n.entries[k].raw) + 1
+		if k > i && (k-i >= n.o.lim.chunkEntries || size > n.o.lim.chunkBytes) {
+			return decodeAll(n.entries[i:k]), true
 		}
 	}
-	return es, false
+	return decodeAll(n.entries[i:]), false
 }
 
 // others are the peers but this instance.
@@ -2930,52 +3091,14 @@ func fanOut[T any](ctx context.Context, n *Node, peers []string, f func(context.
 	}
 }
 
-// fetchAfter reads a peer's log after seq, page by page.
-func (n *Node) fetchAfter(ctx context.Context, peer string, after uint64) (afterResp, error) {
-	var all afterResp
-	for page := 0; ; page++ {
-		var got afterResp
-		if err := n.call(ctx, peer, fmt.Sprintf("/api/oplog?after=%d&page=1", after), nil, &got); err != nil {
-			return afterResp{}, err
-		}
-		if page == 0 {
-			all = got
-			all.Entries = append([]Entry(nil), got.Entries...)
-		} else {
-			if got.Term != all.Term || len(got.Entries) > 0 && got.Entries[0].Seq != after+1 {
-				return afterResp{}, fmt.Errorf("oplog: %s's log moved while it was read page by page", peer)
-			}
-			all.Entries = append(all.Entries, got.Entries...)
-			all.Commit, all.LastSeq, all.LastTerm = got.Commit, got.LastSeq, got.LastTerm
-			if !got.Lineage.same(all.Lineage) {
-				return afterResp{}, fmt.Errorf("oplog: %s's log moved while it was read page by page", peer)
-			}
-			all.Unsynced, all.Identity, all.Lost = got.Unsynced, got.Identity, got.Lost
-			all.LeaderSynced = all.LeaderSynced && got.LeaderSynced
-		}
-		if !got.More || len(got.Entries) == 0 {
-			all.More = false
-			n.mu.Lock()
-			n.notePeerLocked(peer, all.Unsynced, all.Identity, all.Lineage)
-			err := n.learnHistoryLocked(all.Lineage)
-			n.mu.Unlock()
-			if err != nil {
-				return afterResp{}, err
-			}
-			return all, nil
-		}
-		if page >= 1<<14 {
-			return afterResp{}, fmt.Errorf("oplog: %s's log did not end after %d pages", peer, page)
-		}
-		after = got.Entries[len(got.Entries)-1].Seq
-	}
-}
-
 // termAtLocked is the term of the entry at seq (0 for seq 0, or none).
 // Caller holds mu.
 func (n *Node) termAtLocked(seq uint64) uint64 {
 	i := sort.Search(len(n.entries), func(i int) bool { return n.entries[i].Seq >= seq })
 	if seq == 0 || i >= len(n.entries) || n.entries[i].Seq != seq {
+		if seq != 0 && seq == n.cut.Through {
+			return n.cut.ThroughTerm // compacted away; the base keeps its term
+		}
 		return 0
 	}
 	return n.entries[i].Term
@@ -3005,51 +3128,6 @@ func (n *Node) Heartbeat(ctx context.Context) {
 		}
 		return false
 	})
-}
-
-// CatchUp asks the leader for everything after our last entry and its
-// commit index: at startup, on a gap, and periodically from a follower.
-func (n *Node) CatchUp(ctx context.Context) error {
-	if n.standalone() || n.isLeader() {
-		return nil
-	}
-	leader := n.leaderAddr()
-	if leader == "" {
-		return ErrReadOnly
-	}
-	// From the commit index, not the last entry: an uncommitted entry this
-	// instance holds may be stale, and only the leader's entries from the
-	// commit on replace it (see acceptLocked).
-	got, err := n.fetchAfter(ctx, leader, n.Commit())
-	if err != nil {
-		return err
-	}
-	if !got.LeaderSynced && !mutOplog("unsynced_leader_writes") {
-		// Its entries past our commit index may be an earlier term's
-		// leftovers that would replace one a later term committed (#1050
-		// review). Its heartbeat or a later pull brings them once it has
-		// caught up.
-		return errTermNotSynced
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	switch {
-	case n.supersedingLocked():
-		return errSuperseded
-	case !got.Lineage.same(n.mark.Lineage) && !mutOplog("history_lower_counted") && !mutOplog("history_fork_counted"):
-		// A lower history's leader (its log is one a person accepted to
-		// lose; a higher one superseded this copy in fetchAfter), or a
-		// forked one.
-		return fmt.Errorf("%w: the leader's log is at history %d (id %x), this copy's at %d (id %x)", errConflict, got.History, got.HistoryID, n.mark.History, n.mark.HistoryID)
-	}
-	if got.Term < n.term {
-		return fmt.Errorf("%w: leader at term %d, have seen %d", errConflict, got.Term, n.term)
-	}
-	if _, err := n.acceptLocked(got.Entries); err != nil {
-		return err
-	}
-	n.commitTo(got.Commit)
-	return nil
 }
 
 // Status for /api/quorum.
@@ -3086,6 +3164,7 @@ func (n *Node) Status() Status {
 	s := Status{Self: n.o.Self, Leader: leader, IsLeader: n.isLeader(), Term: n.term, Peers: n.o.Peers, Reached: reached, LastSeq: n.lastLocked(), Commit: n.commit,
 		Unsynced: !n.syncedLocked(), Identity: n.mark.Identity, Lost: n.mark.Lost, Synced: synced, Vouch: n.mark.Vouch,
 		Lineage: n.mark.Lineage, SupersedeTo: n.mark.SupersedeTo, Superseded: n.mark.Superseded, Forked: forked}
+	n.compactStatusLocked(&s)
 	n.mu.Unlock()
 	switch {
 	case n.standalone():
@@ -3233,15 +3312,29 @@ func (n *Node) Handler() http.Handler {
 		_, _ = fmt.Sscanf(r.URL.Query().Get("after"), "%d", &after)
 		n.mu.Lock()
 		last := n.lastLocked()
-		resp := afterResp{Entries: n.afterLocked(after), Commit: n.commit, Term: n.term, LastSeq: last, LastTerm: n.termAtLocked(last),
+		resp := afterResp{Commit: n.commit, Term: n.term, LastSeq: last, LastTerm: n.termAtLocked(last),
 			Unsynced: !n.syncedLocked(), Identity: n.mark.Identity, Lineage: n.mark.Lineage, Lost: n.mark.Lost != "", SetAside: n.mark.SetAside != ""}
 		resp.LeaderSynced = n.isLeader() && n.syncedTerm != 0 && n.syncedTerm == n.currentTerm()
-		n.mu.Unlock()
-		// Pages only for a reader that asks (page=1): one from before
-		// pages would take the first page for the whole tail.
-		if r.URL.Query().Get("page") == "1" && !mutOplog("resend_unchunked") {
-			resp.Entries, resp.More = n.chunk(resp.Entries)
+		resp.compactWire = n.wireLocked()
+		if after < n.cut.Through && !mutOplog("compact_page_served") {
+			// Compacted away: never a sparse page, which a reader would take
+			// for the log; only the base's own pages, to a reader that asks
+			// (base=1: an install).
+			if !n.basePageLocked(&resp, after, r.URL.Query().Get("base") == "1") {
+				c := n.cut
+				body := n.with409(map[string]any{"error": "compacted", "through": c.Through, "throughTerm": c.ThroughTerm})
+				n.mu.Unlock()
+				writeJSON(w, http.StatusConflict, body)
+				return
+			}
+		} else if r.URL.Query().Get("page") == "1" && !mutOplog("resend_unchunked") {
+			// Pages only for a reader that asks (page=1): one from before
+			// pages would take the first page for the whole tail.
+			resp.Entries, resp.More = n.pageLocked(after)
+		} else {
+			resp.Entries = n.afterLocked(after)
 		}
+		n.mu.Unlock()
 		writeJSON(w, http.StatusOK, resp)
 	}))
 	mux.HandleFunc("POST /api/oplog/propose", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -3252,6 +3345,15 @@ func (n *Node) Handler() http.Handler {
 		var e Entry
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, n.o.lim.body)).Decode(&e); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		// The proposer is the member its connection's certificate names,
+		// proposing as itself: the witness, or a member naming the other
+		// as the origin, is refused. The person in the entry (Principal,
+		// By) is the proposer's word: only the member that signed them in
+		// knows them.
+		if n.o.Proposer != nil && !mutOplog("propose_sender_unbound") && !n.o.Proposer(r, e.Origin) {
+			http.Error(w, fmt.Sprintf("a proposal from %q refused: the connection's certificate names another member, or that member takes no operator writes", e.Origin), http.StatusForbidden)
 			return
 		}
 		out, err := n.sequence(r.Context(), e)
@@ -3316,6 +3418,10 @@ func (n *Node) Handler() http.Handler {
 				}
 			}
 			switch {
+			case n.mark.Diverged != "" && !n.supersedingLocked() && !mutOplog("diverged_counts"):
+				n.mu.Unlock()
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "diverged", "detail": errDiverged.Error()})
+				return
 			case n.supersedingLocked():
 				h := n.mark.Lineage
 				n.mu.Unlock()
@@ -3335,14 +3441,18 @@ func (n *Node) Handler() http.Handler {
 			}
 		}
 		if req.Term < n.term {
-			have := n.lastLocked()
+			body := n.with409(map[string]any{"error": "stale term", "have": n.lastLocked()})
 			n.mu.Unlock()
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "stale term", "have": have})
+			writeJSON(w, http.StatusConflict, body)
 			return
 		}
 		if err := n.raiseTermLocked(req.Term); err != nil {
 			n.mu.Unlock()
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if req.Install != nil {
+			n.takeInstallLocked(w, &req) // a page of a compacted base (unlocks)
 			return
 		}
 		// Raft's consistency check: take these entries, and the commit
@@ -3351,7 +3461,12 @@ func (n *Node) Handler() http.Handler {
 		// would stay under the leader's next ones and be applied once the
 		// commit index passed it.
 		var err error
+		base := n.cut.Through
 		switch {
+		case req.PrevSeq <= base && base > 0 && !mutOplog("compact_prev_unmatched"):
+			// At or below this copy's base: committed, so the leader's own
+			// (it holds every committed entry) and matched up to the base.
+			_, err = n.acceptLocked(req.Entries)
 		case req.PrevSeq > n.lastLocked():
 			err = fmt.Errorf("%w: have %d, the leader's previous entry is %d", errGap, n.lastLocked(), req.PrevSeq)
 		case n.termAtLocked(req.PrevSeq) != req.PrevTerm:
@@ -3360,20 +3475,53 @@ func (n *Node) Handler() http.Handler {
 			_, err = n.acceptLocked(req.Entries)
 		}
 		if err == nil {
-			// Only as far as this request proved the logs equal.
+			// Only at the leader's own commit index, and only once this
+			// request proved the logs equal that far (#1466). A leader
+			// commits a KindLapse and every entry it names in one range,
+			// so no index the lapse's leader or a later one committed at
+			// falls between them; a commit cut short at what one chunk of a
+			// resend proved could, and the entries it names were then
+			// carried out here, while the leader and this replica's own
+			// replay record them as lapsed.
 			proved := req.PrevSeq + uint64(len(req.Entries))
-			n.commitTo(min(req.Commit, proved))
+			if req.PrevSeq <= base {
+				proved = max(proved, base) // the base is committed: the leader's
+			}
+			resets := n.resets
+			var cerr error
+			switch {
+			case proved >= req.Commit:
+				cerr = n.commitTo(req.Commit)
+			case mutOplog("follower_commit_mid_range"):
+				cerr = n.commitTo(proved)
+			}
 			// A synced leader's log holds every committed entry, and this
 			// request proved ours equal to it up to its commit index:
 			// ours holds them too.
-			if (req.Synced || mutOplog("synced_by_unsynced_leader")) && (proved >= req.Commit || mutOplog("synced_before_commit")) {
+			if (n.resets != resets || cerr != nil) && !mutOplog("reset_answers_request") {
+				// The commit found a compaction that does not fit: this copy
+				// diverged (the witness's started over, empty), and the
+				// request proved nothing it may answer for.
+				err = errDiverged
+			} else if (req.Synced || mutOplog("synced_by_unsynced_leader")) && (proved >= req.Commit || mutOplog("synced_before_commit")) {
 				n.becomeSyncedLocked("replicated from a synced leader")
 				n.usedVouchLocked()
 			}
 		}
 		have := n.lastLocked()
-		if errors.Is(err, errMismatch) {
+		switch {
+		case errors.Is(err, errMismatch):
 			have = n.commit // resend from what is committed here
+		case err == nil && !mutOplog("have_past_proved"):
+			// Only as far as this request proved the logs equal (#1472):
+			// entries this replica holds past that may be an old term's,
+			// not the leader's, and the leader counts Have as holding its
+			// entries. Answering them made a write count on a copy that
+			// did not hold it, and kept a resend from reaching them.
+			have = req.PrevSeq + uint64(len(req.Entries))
+			if req.PrevSeq <= base {
+				have = max(have, base)
+			}
 		}
 		commit := n.commit
 		if l := n.leaderAddr(); l != "" {
@@ -3382,6 +3530,7 @@ func (n *Node) Handler() http.Handler {
 		if err == nil {
 			n.leaderHeard.Store(n.o.Now().UnixMilli())
 		}
+		wire := n.wireLocked()
 		n.mu.Unlock()
 		if err != nil {
 			kind := "conflict"
@@ -3390,14 +3539,19 @@ func (n *Node) Handler() http.Handler {
 				kind = "gap"
 			case errors.Is(err, errMismatch):
 				kind = "mismatch"
+			case errors.Is(err, errDiverged):
+				kind = "diverged"
 			}
-			writeJSON(w, http.StatusConflict, map[string]any{"error": kind, "detail": err.Error(), "have": have, "commit": commit})
+			n.mu.Lock()
+			body := n.with409(map[string]any{"error": kind, "detail": err.Error(), "have": have, "commit": commit})
+			n.mu.Unlock()
+			writeJSON(w, http.StatusConflict, body)
 			return
 		}
 		n.mu.Lock()
 		unsynced, identity, hist := !n.syncedLocked(), n.mark.Identity, n.mark.Lineage
 		n.mu.Unlock()
-		writeJSON(w, http.StatusOK, replicateResp{Have: have, Commit: commit, Unsynced: unsynced, Identity: identity, Lineage: hist})
+		writeJSON(w, http.StatusOK, replicateResp{Have: have, Commit: commit, Unsynced: unsynced, Identity: identity, Lineage: hist, compactWire: wire})
 	}))
 	return mux
 }

@@ -30,7 +30,7 @@ func omronDownload(args []string) (err error) {
 	timer := flags.String("timer-mode", "", "explicit timer mode: bcd or binary")
 	encoding := flags.String("encoding", "auto", "CXT text encoding")
 	settingsPath := flags.String("settings", "", "image settings JSON")
-	project := flags.Bool("project", false, "use a CJ1 project directory instead of standalone source and settings")
+	projectDir := flags.Bool("project", false, "use a CJ1 project directory instead of standalone source and settings")
 	endpoint := flags.String("endpoint", "", "direct FINS/TCP IP:PORT")
 	node := flags.Int("node", 0, "destination FINS node; 0 uses the handshake")
 	timeout := flags.Duration("timeout", 4*time.Second, "per-exchange timeout")
@@ -38,6 +38,7 @@ func omronDownload(args []string) (err error) {
 	journalPath := flags.String("journal", "", "new directory for backup and journal")
 	residentPath := flags.String("resident-reference", "", "retained new4 resident UM for the selected model")
 	originalPath := flags.String("expected-original", "", "exact original UM expected on the PLC")
+	expectedImage := flags.String("expected-image-sha256", "", "image approved from prepare-download (required for IEC)")
 	execute := flags.Bool("execute", false, "authorize the program write")
 	run := flags.Bool("run", false, "explicitly request RUN after verification")
 	returnOriginal := flags.Bool("return-original", false, "return the pinned original and leave PROGRAM")
@@ -57,48 +58,54 @@ func omronDownload(args []string) (err error) {
 	}
 	sourcePath := flags.Arg(0)
 	var checkVersion string
-	if *project {
+	var proof *compiler.VerifiedImageBuild
+	var image []byte
+	if *projectDir {
 		if *model != "" || *timer != "" || *settingsPath != "" || *resource != "Resource[0]" || *encoding != "auto" {
 			return errors.New("download -project uses the project's own compiler settings")
 		}
-		p, err := readOmronProject(sourcePath)
+		iec, err := usesOmronIECManifest(sourcePath)
 		if err != nil {
 			return err
 		}
-		if p.SourceFormat != "" {
-			return errors.New("download -project requires a CXT ladder project")
+		if iec {
+			if *expectedImage == "" {
+				return errors.New("IEC download requires -expected-image-sha256 from prepare-download")
+			}
+			recipe, recipeErr := readOmronIECRecipe(sourcePath, "")
+			if recipeErr != nil {
+				return recipeErr
+			}
+			proof, image, err = recipe.buildDownload()
+			if err != nil {
+				return err
+			}
+			*model = proof.Report().Model
+		} else {
+			p, err := readOmronProject(sourcePath)
+			if err != nil {
+				return err
+			}
+			if p.SourceFormat != "" {
+				return errors.New("download -project requires a CXT ladder project or a Nautilus Omron manifest")
+			}
+			*model, *timer, *resource, checkVersion = p.Model, p.TimerMode, p.Resource, p.CheckVersion
+			*settingsPath = filepath.Join(sourcePath, "settings.json")
+			sourcePath = filepath.Join(sourcePath, "program.cxt")
 		}
-		*model, *timer, *resource, checkVersion = p.Model, p.TimerMode, p.Resource, p.CheckVersion
-		*settingsPath = filepath.Join(sourcePath, "settings.json")
-		sourcePath = filepath.Join(sourcePath, "program.cxt")
-	} else if *model == "" || *settingsPath == "" {
-		return errors.New("standalone download requires -model, -timer-mode and -settings")
 	}
-	settingsData, err := readOmronFile(*settingsPath)
-	if err != nil {
-		return err
-	}
-	settings, err := parseOmronImageSettings(settingsData)
-	if err != nil {
-		return err
-	}
-	source, err := readOmronFile(sourcePath)
-	if err != nil {
-		return err
-	}
-	if checkVersion == "3.0" {
-		doc, err := cxp.ReadEncoding(source, *encoding)
+	if proof == nil {
+		if *model == "" || *settingsPath == "" {
+			return errors.New("standalone download requires -model, -timer-mode and -settings")
+		}
+		profile := codec.Profile{Model: *model, TimerCounterMode: codec.TimerCounterMode(*timer)}
+		proof, image, err = buildOmronCXPDownload(profile, sourcePath, *settingsPath, *encoding, *resource, checkVersion)
 		if err != nil {
 			return err
 		}
-		if err := checkOmronProjectSource(doc, *resource, checkVersion); err != nil {
-			return err
-		}
 	}
-	profile := codec.Profile{Model: *model, TimerCounterMode: codec.TimerCounterMode(*timer)}
-	proof, image, err := compiler.BuildCXPImageForDownload(profile, source, *encoding, *resource, settings)
-	if err != nil {
-		return err
+	if *expectedImage != "" && *expectedImage != proof.Report().ImageSHA256 {
+		return errors.New("compiled CJ1 image differs from the approved SHA-256; prepare and confirm the download again")
 	}
 	target, err := readOmronCommissionSnapshot(*targetPath)
 	if err != nil {
@@ -189,6 +196,55 @@ func omronDownload(args []string) (err error) {
 		return err
 	}
 	return errors.Join(err, session.FinishProgram(ctx))
+}
+
+type omronDownloadPreparation struct {
+	compiler.ImageBuildVerification
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+func omronPrepareDownload(args []string) error {
+	if len(args) != 1 {
+		return errors.New("prepare-download requires a Nautilus Omron IEC project directory")
+	}
+	recipe, err := readOmronIECRecipe(args[0], "")
+	if err != nil {
+		return err
+	}
+	proof, _, err := recipe.buildDownload()
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(omronDownloadPreparation{ImageBuildVerification: proof.Report(), Endpoint: recipe.endpoint})
+}
+
+func (r *omronIECRecipe) buildDownload() (*compiler.VerifiedImageBuild, []byte, error) {
+	return compiler.BuildIECImageForDownload(r.profile, r.tasks, r.library, r.bindings, r.settings, r.sourceHash)
+}
+
+func buildOmronCXPDownload(profile codec.Profile, sourcePath, settingsPath, encoding, resource, checkVersion string) (*compiler.VerifiedImageBuild, []byte, error) {
+	settingsData, err := readOmronFile(settingsPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	settings, err := parseOmronImageSettings(settingsData)
+	if err != nil {
+		return nil, nil, err
+	}
+	source, err := readOmronFile(sourcePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if checkVersion == "3.0" {
+		doc, err := cxp.ReadEncoding(source, encoding)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := checkOmronProjectSource(doc, resource, checkVersion); err != nil {
+			return nil, nil, err
+		}
+	}
+	return compiler.BuildCXPImageForDownload(profile, source, encoding, resource, settings)
 }
 
 func restoreOmronDownload(ctx context.Context, session *commission.ProgramSession, dial func(context.Context) (*fins.Client, error), cfg commission.ProgramSessionConfig) error {

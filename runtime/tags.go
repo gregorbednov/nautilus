@@ -63,6 +63,14 @@ type Tags struct {
 	// forces and substitutes from outside the programs are refused
 	// (ErrSwitching). Set under mu, read under it.
 	switching atomic.Bool
+	// takenOver is a pair's write gate (#1788, Runtime.takenOver): it
+	// answers nil once this runtime's takeover has run for the
+	// coordinator's current term and the lease is still held, else
+	// ErrTakeoverPending. Nil without a coordinator (no gate). Set once by
+	// New. It reads an atomic snapshot and asks the coordinator, whose
+	// answers take at most a short read lock with no I/O under it
+	// (leader.Elector's e.mu), never leadMu, so it is safe under mu.
+	takenOver func() error
 	mu        sync.RWMutex
 	vals      map[string]*tagVal
 	// fold maps ir.NameKey(name) to the spelling a tag was created under.
@@ -145,6 +153,21 @@ type Tags struct {
 	pulseOn, pulseSeen bool
 	pulseAt            time.Duration
 	subBusy            atomic.Bool
+	// inst are the instances, by ir.NameKey of the name (instance.go). Set
+	// once in New, read-only after.
+	inst     map[string]*instInfo
+	instList []*instInfo // inst in declaration order, for each delivery
+	// instPush counts the instances' to: and both: leaves (set in New);
+	// pushRev moves whenever their push state does, and pushSeen is the
+	// pushRev the last push looked at (instance_push.go). Under mu.
+	instPush          int
+	pushRev, pushSeen uint64
+	// watch counts the both: leaves in flight or refused, which the scan's
+	// bothTick looks at (instance_push.go). Under mu.
+	watch int
+	// newCmds are the both: leaves the last push handed as new commands
+	// (takeNewCommands). Under mu.
+	newCmds []string
 }
 
 // tagVal is one stored tag: its value and the store generation at which
@@ -154,7 +177,10 @@ type Tags struct {
 // pointed-to value is mutated only under t.mu, and every reader copies what
 // it needs out before releasing the lock.
 type tagVal struct {
+	// v is the value, but for a block instance (Kind TypeFB, FB nil) see
+	// liveFB, which only instance_store.go touches.
 	v      ir.Value
+	liveFB *ir.FBInstance
 	gen    uint64
 	out    bool // this tag is bound to a driver output; see Tags.outGen
 	forced bool // the tag has an entry in Tags.forces; see force.go
@@ -167,6 +193,10 @@ type tagVal struct {
 	// releases: the takeover hold's release tag (hold.go). The program
 	// writes it; a write or a force from anyone else is refused.
 	releases bool
+	// computed: an instance's combined companion (InstanceDef.Online), which
+	// the runtime writes after each delivery. An outside write is refused; a
+	// force holds it, as it holds any input, so an alarm on it can be tried.
+	computed bool
 	// held: an output seeded at its type's zero (no init:) that nothing has
 	// written yet. The logic and every reader see the zero; readMany, the
 	// driver push, leaves it out until the first write. See Tags.hold.
@@ -215,7 +245,7 @@ func (t *Tags) ReadGlobal(name string) (ir.Value, error) {
 	if !ok {
 		return ir.Value{}, &UndefinedTagError{name}
 	}
-	return v.v, nil
+	return v.value(), nil
 }
 
 func (t *Tags) WriteGlobal(name string, v ir.Value) error {
@@ -261,7 +291,7 @@ func (t *Tags) writeLocked(name string, v ir.Value) bool {
 	if out {
 		t.outGen = t.gen
 	}
-	t.vals[name] = &tagVal{v: v, gen: t.gen, out: out}
+	t.vals[name] = newTagVal(v, t.gen, out)
 	if t.fold == nil {
 		t.fold = map[string]string{}
 	}
@@ -272,16 +302,24 @@ func (t *Tags) writeLocked(name string, v ir.Value) bool {
 // storeLocked stores v into an existing tag unless it equals what is there,
 // stamping a fresh generation when it changes. Caller holds t.mu.
 func (t *Tags) storeLocked(name string, cur *tagVal, v ir.Value) bool {
-	if cur.held {
-		// The first write of a held output, whatever it writes — the zero
-		// it already holds included — is what the driver has been waiting
-		// for: it was absent from every push until now, so it is a change.
-		cur.held = false
-	} else if sameValue(&cur.v, &v) {
-		return false
+	if inst, changed := storeInstLocked(cur, v); inst {
+		if !changed {
+			return false
+		}
+	} else {
+		if cur.held {
+			// The first write of a held output, whatever it writes — the
+			// zero it already holds included — is what the driver has
+			// been waiting for: it was absent from every push until now,
+			// so it is a change.
+			cur.held = false
+		} else if sameStoredValue(&cur.v, &v) {
+			return false
+		}
+		cur.v = v
 	}
 	t.gen++
-	cur.v, cur.gen = v, t.gen
+	cur.gen = t.gen
 	if cur.out {
 		t.outGen = t.gen
 	}
@@ -420,7 +458,9 @@ func (t *Tags) TagGeneration(name string) (uint64, bool) {
 // nothing (most of them, most scans) still paid a map assignment of a
 // 100-byte value. Now it is one lock, and an unchanged input costs one map
 // lookup and a comparison.
-func (t *Tags) setMany(names []string, in map[string]any) uint64 {
+// held, when set, is a partial read's held inputs by ir.NameKey: a
+// combined companion over one of them is FALSE (writeOnlineLocked).
+func (t *Tags) setMany(names []string, in map[string]any, held map[string]struct{}) uint64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, name := range names {
@@ -432,7 +472,51 @@ func (t *Tags) setMany(names []string, in map[string]any) uint64 {
 			t.writeLocked(name, iv)
 		}
 	}
+	for _, inst := range t.instList {
+		t.deliverLocked(inst, in)
+	}
+	for _, inst := range t.instList {
+		if len(inst.sets) > 0 {
+			t.writeOnlineLocked(inst, held)
+		}
+	}
 	return t.gen
+}
+
+// instancesOffline writes every instance's combined companions FALSE (its
+// subsets too): the read failed, so whether its connections answer is
+// unknown.
+func (t *Tags) instancesOffline() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, in := range t.instList {
+		for _, s := range in.sets {
+			t.writeLocked(s.Name, ir.BoolVal(false))
+		}
+	}
+}
+
+// writeOnlineLocked writes an instance's combined companions: each TRUE
+// while every connection companion it reads holds TRUE (InstanceDef.Online,
+// InstanceDef.Subsets). Caller holds t.mu, right after a delivery.
+func (t *Tags) writeOnlineLocked(in *instInfo, held map[string]struct{}) {
+	for _, s := range in.sets {
+		all := true
+		for _, c := range s.Of {
+			if held != nil {
+				if _, h := held[ir.NameKey(c)]; h {
+					all = false // its value is the last one read, not news
+					break
+				}
+			}
+			tv, _, ok := t.lookupLocked(c)
+			if !ok || tv.v.Kind != ir.TypeBool || !tv.v.B {
+				all = false
+				break
+			}
+		}
+		t.writeLocked(s.Name, ir.BoolVal(all))
+	}
 }
 
 // readMany fills dst with the named tags' driver-facing values under a
@@ -452,7 +536,7 @@ func (t *Tags) readMany(names []string, dst map[string]any) {
 		if tv.v.Kind == ir.TypeStruct || tv.v.Kind == ir.TypeArray {
 			dst[name] = tv.v
 		} else {
-			dst[name] = plain(tv.v)
+			dst[name] = plain(tv.value())
 		}
 	}
 }
@@ -487,9 +571,26 @@ func irValue(v any) (ir.Value, bool) {
 // write), never to hide one. Two struct values must share the same
 // StructDef pointer — equal field values under a different definition are a
 // different tag shape, and keeping the old definition would silently rename
-// members. A function-block instance is never equal to anything: an FB is
-// identity, not a value.
-func sameValue(a, b *ir.Value) bool {
+// members, and two function-block instances by their slots (one instance
+// is never equal to itself: it may have changed in place).
+func sameValue(a, b *ir.Value) bool { return sameValueAs(a, b, false) }
+
+// sameStoredValue is the store's no-change test for a write: sameValue,
+// except that between two different instances a shared nested block is
+// unchanged. (A tag holding a block instance takes the same test in
+// storeInstLocked, instance_store.go.)
+func sameStoredValue(cur, v *ir.Value) bool {
+	if cur.Kind == ir.TypeFB && v.Kind == ir.TypeFB && cur.FB != v.FB {
+		return sameValueAs(cur, v, true)
+	}
+	return sameValue(cur, v)
+}
+
+// sameValueAs is sameValue; with stored set, one function-block instance
+// IS equal to itself: between copies that may share a nested block neither
+// changed (a global block instance's working and published copies,
+// globalinst.go).
+func sameValueAs(a, b *ir.Value, stored bool) bool {
 	if a.Kind != b.Kind {
 		return false
 	}
@@ -512,7 +613,7 @@ func sameValue(a, b *ir.Value) bool {
 			return true
 		}
 		for i := range a.Arr {
-			if !sameValue(&a.Arr[i], &b.Arr[i]) {
+			if !sameValueAs(&a.Arr[i], &b.Arr[i], stored) {
 				return false
 			}
 		}
@@ -525,13 +626,31 @@ func sameValue(a, b *ir.Value) bool {
 			return true
 		}
 		for i := range a.Fld {
-			if !sameValue(&a.Fld[i], &b.Fld[i]) {
+			if !sameValueAs(&a.Fld[i], &b.Fld[i], stored) {
+				return false
+			}
+		}
+		return true
+	case ir.TypeFB:
+		// One instance stored again may have been changed in place by a
+		// Go caller that holds it, so it counts as a change. Two
+		// instances (a global block instance's copies, globalinst.go)
+		// are equal when their slots are.
+		if a.FB == b.FB {
+			return stored
+		}
+		if a.FB == nil || b.FB == nil || len(a.FB.Slots) != len(b.FB.Slots) ||
+			a.FB.Def == nil || b.FB.Def == nil || !ir.SameName(a.FB.Def.Name, b.FB.Def.Name) {
+			return false
+		}
+		for i := range a.FB.Slots {
+			if !sameValueAs(&a.FB.Slots[i], &b.FB.Slots[i], stored) {
 				return false
 			}
 		}
 		return true
 	}
-	return false // TypeFB and anything unmodelled: identity, never equal
+	return false // anything unmodelled is never equal
 }
 
 // sameBacking reports whether two same-length slices are the same storage,
@@ -613,7 +732,7 @@ func (t *Tags) Set(name string, v any) {
 		_ = t.SetPath(name, v)
 		return
 	}
-	if ev, isEnum, err := t.enumWrite(name, v); isEnum {
+	if ev, isEnum, err := t.enumWrite(t.TypeOf(name), name, v); isEnum {
 		if err == nil {
 			t.setAny(name, ev)
 		}
@@ -625,9 +744,8 @@ func (t *Tags) Set(name string, v any) {
 // enumWrite converts a write to an enumerated tag into its named value: a
 // member name (optionally Type#-qualified) or the member's integer, by the
 // same rule as a member write (ir.EnumFromAny). isEnum reports whether
-// name is such a tag at all.
-func (t *Tags) enumWrite(name string, v any) (ir.Value, bool, error) {
-	et := t.types[ir.NameKey(name)]
+// name is such a tag at all; et is its type (TypeOf, or t.types under t.mu).
+func (t *Tags) enumWrite(et *ir.Type, name string, v any) (ir.Value, bool, error) {
 	if et == nil || et.Enum == nil {
 		return ir.Value{}, false, nil
 	}
@@ -645,8 +763,12 @@ func (t *Tags) enumWrite(name string, v any) (ir.Value, bool, error) {
 }
 
 // TypeOf is the declared type of a tag (any spelling), nil when neither a
-// program nor the manifest declares one.
+// program nor the manifest declares one. A group of online edits that
+// changes the block a global instance holds changes its type
+// (swapgroup.go), so types is read under t.mu like the values.
 func (t *Tags) TypeOf(name string) *ir.Type {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return t.types[ir.NameKey(name)]
 }
 
@@ -699,6 +821,16 @@ func (t *Tags) setPathLocked(path string, v any, strict bool) error {
 		return err
 	}
 	t.writeLocked(key, nv)
+	t.markPathWrittenLocked(path, v, strict) // strict: the front door's write
+	if !strict {
+		// A Go write of a refused value is no new command: the member
+		// keeps showing the peer's value, as after a program's commit.
+		if root, _ := ir.SplitAddress(path); t.watch > 0 {
+			if in := t.instanceOf(root); in != nil {
+				t.keepRefusedLocked(in)
+			}
+		}
+	}
 	return nil
 }
 
@@ -714,7 +846,7 @@ func (t *Tags) planPathLocked(path string, v any, strict bool) (string, ir.Value
 	// tag after the field symbol it was read from, and such a tag must stay
 	// writable as a whole.
 	if cur, key, ok := t.lookupLocked(path); ok {
-		if ev, isEnum, err := t.enumWrite(key, v); isEnum {
+		if ev, isEnum, err := t.enumWrite(t.types[ir.NameKey(key)], key, v); isEnum {
 			if err == nil && strict {
 				err = ir.EnumMemberOnly(t.types[ir.NameKey(key)], v, "tag "+key)
 			}
@@ -790,8 +922,13 @@ func (t *Tags) planFieldLocked(root string, cur ir.Value, path []string, v any, 
 func (t *Tags) ReadPath(path string) (any, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	return t.readPathLocked(path)
+}
+
+// readPathLocked is ReadPath for a caller that holds t.mu.
+func (t *Tags) readPathLocked(path string) (any, bool) {
 	if v, _, ok := t.lookupLocked(path); ok {
-		return plainLeaf(v.v), true
+		return plainLeaf(v.value()), true
 	}
 	root, segs := ir.SplitAddress(path)
 	if len(segs) == 0 {
@@ -801,7 +938,7 @@ func (t *Tags) ReadPath(path string) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	v, _, err := ir.FieldAt(tv.v, t.types[ir.NameKey(root)], segs, root)
+	v, err := tv.fieldAtLocked(t.types[ir.NameKey(root)], segs, root)
 	if err != nil {
 		return nil, false
 	}
@@ -841,7 +978,7 @@ func (t *Tags) Snapshot() map[string]ir.Value {
 	defer t.mu.RUnlock()
 	out := make(map[string]ir.Value, len(t.vals))
 	for k, v := range t.vals {
-		out[k] = v.v
+		out[k] = v.value()
 	}
 	return out
 }
@@ -857,7 +994,9 @@ func (t *Tags) Snapshot() map[string]ir.Value {
 // with no value comparison — see Tags' "Write generations".
 //
 // dst is left holding exactly the current tag set: names that disappeared
-// are removed.
+// are removed. A block instance's Value is a copy made for the consumer,
+// kept from the dst passed in while its Gen has not moved: pass back only
+// what this store's SnapshotInto returned, unchanged.
 func (t *Tags) SnapshotInto(dst map[string]Sample) map[string]Sample {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -865,6 +1004,11 @@ func (t *Tags) SnapshotInto(dst map[string]Sample) map[string]Sample {
 		dst = make(map[string]Sample, len(t.vals))
 	}
 	for k, v := range t.vals {
+		if v.isInst() {
+			// A copy of a block instance, made again only when it moved.
+			dst[k] = v.sampleOver(dst[k])
+			continue
+		}
 		dst[k] = Sample{Value: v.v, Gen: v.gen}
 	}
 	// vals ⊆ dst now, so equal lengths already prove the key sets match;
@@ -915,7 +1059,7 @@ func (t *Tags) ChangedSince(gen uint64, dst []Change) ([]Change, uint64) {
 	}
 	for k, v := range t.vals {
 		if v.gen > gen {
-			dst = append(dst, Change{Name: k, Value: v.v, Gen: v.gen})
+			dst = append(dst, Change{Name: k, Value: v.value(), Gen: v.gen})
 		}
 	}
 	return dst, t.gen
@@ -957,7 +1101,7 @@ func (t *Tags) All() map[string]any {
 	defer t.mu.RUnlock()
 	out := make(map[string]any, len(t.vals))
 	for k, v := range t.vals {
-		out[k] = plain(v.v)
+		out[k] = plain(v.value())
 	}
 	return out
 }
@@ -1021,8 +1165,8 @@ func render(v ir.Value, names bool) any {
 		slots := v.FB.Def.AllSlots()
 		out := make(map[string]any, len(slots))
 		for i, s := range slots {
-			if i >= len(v.FB.Slots) || strings.HasPrefix(s.Name, "_") {
-				continue
+			if i >= len(v.FB.Slots) || strings.HasPrefix(s.Name, "_") || v.FB.Def.IsInOutBlock(i) && !mutRuntime("inout_block_reported") {
+				continue // an in-out block pin is the caller's instance, never this one's
 			}
 			out[s.Name] = render(v.FB.Slots[i], names)
 		}

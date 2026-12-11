@@ -36,13 +36,17 @@ import {
   typedWriteHint,
   scanFbRegions,
   scanIdentifiers,
-  scanInstanceDecls,
+  findInstances,
+  tagFileTypes,
+  cursorWritable,
+  pillWritable,
 } from "./scan";
 import {
   enumPickItems,
   enumText,
   enumValueName,
   flattenMetaTypes,
+  metaTagTypes,
   isEnum,
   typedEnumPick,
   typeFor,
@@ -52,9 +56,13 @@ import {
   type FlatTypes,
 } from "./tagTypes";
 import { activeDiagramTag, diagramHasFocus } from "./diagramSelection";
-import { noTagMessage, omronLiveTags, tagOf, toggleBitDecision, type TagArg } from "./liveActions";
+import { noTagMessage, omronLiveTags, omronProgramFrame, omronProgramMatches, omronProgramMembers, tagOf, toggleBitDecision, type TagArg } from "./liveActions";
 import { apiFetch, apiStreamHeaders, apiToken } from "./apiFetch";
 import { startOmronWatch, type OmronWatchModel, type OmronWatchSample, type SharedOmronFrame } from "./omronWatch";
+import { blankUnreadable } from "./liveQuality";
+import { logixDocLocals, logixDocScope, onLogixScopes } from "./logixDocs";
+import { isLogixDoc } from "./logixRules";
+import { scopedValues } from "./logixScope";
 
 type Frame = {
   ts: number;
@@ -66,13 +74,17 @@ type Frame = {
   // The force table (address → forced value), present while any force is
   // active — see server/force.go.
   forces?: Record<string, unknown>;
+  // Non-Good qualities by tag or member path (server/stream.go): absent
+  // when everything is Good.
+  quality?: Record<string, string>;
 };
 
 /** All four IEC languages get live values — the identifier scanner is syntax-
  * agnostic and every source form references the same runtime tags. */
 function isIecDoc(doc: vscode.TextDocument): boolean {
   return doc.languageId === "iec-st" || doc.languageId === "iec-fbd" ||
-    doc.languageId === "iec-ld" || doc.languageId === "iec-sfc";
+    doc.languageId === "iec-ld" || doc.languageId === "iec-sfc" ||
+    isLogixDoc(doc); // a Logix ST routine, read-only, in its scope — by scheme, whatever its language
 }
 
 /** A frame is "fresh" if it arrived within this window; otherwise chips gray out. */
@@ -89,6 +101,8 @@ const RENDER_THROTTLE_MS = 150;
 
 /** A frame fanned out to non-text consumers (the FBD diagram webviews). */
 export type LiveFrameListener = (frame: {
+  readOnly?: boolean;
+  resource?: string;
   enabled: boolean;
   fresh: boolean;
   // The controller is on its way up (the playground compiling the project):
@@ -110,7 +124,7 @@ export type LiveFrameListener = (frame: {
 
 export class LiveValues implements vscode.Disposable {
   private enabled: boolean;
-  private omron?: { endpoint: string; model: OmronWatchModel; sourceKey?: string; sample?: OmronWatchSample };
+  private omron?: { endpoint: string; model: OmronWatchModel; sourceKey?: string; programs?: ReadonlySet<string>; sample?: OmronWatchSample };
   private omronSubscription?: vscode.Disposable;
   private omronError?: string;
   private readonly omronWatchChanged = new vscode.EventEmitter<void>();
@@ -126,13 +140,16 @@ export class LiveValues implements vscode.Disposable {
   // and again when the frame's set of names changes (an online edit can
   // add an enumerated local). metaNames is the name count it was read at.
   private types: FlatTypes = {};
+  // The /api/meta tags and locals that have a type, as the controller
+  // spells them (metaTagTypes): live instance candidates for the picker.
+  private liveTagTypes: { name: string; type: string }[] = [];
   private metaNames = -1;
   private metaAt = 0;
   private readonly valuesChanged = new vscode.EventEmitter<void>();
   /** Fires when the snapshot changes (a frame arrived, or the stream went
    * stale/offline) — the Live Values view refreshes on this. */
   readonly onDidChangeValues = this.valuesChanged.event;
-  private listeners = new Set<LiveFrameListener>();
+  private listeners = new Map<LiveFrameListener, () => vscode.Uri | undefined>();
   // FUNCTION_BLOCK instance monitoring: which called instance an FB body's
   // pills read from (fb type, lowercased → instance name), plus the
   // instances declared across project sources (found by scanning).
@@ -192,7 +209,10 @@ export class LiveValues implements vscode.Disposable {
     this.forceStatus.command = "nautilus.forces.show";
     this.forceStatus.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
     this.staleTimer = setInterval(() => this.onStaleCheck(), 1000);
+    // A Logix ST routine re-scoped (an AOI instance picked): re-render.
+    const offScopes = onLogixScopes(() => this.scheduleRender());
     this.disposables.push(
+      { dispose: offScopes },
       vscode.window.onDidChangeVisibleTextEditors(() => this.onEditorsChanged()),
       vscode.workspace.onDidChangeTextDocument((e) => {
         if (isIecDoc(e.document)) this.scheduleRender();
@@ -238,9 +258,9 @@ export class LiveValues implements vscode.Disposable {
     return { sourceKey: target.sourceKey, endpoint: target.endpoint, sample: target.sample, error: this.omronError };
   }
 
-  followOmron(endpoint: string, model: OmronWatchModel, sourceKey?: string): void {
+  followOmron(endpoint: string, model: OmronWatchModel, sourceKey?: string, programs?: ReadonlySet<string>): void {
     this.disconnect();
-    this.omron = { endpoint, model, sourceKey };
+    this.omron = { endpoint, model, sourceKey, programs };
     this.clearSourceValues();
     this.onEditorsChanged();
   }
@@ -619,7 +639,7 @@ export class LiveValues implements vscode.Disposable {
     // A diagram with focus answers with its selected element's tag.
     if (diagramHasFocus()) return activeDiagramTag() ?? "";
     const editor = vscode.window.activeTextEditor;
-    if (!editor || !isIecDoc(editor.document)) return "";
+    if (!editor || !isIecDoc(editor.document) || !cursorWritable(editor.document)) return "";
     // A force may address a struct member ("P101.Speed"); a value write may not.
     const word = dotted ? /[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/ : /[A-Za-z_][A-Za-z0-9_]*/;
     const range = editor.document.getWordRangeAtPosition(editor.selection.active, word);
@@ -633,8 +653,8 @@ export class LiveValues implements vscode.Disposable {
   /** The diagram webviews consume frames too: while any are open, keep the
    * stream alive even with no text editor visible, and push each frame (and
    * enabled-state changes) to them. */
-  addConsumer(listener: LiveFrameListener): vscode.Disposable {
-    this.listeners.add(listener);
+  addConsumer(listener: LiveFrameListener, resource: () => vscode.Uri | undefined): vscode.Disposable {
+    this.listeners.set(listener, resource);
     this.onEditorsChanged();
     this.notify(); // current state immediately
     return new vscode.Disposable(() => {
@@ -646,16 +666,26 @@ export class LiveValues implements vscode.Disposable {
   private notify(): void {
     if (this.listeners.size === 0) return;
     const frame = {
-      enabled: this.enabled && !this.omron,
-      fresh: this.fresh() && !this.omron,
-      starting: this.starting(),
-      values: this.omron ? {} : Object.fromEntries(this.values),
+      enabled: this.enabled,
+      fresh: this.fresh(),
+      starting: !this.omron && this.starting(),
+      values: Object.fromEntries(this.values),
       forced: this.enabled ? lowerForces(this.forces) : {},
       types: this.types,
       monitors: Object.fromEntries(this.monitors),
       fbCandidates: Object.fromEntries(this.candidates),
     };
-    for (const l of this.listeners) l(frame);
+    for (const [listener, resource] of this.listeners) {
+      const target = this.omron;
+      if (!target) {
+        listener(frame);
+        continue;
+      }
+      const uri = resource()?.toString();
+      const members = omronProgramMembers(target.model.rows, uri, target.sample);
+      listener({ ...frame, ...omronProgramFrame(target.programs, uri, frame.enabled, frame.fresh, { ...frame.values, ...members }),
+        monitors: {}, fbCandidates: {} });
+    }
   }
 
   /** Connect only while enabled and an ST editor is visible. */
@@ -758,9 +788,16 @@ export class LiveValues implements vscode.Disposable {
     try {
       const res = await apiFetch(this.runtimeUrl() + "/api/meta", { signal: AbortSignal.timeout(3000) });
       if (!res.ok) return;
-      const meta = await res.json();
+      const meta: unknown = await res.json();
       if (this.omron || this.req !== request) return;
       this.types = flattenMetaTypes(meta);
+      // The controller's own typed tags are live instance candidates; when
+      // they change, the picker's list is rebuilt now, not in 5 s.
+      const live = metaTagTypes(meta);
+      if (JSON.stringify(live) !== JSON.stringify(this.liveTagTypes)) {
+        this.liveTagTypes = live;
+        void this.ensureCandidates(true);
+      }
       this.metaNames = this.lastTags.length + this.lastLocals.length;
       this.scheduleRender();
       this.valuesChanged.fire();
@@ -810,6 +847,8 @@ export class LiveValues implements vscode.Disposable {
     for (const [name, value] of Object.entries(frame.tags ?? {})) {
       this.values.set(name.toLowerCase(), value);
     }
+    // A member the controller refuses arrives as 0: never show it as one.
+    blankUnreadable(this.values, frame.quality);
     this.lastTags = Object.entries(frame.tags ?? {});
     this.lastLocals = Object.entries(frame.locals ?? {});
     // A name appeared or went (an online edit, a restart on a new program):
@@ -897,7 +936,9 @@ export class LiveValues implements vscode.Disposable {
     const fresh = this.fresh();
     let wantsCandidates = false;
     for (const editor of this.stEditors()) {
-      if (!this.enabled || !!this.omron || this.values.size === 0) {
+      const omron = this.omron;
+      const show = !omron || (fresh && omronProgramMatches(omron.programs, editor.document.uri.toString()));
+      if (!this.enabled || !show || this.values.size === 0) {
         editor.setDecorations(this.freshDeco, []);
         editor.setDecorations(this.staleDeco, []);
         editor.setDecorations(this.forcedDeco, []);
@@ -913,10 +954,18 @@ export class LiveValues implements vscode.Disposable {
       // members (r1.prev behind a bare `prev`), like a PLC IDE's instance
       // view. Bodies without a monitored (or streaming) instance show no
       // pills — a bare member has no value of its own.
-      type Seg = { text: string; offset: number; map: ReadonlyMap<string, unknown>; prefix: string };
+      // readonly: a Logix routine's names resolve in its scope, so no
+      // Set value / Force link (it would reach a namesake tag) and no F.
+      type Seg = { text: string; offset: number; map: ReadonlyMap<string, unknown>; prefix: string; readonly?: boolean };
       const segs: Seg[] = [];
       let cursor = 0;
-      const regions = scanFbRegions(text);
+      if (isLogixDoc(editor.document)) {
+        const scope = logixDocScope(editor.document.uri.toString());
+        const map = scope ? scopedValues(this.values, scope, logixDocLocals(editor.document.uri.toString())) : undefined;
+        if (map) segs.push({ text, offset: 0, map, prefix: "", readonly: true });
+        cursor = text.length;
+      }
+      const regions = isLogixDoc(editor.document) ? [] : scanFbRegions(text);
       for (const r of regions) {
         if (r.start > cursor) {
           segs.push({ text: text.slice(cursor, r.start), offset: cursor, map: this.values, prefix: "" });
@@ -939,11 +988,11 @@ export class LiveValues implements vscode.Disposable {
           // site.value is resolved down the accessor path — a member reference
           // (RTU.VALUE) shows the child value, not the parent struct.
           const full = seg.prefix + site.path;
-          const ft = this.typeOf(full);
+          const ft = seg.readonly ? undefined : this.typeOf(full); // a Logix name: no namesake's type
           const shown = enumText(site.value, ft) ?? formatValue(site.value);
           const hover = new vscode.MarkdownString();
           const tl = typeLabel(ft);
-          hover.appendMarkdown(`**${full}**${tl ? ` · \`${tl}\`` : ""} — live value from ${this.runtimeUrl()}\n`);
+          hover.appendMarkdown(`**${full}**${tl ? ` · \`${tl}\`` : ""} — live value from ${omron?.endpoint ?? this.runtimeUrl()}\n`);
           hover.appendCodeblock(formatValueHover(site.value, (v, p) => enumText(v, this.typeOf(full + p))), "");
           if (isEnum(ft)) {
             hover.appendMarkdown(`\n\n${ft.e.map((m) => (m.name === shown ? `**${m.name}**` : m.name)).join(" · ")}`);
@@ -951,11 +1000,12 @@ export class LiveValues implements vscode.Disposable {
           // "Set value…" — only for a bare top-level tag (no FB-instance
           // prefix, no member/index path); a struct member isn't a writable
           // name on its own. The command link needs a trusted hover.
-          const forced = seg.prefix === "" ? this.forcedFor(site.path) : undefined;
+          const writable = !omron && pillWritable(seg.prefix, seg.readonly, site.path);
+          const forced = writable ? this.forcedFor(site.path) : undefined;
           if (forced) {
             hover.appendMarkdown(`\n\n**F** — forced to \`${this.display(this.forces.get(forced), forced)}\` (\`${forced}\`)`);
           }
-          if (seg.prefix === "" && /^[A-Za-z_][A-Za-z0-9_.]*$/.test(site.path)) {
+          if (writable) {
             const arg = encodeURIComponent(JSON.stringify([site.path]));
             const links: string[] = [];
             if (!forced && !site.path.includes(".")) {
@@ -990,7 +1040,7 @@ export class LiveValues implements vscode.Disposable {
       editor.setDecorations(this.forcedDeco, fresh ? forcedDecos : []);
       editor.setDecorations(this.enumDeco, fresh ? enumDecos : []);
     }
-    if (wantsCandidates || this.diagramFbTypes.size > 0) void this.ensureCandidates();
+    if (!this.omron && (wantsCandidates || this.diagramFbTypes.size > 0)) void this.ensureCandidates();
     this.notify();
   }
 
@@ -1077,9 +1127,10 @@ export class LiveValues implements vscode.Disposable {
       } catch {
         continue;
       }
+      const tags = [...(await projectTagTypes(root)), ...this.liveTagTypes];
       for (const type of types) {
         const key = type.toLowerCase();
-        const found = scanInstanceDecls(sources, type);
+        const found = findInstances(sources, type, tags);
         const prev = this.candidates.get(key) ?? [];
         if (found.join("|") !== prev.join("|")) changed = true;
         this.candidates.set(key, found);
@@ -1270,4 +1321,35 @@ function enumPillDecoration(): vscode.TextEditorDecorationType {
         "none; border-radius: 5px; padding: 0px 5px; font-size: 0.85em; vertical-align: baseline;",
     },
   });
+}
+
+/** The project's tags that have a type: (the manifest's tags: and every
+ * tag file under tags/), for the instance picker: a tag typed as a block
+ * is a global instance of it (#1668). Unreadable files add nothing. */
+async function projectTagTypes(root: vscode.Uri): Promise<{ name: string; type: string }[]> {
+  const read = async (uri: vscode.Uri): Promise<string | undefined> => {
+    const open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+    if (open) return open.getText();
+    try {
+      return new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
+    } catch {
+      return undefined;
+    }
+  };
+  const out: { name: string; type: string }[] = [];
+  const manifest = await read(vscode.Uri.joinPath(root, "nautilus.yaml"));
+  if (manifest !== undefined) out.push(...tagFileTypes(manifest, true));
+  const dir = vscode.Uri.joinPath(root, "tags");
+  let entries: [string, vscode.FileType][] = [];
+  try {
+    entries = await vscode.workspace.fs.readDirectory(dir);
+  } catch {
+    entries = [];
+  }
+  for (const [name, kind] of entries.sort(([a], [b]) => a.localeCompare(b))) {
+    if (kind !== vscode.FileType.File || !/\.ya?ml$/i.test(name)) continue;
+    const text = await read(vscode.Uri.joinPath(dir, name));
+    if (text !== undefined) out.push(...tagFileTypes(text));
+  }
+  return out;
 }

@@ -3,6 +3,7 @@ package writer
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/joyautomation/nautilus/lang/st"
@@ -27,6 +28,9 @@ type progWriter struct {
 	// below it; temps are not.
 	statics map[string]*shape
 	temps   []st.VarDecl
+	// last names the latch of each timer instance the block declares,
+	// by lower-cased instance name (timers.go).
+	last map[string]string
 	// lines is the source line (of the parsed ST) of each line written
 	// after BEGIN, in order.
 	lines []int
@@ -51,9 +55,37 @@ type progWriter struct {
 	consts    []string
 	constVals map[string]string
 	gconsts   map[string]int
-	// structTag is the first STRUCT manifest tag this block writes
-	// (whole or a member of it), "" for none (pous.go, aliasing).
+	// enums are the enumeration members the block names, each its own
+	// VAR CONSTANT (enums.go); enumHint the enumeration the expression
+	// being written is expected to be, for a member two enumerations
+	// declare.
+	enums    map[string]enumConst
+	enumHint string
+	// structTag is the first STRUCT or ARRAY manifest tag this block
+	// writes (whole, a member or an element of it), "" for none (pous.go,
+	// aliasing).
 	structTag string
+
+	// Arrays (arrays.go): consts0 resolves the block's own constants for
+	// an array bound; ixTemps are the temps that hold a checked index;
+	// forRange the FOR variables whose values are proved, while their loop
+	// is written; hoistN numbers the temps a statement computes first, and
+	// hoistDecls declares them; faults is set once the block checks or
+	// propagates a fault.
+	consts0    constLookup
+	ixTemps    map[string]bool
+	forRange   map[string]forBounds
+	hoistN     int
+	hoistDecls []string
+	forN       int // the FOR loops' temps' numbering (forTemp)
+	// loopExit is the loops being written, innermost last: a FOR's flag
+	// that its EXIT sets (forloop.go), "" for a loop whose EXIT needs none.
+	loopExit []string
+	lreal    bool // printing an LREAL's operand: a long literal is its bit pattern (lreal.go)
+	faults   bool
+	// fcFault is where a FUNCTION that can fault, being printed, hands
+	// its fault (lift sets it).
+	fcFault string
 }
 
 // elementary maps the IEC elementary types the subset writes. SCL spells
@@ -83,25 +115,22 @@ var instances = map[string]string{
 // sclType maps a declared type to its SCL spelling, or says why not.
 func sclType(t string) (string, string) {
 	u := strings.ToUpper(strings.TrimSpace(t))
-	if elementary[u] && u != "LTIME" {
+	if elementary[u] {
 		if u == "TIME_OF_DAY" {
 			return "TOD", ""
 		}
 		return u, ""
 	}
+	if u == "STRING" {
+		// TIA's String holds 254 bytes, a nautilus STRING any number: a
+		// literal longer is refused, a result that grows past it warned
+		// (strings.go).
+		return "String", ""
+	}
 	if strings.HasPrefix(u, "STRING") || strings.HasPrefix(u, "WSTRING") {
-		return "", gapMessage(gapString, "STRING", "TIA's STRING holds at most 254 characters; a nautilus STRING has no such length")
+		return "", gapMessage(gapString, t, "")
 	}
-	if u == "LTIME" {
-		return "", gapMessage(gapTime, "LTIME", "nautilus's LTIME is milliseconds, TIA's nanoseconds")
-	}
-	if u == "DT" || u == "DATE_AND_TIME" || u == "LDT" || u == "DTL" {
-		return "", gapMessage(gapTime, u, "which of DT, LDT and DTL it maps to is still to be decided")
-	}
-	if strings.HasPrefix(u, "ARRAY") {
-		return "", gapMessage(gapStructured, "arrays", "")
-	}
-	return "", gapMessage(gapStructured, "the type "+t, "UDTs, enums and user function blocks")
+	return "", gapMessage(gapOther, "the type "+t, "")
 }
 
 func (w *writer) program(path string, libs []string, src string, lines []int, prog *st.Program) *progWriter {
@@ -120,8 +149,10 @@ func (w *writer) program(path string, libs []string, src string, lines []int, pr
 	// the rest of the program is still checked, so one run lists all.
 	typeGap := false
 	for _, td := range prog.TypeDecls {
-		if _, ok := td.Type.(*st.StructType); !ok {
-			pw.gap("siemens/type", td.Pos.Line, gapStructured, "the type "+td.Name, "enumerations and type aliases")
+		switch td.Type.(type) {
+		case *st.StructType, *st.EnumType:
+		default:
+			pw.gap("siemens/type", td.Pos.Line, gapOther, "the type alias "+td.Name, "")
 			typeGap = true
 		}
 	}
@@ -140,6 +171,9 @@ var sectionRank = map[string]int{"VAR_INPUT": 0, "VAR_OUTPUT": 1, "VAR_IN_OUT": 
 func (pw *progWriter) block(header, footer string, vbs []st.VarBlock, stmts []st.Statement) bool {
 	w := pw.w
 	before := len(w.diags)
+	pw.consts0 = pw.localConst(vbs)
+	pw.ixTemps = map[string]bool{}
+	pw.forRange = map[string]forBounds{}
 	sections := pw.declare(vbs)
 	if pw.kind == kindFC {
 		// The return value, as nautilus names it inside the body: a temp
@@ -157,7 +191,7 @@ func (pw *progWriter) block(header, footer string, vbs []st.VarBlock, stmts []st
 				pw.temps = append([]st.VarDecl{{Name: pw.name, Datatype: pw.pou.ret}}, pw.temps...)
 				sections = append(sections, section{"VAR_TEMP", []string{fmt.Sprintf("      %s : %s;", sclName(pw.name), t)}})
 			}
-		} else if _, ok := zero(u); !ok {
+		} else if _, ok := w.zeroOf(u); !ok {
 			pw.diag("siemens/type", pw.pou.lineOf(), pw.name+": "+gapMessage(gapOther, "a FUNCTION returning a "+u, ""))
 		} else {
 			pw.locals[strings.ToLower(pw.name)] = local{name: pw.name, typ: u}
@@ -178,9 +212,10 @@ func (pw *progWriter) block(header, footer string, vbs []st.VarBlock, stmts []st
 			}
 			continue
 		}
-		init, _ := zero(strings.ToUpper(strings.TrimSpace(v.Datatype)))
+		init, _ := w.zeroOf(v.Datatype)
 		if v.Initial != nil {
-			init = pw.expr(v.Initial, 0)
+			lreal := strings.EqualFold(strings.TrimSpace(v.Datatype), "LREAL")
+			init = pw.inLREAL(lreal, func() string { return pw.expr(v.Initial, 0) }) // an assignment: a long LREAL is its bits
 		}
 		pw.emit(&body, v.Pos.Line, "\t#%s := %s;\n", sclName(v.Name), init)
 	}
@@ -188,7 +223,16 @@ func (pw *progWriter) block(header, footer string, vbs []st.VarBlock, stmts []st
 	if pw.kind == kindFC {
 		pw.emit(&body, 0, "\t%s;\n", pw.fcReturn())
 	}
-	consts := append(pw.consts, pw.globalConsts()...)
+	pw.gateDepth(body.String(), pw.lines)
+	consts := append(append(pw.consts, pw.globalConsts()...), pw.enumConsts()...)
+	if len(w.diags) > before {
+		return false
+	}
+	if len(pw.hoistDecls) > 0 {
+		sections = append(sections, section{"VAR_TEMP", pw.hoistDecls})
+	}
+	bodyText := body.String()
+	sections, bodyText = pw.faultTail(sections, bodyText)
 	if len(w.diags) > before {
 		return false
 	}
@@ -215,7 +259,7 @@ func (pw *progWriter) block(header, footer string, vbs []st.VarBlock, stmts []st
 		fmt.Fprintf(&b, "   VAR CONSTANT \n%s\n   END_VAR\n", strings.Join(consts, "\n"))
 	}
 	b.WriteString("\nBEGIN\n")
-	b.WriteString(body.String())
+	b.WriteString(bodyText)
 	b.WriteString(footer + "\n")
 	pw.fb = []byte(b.String())
 	return true
@@ -236,8 +280,12 @@ type section struct {
 func (pw *progWriter) declare(vbs []st.VarBlock) []section {
 	w := pw.w
 	var sections []section
+	// unretained are the PIDs a program declares VAR RETAIN, written in
+	// its plain VAR section.
+	var unretained []string
 	typeRefused := map[string]bool{}
 	block := pw.kind != kindProgram
+	pw.last = w.lastNames(vbs)
 	for _, vb := range vbs {
 		kind := vb.Kind
 		if vb.Constant && kind != "VAR_EXTERNAL" {
@@ -310,13 +358,13 @@ func (pw *progWriter) declare(vbs []st.VarBlock) []section {
 					continue
 				}
 				if v.Initial != nil {
-					pw.diag("siemens/init", v.Pos.Line, v.Name+": "+gapMessage(gapStructured, "a struct variable's initializer", ""))
+					pw.diag("siemens/init", v.Pos.Line, v.Name+": "+gapMessage(gapOther, "a struct variable's initializer", ""))
 					continue
 				}
 				if kind == "VAR_IN_OUT" && !block {
 					// The task's OB calls the program's FB with no
 					// arguments: nothing would bind it.
-					pw.diag("siemens/var", v.Pos.Line, v.Name+": "+gapMessage(gapStructured, "a struct in a program's VAR_IN_OUT", "the task's OB calls the program with nothing to bind it to"))
+					pw.diag("siemens/var", v.Pos.Line, v.Name+": "+gapMessage(gapOther, "a struct in a program's VAR_IN_OUT", "the task's OB calls the program with nothing to bind it to"))
 					continue
 				}
 				pw.locals[strings.ToLower(v.Name)] = local{name: v.Name, typ: u}
@@ -335,12 +383,31 @@ func (pw *progWriter) declare(vbs []st.VarBlock) []section {
 				lines = append(lines, line)
 				continue
 			}
+			if kind == "VAR_IN_OUT" && (w.userFB(u) != nil || timers[u]) {
+				// A block passed by reference (IEC 61131-3 ed.3 VAR_IN_OUT
+				// of a block type; a Logix AOI InOut of an AOI type).
+				pw.diag("siemens/fb-inout-instance", v.Pos.Line, v.Name+": "+gapMessage(gapOther, "a function-block instance passed by reference (VAR_IN_OUT "+v.Name+" : "+v.Datatype+")", ""))
+				continue
+			}
 			if p := w.userFB(u); p != nil {
+				if vb.Retain && isPID(p) && static && v.Initial == nil {
+					// nautilus never keeps a PID across a restart (it starts
+					// every clock block over: runtime/retainlocals.go), and TIA
+					// would keep one held in a RETAIN section: it goes in the
+					// plain VAR section instead (pid.go).
+					pw.need(p, v.Pos.Line)
+					pw.locals[strings.ToLower(v.Name)] = local{name: v.Name, typ: u}
+					pw.statics[strings.ToLower(v.Name)] = w.fbShape(v.Name, p, map[string]bool{})
+					unretained = append(unretained, fmt.Sprintf("      %s : %s;   // VAR RETAIN in nautilus, which starts a PID over after a restart", sclName(v.Name), quote(w.prefix+p.name)))
+					continue
+				}
 				if vb.Retain {
 					// Not in any example (#1301 D1b): nautilus retains
-					// the whole instance, and how TIA keeps a
-					// multi-instance in a RETAIN section is unmeasured.
-					pw.gap("siemens/var", v.Pos.Line, gapPOUs, "an instance of "+p.what()+" in VAR RETAIN ("+v.Name+")", "")
+					// the whole instance. TIA keeps a multi-instance in
+					// a RETAIN section whole too (it compiles, V21), a
+					// PID inside it included, which nautilus never keeps:
+					// lifting this needs pid.go's rule first.
+					pw.gap("siemens/var", v.Pos.Line, gapOther, "an instance of "+p.what()+" in VAR RETAIN ("+v.Name+")", "")
 					continue
 				}
 				if !static {
@@ -357,6 +424,27 @@ func (pw *progWriter) declare(vbs []st.VarBlock) []section {
 				lines = append(lines, fmt.Sprintf("      %s : %s;", sclName(v.Name), quote(w.prefix+p.name)))
 				continue
 			}
+			if timers[u] && static {
+				if v.Initial != nil {
+					pw.diag("siemens/init", v.Pos.Line, v.Name+": "+gapMessage(gapOther, "an instance initializer", ""))
+					continue
+				}
+				last := pw.last[strings.ToLower(v.Name)]
+				pw.locals[strings.ToLower(v.Name)] = local{name: v.Name, typ: u}
+				pw.statics[strings.ToLower(v.Name)] = &shape{name: v.Name, instance: true}
+				decl := []string{fmt.Sprintf("      %s : %s;", sclName(v.Name), instances[u]), lastDecl(last)}
+				if vb.Retain {
+					// nautilus never keeps a timer across a restart (it
+					// starts every clock block over: runtime/retainlocals.go),
+					// and TIA would keep one held in a RETAIN section: the
+					// timer and its latch go in the plain VAR section.
+					decl[0] = strings.TrimSuffix(decl[0], ";") + ";   // VAR RETAIN in nautilus, which starts a timer over after a restart"
+					unretained = append(unretained, decl...)
+					continue
+				}
+				lines = append(lines, decl...)
+				continue
+			}
 			if inst, ok := instances[u]; ok {
 				if !static {
 					pw.diag("siemens/var", v.Pos.Line, v.Name+": "+gapMessage(gapOther, "a "+u+" instance in "+where, "only a static (VAR) instance is written"))
@@ -365,6 +453,14 @@ func (pw *progWriter) declare(vbs []st.VarBlock) []section {
 				typ = inst
 			} else {
 				t, why := w.sclType(v.Datatype)
+				if isArrayType(u) {
+					if why = boundsRefusal(v.Type); why == "" {
+						t, why = w.arrayDecl(v.Datatype, pw.consts0)
+					}
+					if why == "" && kind == "VAR_IN_OUT" && !block {
+						why = gapMessage(gapOther, "an array in a program's VAR_IN_OUT", "the task's OB calls the program with nothing to bind it to")
+					}
+				}
 				if why != "" {
 					// Once per type in a program: a plant model with 84
 					// instances of one block says so once.
@@ -376,13 +472,14 @@ func (pw *progWriter) declare(vbs []st.VarBlock) []section {
 				}
 				typ = t
 			}
-			pw.locals[strings.ToLower(v.Name)] = local{name: v.Name, typ: u}
+			// An array's bounds folded here, in the block that declares it.
+			pw.locals[strings.ToLower(v.Name)] = local{name: v.Name, typ: w.canonArray(u, pw.consts0)}
 			line := fmt.Sprintf("      %s : %s", sclName(v.Name), typ)
 			if temp {
 				// TIA has no start values for temps, and nautilus resets a
 				// temp to its init on every scan (#203): the body starts
 				// with an assignment for each instead.
-				if _, ok := zero(u); !ok {
+				if _, ok := w.zeroOf(u); !ok {
 					pw.diag("siemens/var", v.Pos.Line, v.Name+": "+gapMessage(gapOther, "a "+u+" temp", ""))
 					continue
 				}
@@ -393,7 +490,7 @@ func (pw *progWriter) declare(vbs []st.VarBlock) []section {
 			if _, isInst := instances[u]; isInst {
 				pw.statics[strings.ToLower(v.Name)] = &shape{name: v.Name, instance: true}
 			} else if kind != "VAR_IN_OUT" {
-				pw.statics[strings.ToLower(v.Name)] = &shape{name: v.Name}
+				pw.statics[strings.ToLower(v.Name)] = w.shapeOf(v.Name, v.Datatype)
 			}
 			if v.Initial != nil && !(pw.kind == kindFC && kind == "VAR_INPUT") {
 				// (An FC's input has no start value in TIA; nautilus binds
@@ -402,13 +499,39 @@ func (pw *progWriter) declare(vbs []st.VarBlock) []section {
 					pw.diag("siemens/init", v.Pos.Line, v.Name+": "+gapMessage(gapOther, "an instance initializer", ""))
 					continue
 				}
-				line += " := " + pw.initValue(v.Initial)
+				if n, ok := w.enumValue(v.Datatype, v.Initial); ok {
+					line += " := " + n
+				} else if pw.refusedStart(v.Initial, v.Name, v.Datatype, v.Pos.Line) {
+					continue
+				} else if lit, why, ok := durationConst(v.Initial, u); ok && isTime(u) {
+					// An LTIME starts at an LT# literal (times.go).
+					if why != "" {
+						pw.diag("siemens/time", v.Pos.Line, v.Name+": "+why)
+						continue
+					}
+					line += " := " + lit
+				} else {
+					line += " := " + pw.initValue(v.Initial)
+				}
+			} else if n, ok := w.enumStart(v.Datatype); ok && !(pw.kind == kindFC && kind == "VAR_INPUT") {
+				line += " := " + n
+			} else if n := w.arrayStart(v.Datatype, pw.consts0); n != "" && !(pw.kind == kindFC && kind == "VAR_INPUT") {
+				line += " := " + n
 			}
 			lines = append(lines, line+";")
 		}
 		if len(lines) > 0 {
 			sections = append(sections, section{header, lines})
 		}
+	}
+	if len(unretained) > 0 {
+		for i := range sections {
+			if sections[i].header == "VAR" {
+				sections[i].lines = append(sections[i].lines, unretained...)
+				return sections
+			}
+		}
+		sections = append(sections, section{"VAR", unretained})
 	}
 	return sections
 }
@@ -455,6 +578,11 @@ func (pw *progWriter) diverges(line int, what, cond, onSiemens string) {
 // while a MUX or shift warning stands at its line.
 const ConversionRangeRule = "siemens/conversion-range"
 
+// TimeRangeRule tags a store into a TIME the CPU saturates at its 32-bit
+// range where nautilus keeps counting (times.go). Check and the deploy
+// summarize it per program, as they do ConversionRangeRule.
+const TimeRangeRule = "siemens/time-range"
+
 func (pw *progWriter) divergesAs(rule string, line int, what, cond, onSiemens string) {
 	pw.w.warnings = append(pw.w.warnings, Diag{Rule: rule, Path: pw.path, Line: line,
 		Message: fmt.Sprintf("%s can differ if %s: nautilus faults the scan; on Siemens %s and the scan carries on", what, cond, onSiemens)})
@@ -469,8 +597,20 @@ func (pw *progWriter) stmts(b *strings.Builder, ss []st.Statement, depth int) {
 }
 
 func (pw *progWriter) stmt(b *strings.Builder, s st.Statement, d int) {
+	// A call with EN/ENO runs under its gate (eneno.go): first, so that
+	// what the call computes first stays inside it, as nautilus skips
+	// the call's arguments while EN is FALSE.
+	if pw.gated(b, s, d) {
+		return
+	}
 	in := indent(d)
 	at := lineAt(s)
+	// What the statement computes first: its array checks and the
+	// FUNCTIONs that can fault (arrays.go).
+	orig := s
+	if s = pw.liftStmt(b, s, d); s == nil {
+		return
+	}
 	switch s := s.(type) {
 	case *st.AssignStmt:
 		// A write to a counter's member outside its call: whether TIA's
@@ -480,6 +620,9 @@ func (pw *progWriter) stmt(b *strings.Builder, s st.Statement, d int) {
 				pw.gap("siemens/member", s.Pos.Line, gapOther, "a write to "+exprShort(m)+", a member of a counter, outside its call", "set an input in the counter's call (PV := …)")
 				break
 			}
+		}
+		if pw.refusedTimerWrite(s.TargetExpr, s.Pos.Line) || pw.refusedTimerCopy(s) || pw.refusedPartWrite(s.TargetExpr, s.Pos.Line) {
+			break
 		}
 		target, tt := s.Target, ""
 		if s.TargetExpr != nil {
@@ -492,7 +635,11 @@ func (pw *progWriter) stmt(b *strings.Builder, s st.Statement, d int) {
 		if te == nil {
 			te = &st.IdentExpr{Name: s.Target, Pos: s.Pos}
 		}
-		if pw.w.structOf(tt) != nil {
+		restore := pw.hint(pw.rawTyp(te))
+		defer restore()
+		if vt := pw.typ(s.Value); isArrayType(tt) && timeScaleDiffers(vt, tt) {
+			pw.timeArrayRefused(vt, tt, s.Pos.Line)
+		} else if pw.w.structOf(tt) != nil || isArrayType(tt) {
 			pw.assignStruct(b, target, s.Value, in, at)
 		} else {
 			pw.emit(b, at, "%s%s := %s;\n", in, target, pw.store(s.Value, tt, s.Pos.Line))
@@ -511,24 +658,58 @@ func (pw *progWriter) stmt(b *strings.Builder, s st.Statement, d int) {
 		}
 		pw.emit(b, at, "%sEND_IF;\n", in)
 	case *st.ForStmt:
+		if !pw.forPlain(s) {
+			pw.forCounter(b, s, in, at, d)
+			break
+		}
 		step := ""
 		if s.Step != nil {
-			step = " BY " + pw.expr(s.Step, 0)
+			step = " BY " + pw.forBound(s.Step, s.Variable)
 		}
-		pw.emit(b, at, "%sFOR %s := %s TO %s%s DO\n", in, pw.ident(s.Variable, s.Pos.Line), pw.expr(s.Start, 0), pw.expr(s.End, 0), step)
+		// TIA's FOR runs on a temp of the variable's type, and the variable
+		// takes each value first thing in the body: nautilus's counter, not
+		// the variable, decides the next pass (a body that writes the
+		// variable does not change the loop). After the loop the variable
+		// takes the exit value, known here (forPlainExit), unless EXIT left
+		// it (lang/ir vm.go).
+		v := pw.ident(s.Variable, s.Pos.Line)
+		x := pw.forExitFlag(b, s, in, at)
+		tv := "#" + pw.forTemp("naut_for_v", pw.typ(&st.IdentExpr{Name: s.Variable}))
+		pw.emit(b, at, "%sFOR %s := %s TO %s%s DO\n", in, tv, pw.forBound(s.Start, s.Variable), pw.forBound(s.End, s.Variable), step)
+		pw.emit(b, at, "%s\t%s := %s;\n", in, v, tv)
+		// The loop variable's values, proved for the body's indices.
+		k := strings.ToLower(s.Variable)
+		prev, had := pw.forRange[k]
+		delete(pw.forRange, k)
+		if r, ok := pw.forBoundsOf(orig.(*st.ForStmt)); ok {
+			pw.forRange[k] = r
+		}
+		pw.loopExit = append(pw.loopExit, x)
 		pw.stmts(b, s.Body, d+1)
+		pw.loopExit = pw.loopExit[:len(pw.loopExit)-1]
+		delete(pw.forRange, k)
+		if had {
+			pw.forRange[k] = prev
+		}
 		pw.emit(b, at, "%sEND_FOR;\n", in)
+		pw.forExit(b, in, at, x, fmt.Sprintf("%s := %d;", v, pw.forPlainExit(s)))
 	case *st.WhileStmt:
 		pw.emit(b, at, "%sWHILE %s DO\n", in, pw.expr(s.Condition, 0))
+		pw.loopExit = append(pw.loopExit, "")
 		pw.stmts(b, s.Body, d+1)
+		pw.loopExit = pw.loopExit[:len(pw.loopExit)-1]
 		pw.emit(b, at, "%sEND_WHILE;\n", in)
 	case *st.RepeatStmt:
 		pw.emit(b, at, "%sREPEAT\n", in)
+		pw.loopExit = append(pw.loopExit, "")
 		pw.stmts(b, s.Body, d+1)
+		pw.loopExit = pw.loopExit[:len(pw.loopExit)-1]
 		pw.emit(b, at, "%sUNTIL %s\n%sEND_REPEAT;\n", in, pw.expr(s.Condition, 0), in)
 	case *st.CaseStmt:
 		pw.emit(b, at, "%sCASE %s OF\n", in, pw.expr(s.Expression, 0))
+		sel := pw.rawTyp(s.Expression)
 		for _, c := range s.Cases {
+			restore := pw.hint(sel)
 			var labels []string
 			for _, v := range c.Values {
 				labels = append(labels, pw.expr(v, 0))
@@ -536,6 +717,7 @@ func (pw *progWriter) stmt(b *strings.Builder, s st.Statement, d int) {
 			for _, r := range c.Ranges {
 				labels = append(labels, pw.expr(r.Lo, 0)+".."+pw.expr(r.Hi, 0))
 			}
+			restore()
 			pw.emit(b, at, "%s\t%s:\n", in, strings.Join(labels, ", "))
 			pw.stmts(b, c.Body, d+2)
 		}
@@ -557,11 +739,13 @@ func (pw *progWriter) stmt(b *strings.Builder, s st.Statement, d int) {
 		}
 		pw.emit(b, at, "%s%s;\n", in, pw.call(s.Call, true))
 		if l, ok := pw.locals[strings.ToLower(s.Call.Name)]; ok && s.Call.Callee == nil {
-			if _, counter := counterInputs[l.typ]; counter {
+			if _, counter := counterInputs[l.typ]; counter || timers[l.typ] {
 				// TIA takes no output binding at a counter's method call:
 				// each is an assignment from the counter after it, in
 				// source order, under the store rules of any assignment
-				// (as a user FB's, pous.go).
+				// (as a user FB's, pous.go). A timer's call binds its Q
+				// and ET to its latch (timers.go): each of its bindings is
+				// an assignment from the latch after the call.
 				for _, o := range s.Call.OutputBindings {
 					pos := o.Pos
 					if pos.Line == 0 {
@@ -576,6 +760,9 @@ func (pw *progWriter) stmt(b *strings.Builder, s st.Statement, d int) {
 			pw.assigned(b, in, at, o.Target)
 		}
 	case *st.ExitStmt:
+		if n := len(pw.loopExit); n > 0 && pw.loopExit[n-1] != "" {
+			pw.emit(b, at, "%s%s := TRUE;\n", in, pw.loopExit[n-1])
+		}
 		pw.emit(b, at, "%sEXIT;\n", in)
 	case *st.ContinueStmt:
 		pw.emit(b, at, "%sCONTINUE;\n", in)
@@ -587,6 +774,21 @@ func (pw *progWriter) stmt(b *strings.Builder, s st.Statement, d int) {
 	default:
 		pw.gap("siemens/statement", lineAt(s), gapOther, fmt.Sprintf("the statement %T", s), "")
 	}
+}
+
+// forBound prints a FOR loop's start, end or step: a negated literal or
+// constant arithmetic (FOR i := -2 TO N - 1, the bounds of an array with
+// a negative lower bound) as the one literal nautilus folds it to, when
+// the loop variable's type holds it; anything else as an expression.
+func (pw *progWriter) forBound(e st.Expression, v string) string {
+	switch e.(type) {
+	case *st.UnaryExpr, *st.BinaryExpr:
+		t := pw.typ(&st.IdentExpr{Name: v})
+		if n, ok := pw.fold(e); ok && isInt(t) && inRange(n, t) {
+			return strconv.FormatInt(n, 10)
+		}
+	}
+	return pw.expr(e, 0)
 }
 
 // emit writes one or more body lines, each from source line at (in the
@@ -615,15 +817,16 @@ func lineAt(n any) int {
 	return 0
 }
 
-// assignStruct writes an assignment of a whole struct: both sides are of
-// one PLC data type (nautilus's lowering, which ran first, has checked
-// the value's type), so TIA copies it whole, as nautilus does. The value
-// is a variable, a member, or a function returning the struct.
+// assignStruct writes an assignment of a whole struct or array: both
+// sides are of one PLC data type, or arrays of one shape (nautilus's
+// lowering, which ran first, has checked the value's type), so TIA copies
+// it whole, as nautilus does. The value is a variable, a member, an
+// element, or a function returning the struct.
 func (pw *progWriter) assignStruct(b *strings.Builder, target string, v st.Expression, in string, at int) {
 	switch v.(type) {
-	case *st.IdentExpr, *st.MemberExpr, *st.CallExpr:
+	case *st.IdentExpr, *st.MemberExpr, *st.IndexExpr, *st.CallExpr:
 	default:
-		pw.gap("siemens/struct", at, gapStructured, "a struct assigned from "+exprShort(v), "")
+		pw.gap("siemens/struct", at, gapOther, "a struct assigned from "+exprShort(v), "")
 		return
 	}
 	pw.emit(b, at, "%s%s := %s;\n", in, target, pw.expr(v, 0))
@@ -646,10 +849,6 @@ func (pw *progWriter) ident(name string, line int) string {
 		}
 		return quote(pw.w.tagsDB) + "." + sclName(g.Name)
 	}
-	if e, ok := pw.w.lib.enumMembers[strings.ToLower(name)]; ok {
-		pw.gap("siemens/enum", line, gapStructured, "enumerations ("+e+")", "")
-		return name
-	}
 	if d, ok := pw.w.lib.constDecls[strings.ToLower(name)]; ok {
 		pw.useConst(strings.ToLower(name), line)
 		return "#" + sclName(d.Name)
@@ -657,6 +856,10 @@ func (pw *progWriter) ident(name string, line int) string {
 	if c, ok := pw.w.lib.consts[strings.ToLower(name)]; ok {
 		pw.gap("siemens/library", line, gapOther, "the project's global variable "+c, "a library's VAR_GLOBAL that is not CONSTANT")
 		return name
+	}
+	// After the project's constants, as nautilus resolves a name.
+	if _, ok := pw.w.lib.enumMembers[strings.ToLower(name)]; ok {
+		return pw.enumMember("", name, line)
 	}
 	pw.diag("siemens/name", line, fmt.Sprintf("%s is neither a variable of the program nor a manifest tag", name))
 	return name
@@ -670,16 +873,27 @@ func (pw *progWriter) ident(name string, line int) string {
 // literal; what reaches the wrap here is a value nautilus types as its
 // 64-bit int (a counter's CV) and the result of integer arithmetic.
 func (pw *progWriter) store(v st.Expression, tt string, line int) string {
+	if tt == "LREAL" && !pw.lreal {
+		return pw.inLREAL(true, func() string { return pw.store(v, tt, line) })
+	}
+	if isTime(tt) {
+		return pw.timeStore(v, tt, line)
+	}
 	vt := pw.typ(v)
+	if isArrayType(tt) && timeScaleDiffers(vt, tt) {
+		pw.timeArrayRefused(vt, tt, line) // a by-value array input
+		return ""
+	}
 	switch {
 	case vt == tWide:
 		if s, ok := pw.narrowNot(v, tt); ok {
 			return s
 		}
 		if isBits(tt) {
+			wide := pw.wide
 			pw.wide = true
 			s := pw.expr(v, 0)
-			pw.wide = false
+			pw.wide = wide
 			if tt == "LWORD" {
 				return "LINT_TO_LWORD(" + s + ")"
 			}
@@ -690,9 +904,10 @@ func (pw *progWriter) store(v st.Expression, tt string, line int) string {
 			pw.gap("siemens/int-width", line, gapOther, "integer arithmetic stored into a "+orUnknown(tt), "until then, convert it explicitly (…_TO_…)")
 			return ""
 		}
+		wide := pw.wide
 		pw.wide = true
 		s := pw.expr(v, 0)
-		pw.wide = false
+		pw.wide = wide
 		return wrap(s, tt)
 	case isInt(vt) && isInt(tt) && vt != tt:
 		if vt == "ULINT" || tt == "ULINT" {

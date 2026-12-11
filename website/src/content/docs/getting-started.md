@@ -90,7 +90,9 @@ behaviour, a Go test can run on the same virtual clock as `naut test`
 does.
 
 Open **http://localhost:8080** for the built-in live dashboard, or
-`GET /api/state` for the raw tag snapshot. Setpoints are click-to-set right in
+`GET /api/state` for the raw tag snapshot. If 8080 is taken, `naut run`
+moves to the next free port and says which; `NAUTILUS_ADDR=127.0.0.1:<port>`
+picks one yourself. Setpoints are click-to-set right in
 the tag table — click a value and type, or flip a BOOL with its toggle — so you
 can drive the loop before there is an HMI. Inputs and outputs stay read-only in
 the dashboard:
@@ -98,8 +100,8 @@ the driver rewrites an input before every scan and the logic rewrites an output
 after, so an edit there would be discarded within a scan. `POST /api/tags` to
 a `role: input` tag is refused for the same reason. To drive an input during
 bring-up, [force it](/guides/forcing/): `POST /api/forces` with
-`{"name": "LevelPct", "value": 65}` holds the value against the driver until you
-remove the force. Every endpoint, with its status codes, is in the
+`{"name": "LevelPct", "value": 65}` (a tag of the default `naut new` project; use one of yours) holds the value against the driver until you
+remove the force with `DELETE /api/forces/LevelPct`. The core endpoints, with their status codes, are in the
 [HTTP API](/guides/http-api/) reference.
 
 ## 3. Develop in VS Code

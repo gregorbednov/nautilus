@@ -121,10 +121,13 @@ import (
 	"fmt"
 	"github.com/joyautomation/nautilus/lang/st"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/joyautomation/nautilus/lang/fbcatalog"
 )
+
+const nativeInstructions = runtime.GOOS != "js"
 
 var (
 	ldStartRe = regexp.MustCompile(`(?i)^\s*LD\s*$`)
@@ -319,6 +322,8 @@ type coilEl struct {
 // assignEl is `{ target := expr; … }`: assignments made when the rung has
 // power at that point, with power passing through unchanged — the IEC
 // function box with EN wired to the rung, written as the assignment it is.
+type nativeEl struct{ call, args string }
+
 type assignEl struct {
 	text string
 	as   []Assignment
@@ -509,6 +514,10 @@ func hasFB(elems []any) bool {
 		switch x := e.(type) {
 		case fbEl, assignEl:
 			return true
+		case nativeEl:
+			if nativeInstructions {
+				return true
+			}
 		case branch:
 			for _, leg := range x.legs {
 				if hasFB(leg) {
@@ -601,6 +610,25 @@ func seriesCond(elems []any, ec *edgeCtx, stmts *[]string, res *resolver) (strin
 				continue
 			}
 			parts = []string{x.inst + "." + out}
+		case nativeEl:
+			if !nativeInstructions {
+				return "", fmt.Errorf("CJ1 instructions require the desktop toolchain")
+			}
+			if x.call == "CJ1_NOP" {
+				if len(parts) != 0 || x.args != "" {
+					return "", fmt.Errorf("CJ1_NOP requires a standalone rung without operands")
+				}
+				*stmts = append(*stmts, "CALL CJ1_NOP()")
+				continue
+			}
+			if len(parts) == 0 {
+				return "", fmt.Errorf("%s needs a rung execution condition", x.call)
+			}
+			args := flush()
+			if x.args != "" {
+				args += ", " + fbdArgs(x.args)
+			}
+			*stmts = append(*stmts, "CALL "+x.call+"("+args+")")
 		case assignEl:
 			// Made when power reaches it: target := SEL(power, target, value)
 			// — the value is a block like any other, so it is evaluated
@@ -815,9 +843,9 @@ func (t *rungTok) series(inBranch bool) ([]any, error) {
 			for t.pos < len(t.src) {
 				// A comment or a string in the box is text: its braces
 				// neither open nor close it.
-				if strings.HasPrefix(t.src[t.pos:], "(*") {
-					if j := strings.Index(t.src[t.pos+2:], "*)"); j >= 0 {
-						t.pos += 2 + j + 2
+				if st.BlockCommentOpens(t.src, t.pos) {
+					if end, ok := st.BlockCommentEnd(t.src, t.pos); ok {
+						t.pos = end
 						continue
 					}
 				}
@@ -842,6 +870,10 @@ func (t *rungTok) series(inBranch bool) ([]any, error) {
 			}
 			body := strings.TrimSpace(t.src[start:t.pos])
 			t.pos++
+			if call, args, ok := nativeBox(body); ok {
+				out = append(out, nativeEl{call: call, args: args})
+				continue
+			}
 			as, err := ParseAssignments(body)
 			if err != nil {
 				return nil, t.errf("assignment { %s }: %v", body, err)
@@ -936,10 +968,10 @@ func splitStatementsOn(s string, sep byte) []string {
 		case c == '\'' || c == '"':
 			end, _ := st.StringEnd(s, i)
 			i = end - 1
-		case strings.HasPrefix(s[i:], "(*"):
+		case st.BlockCommentOpens(s, i):
 			// A comment: its brackets and separators are text.
-			if j := strings.Index(s[i+2:], "*)"); j >= 0 {
-				i += 2 + j + 1
+			if end, ok := st.BlockCommentEnd(s, i); ok {
+				i = end - 1
 			}
 		case c == '(' || c == '[':
 			depth++
@@ -961,4 +993,19 @@ func fbStmt(inst, typ, args string) string {
 		return fmt.Sprintf("%s(%s)", inst, args)
 	}
 	return fmt.Sprintf("%s : %s(%s)", inst, typ, args)
+}
+
+// nativeBox recognizes one qualified target instruction in an effect box.
+// Reuse the ladder's argument reader and require the whole box to be a call.
+func nativeBox(body string) (string, string, bool) {
+	if !nativeInstructions {
+		return "", "", false
+	}
+	p := &rungTok{src: body}
+	name, err := p.ident()
+	if err != nil || !strings.HasPrefix(strings.ToUpper(name), "CJ1_") || p.peek() != "(" {
+		return "", "", false
+	}
+	args, err := p.rawArgs()
+	return strings.ToUpper(name), args, err == nil && p.peek() == ""
 }

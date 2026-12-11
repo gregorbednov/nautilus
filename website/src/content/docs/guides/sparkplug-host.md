@@ -237,7 +237,27 @@ fully-birthed fleet reports an empty map. A tag never named in it is Good.
   data is dropped until the next NBIRTH, or after the site sent a metric
   alias its birth never defined. The values may be frozen.
 - A binding whose site is online and has delivered its metric is `Good`
-  (omitted).
+  (omitted), unless the site itself says otherwise:
+  - a metric, or a Template member, that arrives `is_null` keeps its last
+    value and reads `Bad` until a real value arrives;
+  - a metric, or a Template member, that carries a `Quality` property
+    (Int32, the convention Sparkplug hosts such as Ignition read, and
+    nautilus's own edge writes for [wired
+    instances](/guides/sparkplug/#wired-instances-node-level-with-member-quality))
+    reads what it says. The level in the top two bits decides: a Good
+    level is `Good`; Uncertain with the substitute code (`1073742080`) is
+    `Substituted`; Bad with code 516 (`-2147483132`) is `Stale` and with
+    code 522 (`-2147483126`) `NotConnected`; every other code, Uncertain or
+    Bad, and a property that is no integer, is `Bad`. Never `Good`. Over
+    an `is_null` only `Stale` and `NotConnected` stand (anything better is
+    `Bad`: the value held is the last one).
+  - The next message that carries the metric or member without the
+    property puts it back to `Good`; one that leaves the member out keeps
+    its word. The property on a Template instance's own metric means
+    nothing (its members carry theirs).
+  - A member's word rolls up into its struct tag, the worst one (a member
+    never read, beside members that were, as `Bad`). A site that is not
+    online reads `Stale` whatever its metrics last said.
 
 Only data (read-only) bindings get a verdict. Writable bindings — plain
 outputs, member outputs, and the
@@ -415,6 +435,42 @@ not need a call that will never come.
 Host and sites can therefore be started in any order, and a site can be
 commanded while it is down.
 
+### A host that commands edges drops a stalled link
+
+A host with a `both:` member (a struct member the program writes and the
+site can also change) bounds every publish at about **0.5 s**. If the
+broker connection stalls for longer than that, the host **tears the link
+down and reconnects** rather than keep writing into it. The reason is the
+command: the runtime holds a `both:` command for a fixed window and, when
+the host has not delivered it by then, treats it as refused. A command that
+sat in a stalled socket and reached the edge afterwards would arrive after
+the runtime had given up on it. Dropping the link makes the outcome
+certain: the command either went out inside the window or died with its
+session, and the runtime retries it.
+
+What this means in practice:
+
+- **A short network hiccup costs a reconnect.** Edges that name this host
+  as their primary host see its STATE go offline and, while it is down,
+  go to store-and-forward until it is back. Nothing is lost, but the
+  history arrives late.
+- **A flapping link is visible.** `Status.LinkLosses` counts the
+  connections that dropped without the host choosing it, and
+  `Status.LastLinkLoss` holds the reason of the latest one. Each loss is
+  also logged at `warn` (`host: broker link lost`, with the reason and the
+  running count), and `/api/drivers` adds `N link losses` to the host's
+  detail. A count that keeps climbing means the broker path needs fixing,
+  not the host.
+- **The bound has a residual.** It covers the time the host spends handing
+  a command to the socket. A command that is already in the socket's send
+  buffer (the kernel has taken the bytes) when the link stalls can still
+  reach the edge after the runtime gave up on it. The host cannot recall
+  those bytes, and the edge cannot tell they are late: no edge-side
+  expiry is applied, because the clocks of the controllers an edge runs on
+  are often wrong. If a late command would be harmful, make the command
+  idempotent (write the target value, not a toggle) and read the value
+  back from the site's data to see what took.
+
 ## `/api/drivers`
 
 `Kind: "sparkplug-host"`, `Name: <host-id>`. State climbs `error` (broker
@@ -467,8 +523,8 @@ its LWT across every site in the fleet on every failover.
   after that birth anyway, the new leader publishes its birth again, so an
   edge node that connects later still reads STATE online.
 
-Both replicas share the `host-id` (the STATE topic) but not an MQTT
-client ID. Under `redundancy:` each replica appends its identity
+Both controllers share the `host-id` (the STATE topic) but not an MQTT
+client ID. Under `redundancy:` each controller appends its identity
 (`POD_NAME`, or the hostname off-cluster) to `client-id`, so a pair never
 takes over each other's broker session. A broker ACL keyed on the client
 ID has to allow both.

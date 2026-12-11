@@ -8,11 +8,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 
 	"github.com/joyautomation/nautilus/internal/project"
 	"github.com/joyautomation/nautilus/internal/stproject"
+	"github.com/joyautomation/nautilus/lang/st"
 )
 
 // Version is stamped into serverInfo so `naut lsp` and the extension
@@ -48,6 +50,7 @@ type Server struct {
 	// published there about the manifest's tags (publishManifestDiags).
 	manifestDiags map[string]map[string][]Diagnostic
 	statics       []CompletionItem
+	checkDocument DocumentChecker
 	exited        bool
 	shutdown      bool
 }
@@ -65,10 +68,27 @@ type document struct {
 
 // Serve runs a session until the client disconnects or sends exit.
 func Serve(r io.Reader, w io.Writer) error {
+	return ServeWithChecker(r, w, nil)
+}
+
+// DocumentFinding is an error in the original buffer, at a 1-based line.
+type DocumentFinding struct {
+	Line    int
+	Code    string
+	Source  string
+	Message string
+}
+
+// DocumentChecker lets the CLI select the compiler for a task. A handled
+// document uses the target's diagnostics and keeps the shared symbol index.
+type DocumentChecker func(path, text string) (finding *DocumentFinding, handled bool)
+
+func ServeWithChecker(r io.Reader, w io.Writer, check DocumentChecker) error {
 	s := &Server{
-		w:       &writer{out: w},
-		docs:    map[string]*document{},
-		statics: staticCompletions(),
+		w:             &writer{out: w},
+		docs:          map[string]*document{},
+		statics:       staticCompletions(),
+		checkDocument: check,
 	}
 	in := bufio.NewReader(r)
 	for !s.exited {
@@ -188,6 +208,19 @@ func (s *Server) setDocument(uri, text string) {
 	}
 	s.docs[uri] = doc
 	diags := doc.an.Diags
+	libDiags := doc.an.libDiags
+	if runtime.GOOS != "js" && isFile && s.checkDocument != nil {
+		if finding, handled := s.checkDocument(path, text); handled {
+			diags = nil
+			libDiags = nil
+			if finding != nil {
+				diags = []Diagnostic{{
+					Range: lineRange(text, finding.Line), Severity: SeverityError,
+					Code: finding.Code, Source: finding.Source, Message: finding.Message,
+				}}
+			}
+		}
+	}
 	// A project deployed to a Logix controller also gets the target's
 	// rules, on a buffer that compiles (logix.go).
 	if isFile && !hasErrors(diags) && logixTarget(path) {
@@ -201,7 +234,7 @@ func (s *Server) setDocument(uri, text string) {
 	s.w.notify("textDocument/publishDiagnostics", PublishDiagnosticsParams{
 		URI: uri, Diagnostics: nonNil(diags),
 	})
-	s.publishLibDiags(uri, doc.an.libDiags)
+	s.publishLibDiags(uri, libDiags)
 	if isFile {
 		s.publishManifestDiags(path)
 	}
@@ -458,7 +491,7 @@ func symbolHover(an *analysis, sym *Symbol) string {
 }
 
 // inCommentOrString reports whether the byte offset off of text sits inside
-// a (* block *) comment (nested per IEC 61131-3 3rd edition), a // line
+// a (* block *) or /* block */ comment (nested per IEC 61131-3 3rd edition), a // line
 // comment, or a 'string' / "string" literal. It scans with the same rules as
 // identOccurrences. A comment or string closed before off does not count; an
 // unclosed one runs to the cursor.
@@ -467,24 +500,12 @@ func inCommentOrString(text string, off int) bool {
 	for i := 0; i < off; {
 		c := text[i]
 		switch {
-		case c == '(' && i+1 < len(text) && text[i+1] == '*':
-			depth := 1
-			i += 2
-			for depth > 0 {
-				if i >= off {
-					return true
-				}
-				switch {
-				case text[i] == '(' && i+1 < len(text) && text[i+1] == '*':
-					depth++
-					i += 2
-				case text[i] == '*' && i+1 < len(text) && text[i+1] == ')':
-					depth--
-					i += 2
-				default:
-					i++
-				}
+		case st.BlockCommentOpens(text, i):
+			end, ok := st.BlockCommentEnd(text, i)
+			if !ok || end > off {
+				return true
 			}
+			i = end
 		case c == '/' && i+1 < len(text) && text[i+1] == '/':
 			end := strings.IndexByte(text[i:], '\n')
 			if end < 0 || i+end >= off {
@@ -639,4 +660,14 @@ func (s *Server) handleCompletion(m *message) {
 	}
 	items = append(items, s.statics...)
 	s.w.respond(m.ID, items)
+}
+
+// hasErrors reports whether any diagnostic is an error.
+func hasErrors(diags []Diagnostic) bool {
+	for _, d := range diags {
+		if d.Severity == SeverityError {
+			return true
+		}
+	}
+	return false
 }

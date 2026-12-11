@@ -19,6 +19,9 @@ export interface TestRecord {
 	name?: string;
 	line?: number;
 	passed?: boolean;
+	status?: 'passed' | 'failed' | 'skipped';
+	skipped?: boolean;
+	skipReason?: string;
 	scans?: number;
 	elapsedMs?: number;
 	failure?: { step: number; line: number; stepLine?: number; atMs: number; reason: string; detail?: string };
@@ -46,12 +49,16 @@ export declare class Playground {
 
 	readonly version: string;
 	readonly timing: Record<string, number> | null;
+	/** Why naut.wasm stopped, once it has (name 'NautWasmExit'); every call then rejects with it. */
+	readonly exited: Error | null;
 
 	call(op: string, ...args: unknown[]): Promise<unknown>;
 	on(event: 'lsp', fn: (m: { msg: LspMessage }) => void): () => void;
 	on(event: 'log', fn: (m: { fd: number; text: string }) => void): () => void;
 	on(event: 'fs', fn: (m: { path: string; kind: 'write' | 'delete' }) => void): () => void;
-	on(event: 'exit', fn: () => void): () => void;
+	on(event: 'exit', fn: (m: { code: number | null; error?: string }) => void): () => void;
+	/** A failure the page's error reporter should hear (the screen builder's worker failing). */
+	on(event: 'error', fn: (m: { kind: 'hmi-worker'; error: string }) => void): () => void;
 
 	setProject(files: Files): Promise<void>;
 	writeFile(rel: string, text: string): Promise<void>;
@@ -76,3 +83,9 @@ export declare class Playground {
 
 /** The file:// URI the language server knows a project file by. */
 export declare function fileUri(rel: string): string;
+
+/** A stop's message as the error reporter may send it: the cause only when Go's runtime wrote it. */
+export declare function publicExitMessage(message: string): string;
+
+/** The message a stop of naut.wasm rejects with: its exit code and the line naming the cause. */
+export declare function exitMessage(m: { code?: number | null; error?: string }, stderr: string): string;

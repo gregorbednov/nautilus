@@ -29,6 +29,8 @@ import { projectDirFor, projectFiles } from "./projectFiles";
 import {
   controllerPrelude,
   downloadConfirmMessage,
+  downloadPreview,
+  downloadResult,
   forceDownloadConfirmMessage,
   normalize,
   PullDocState,
@@ -57,6 +59,9 @@ export type ProgramInfo = {
   hash: string;
   dirty: boolean;
   editable: boolean;
+  /** The controller takes "dryRun": true on a PUT (a preview); an older
+   * one ignores it and would make the edit, so it is asked only then. */
+  dryRun?: boolean;
   canRollback: boolean;
   programs?: ProgramSummary[];
   error?: string;
@@ -245,7 +250,7 @@ export class OnlineEdit implements vscode.Disposable {
    * `cached` (also the status poll) reuses the last composition while its
    * inputs are unchanged.
    */
-  private async composeAll(quiet = false, cached = false): Promise<
+  private async composeAll(quiet = false, cached = false, downloadTarget?: vscode.Uri): Promise<
     | {
         dir: vscode.Uri;
         prelude: string;
@@ -256,8 +261,8 @@ export class OnlineEdit implements vscode.Disposable {
     | undefined
   > {
     this.composeError = "";
-    const activeUri = activeIecUri();
-    const target = activeUri ?? vscode.workspace.workspaceFolders?.[0]?.uri;
+    const activeUri = downloadTarget && IEC_FILE.test(downloadTarget.path) ? downloadTarget : activeIecUri();
+    const target = downloadTarget ?? activeUri ?? vscode.workspace.workspaceFolders?.[0]?.uri;
     if (!target || target.scheme !== "file") return undefined;
 
     // The status poll reuses the last composition while nothing it depends
@@ -324,7 +329,7 @@ export class OnlineEdit implements vscode.Disposable {
    * so an ambiguous target is an error here — diff and the status poll use
    * composeAll and handle multi-program projects themselves.
    */
-  private async compose(quiet = false, action = "download"): Promise<
+  private async compose(quiet = false, action = "download", downloadTarget?: vscode.Uri): Promise<
     | {
         source: string;
         prelude: string;
@@ -336,7 +341,7 @@ export class OnlineEdit implements vscode.Disposable {
       }
     | undefined
   > {
-    const ws = await this.composeAll(quiet);
+    const ws = await this.composeAll(quiet, false, downloadTarget);
     if (!ws) return undefined;
     if (ws.programs.length === 0) {
       if (!quiet)
@@ -399,15 +404,16 @@ export class OnlineEdit implements vscode.Disposable {
    * text as written — unsaved edits included — and the project directory.
    * The Logix writer takes the project's libraries itself, so no prelude. */
   async programForLogix(
-    action: string
+    action: string,
+    target?: vscode.Uri,
   ): Promise<{ programFile: string; programBody: string; dir: vscode.Uri } | undefined> {
-    const c = await this.compose(false, action);
+    const c = await this.compose(false, action, target);
     return c && { programFile: c.programFile, programBody: c.programBody, dir: c.dir };
   }
 
   /** Push the composed workspace program to the controller (warm swap). */
-  async download(): Promise<void> {
-    const composed = await this.compose();
+  async download(target?: vscode.Uri): Promise<void> {
+    const composed = await this.compose(false, "download", target);
     if (!composed) return;
     // Target the program the active file names — on a multi-task
     // controller the PUT routes by this POU, and the baseHash must come
@@ -420,7 +426,7 @@ export class OnlineEdit implements vscode.Disposable {
     if (info.target === "logix") {
       // `naut logix serve --project`: Download here is an online edit to a
       // Logix controller, with its own confirmation and progress.
-      await vscode.commands.executeCommand("nautilus.logix.onlineEdit");
+      await vscode.commands.executeCommand("nautilus.logix.onlineEdit", target);
       return;
     }
     if (!info.editable) {
@@ -430,8 +436,18 @@ export class OnlineEdit implements vscode.Disposable {
       return;
     }
     if (this.confirmWritesEnabled()) {
+      // Ask the controller first what the download restarts (a dry run):
+      // a global instance whose block changed restarts at its
+      // declaration, which the engineer sees before choosing.
+      const preview = info.dryRun
+        ? await this.previewDownload(composed.source)
+        : downloadPreview(undefined, undefined); // an older controller: it would make the edit
+      if (preview.refused !== undefined) {
+        void notifyError("nautilus: the controller refuses this download — " + preview.refused);
+        return;
+      }
       const pick = await notifyWarning(
-        downloadConfirmMessage(this.runtimeUrl(), composed.programFile, composed.pou, info.hash),
+        downloadConfirmMessage(this.runtimeUrl(), composed.programFile, composed.pou, info.hash) + " " + preview.line,
         { modal: true },
         "Download"
       );
@@ -443,7 +459,7 @@ export class OnlineEdit implements vscode.Disposable {
         headers: this.writeHeaders(),
         body: JSON.stringify({ source: composed.source, baseHash: info.hash }),
       });
-      const body = (await res.json()) as { hash?: string; resets?: string[]; error?: string };
+      const body = (await res.json()) as { hash?: string; resets?: string[]; instanceResets?: string[]; error?: string };
       if (res.status === 409) {
         // The "Force download" choice below is itself an explicit
         // confirmation — no modal on top of it, but it names the target
@@ -464,14 +480,33 @@ export class OnlineEdit implements vscode.Disposable {
         void notifyError("nautilus: download rejected — " + (body.error ?? res.statusText));
         return;
       }
-      const resets = body.resets?.length ? ` · reset: ${body.resets.join(", ")}` : " · all state carried";
-      void notifyInfo(
-        `nautilus: online edit live (${body.hash})${resets} — commit the file to keep it`
-      );
+      void notifyInfo(downloadResult(body.hash ?? "", body.resets, body.instanceResets));
     } catch (e) {
       void notifyError("nautilus: download failed — " + String(e));
     }
     void this.refreshStatus();
+  }
+
+  /** The controller's dry run of a download of source: the line the
+   * confirmation adds, or its refusal (downloadPreview). */
+  private async previewDownload(source: string): Promise<{ line: string; refused?: string }> {
+    try {
+      const res = await apiFetch(this.runtimeUrl() + "/api/program", {
+        method: "PUT",
+        headers: this.writeHeaders(),
+        body: JSON.stringify({ source, dryRun: true }),
+        signal: AbortSignal.timeout(10000),
+      });
+      let body: Parameters<typeof downloadPreview>[1];
+      try {
+        body = (await res.json()) as Parameters<typeof downloadPreview>[1];
+      } catch {
+        body = undefined;
+      }
+      return downloadPreview(res.status, body);
+    } catch {
+      return downloadPreview(undefined, undefined);
+    }
   }
 
   private async put(source: string): Promise<void> {

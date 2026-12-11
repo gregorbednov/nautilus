@@ -207,8 +207,8 @@ claims:
     claim: >-
       An agent that is not running is reported as `logixd: unreachable ...
       connection refused`; a wrong bearer token (HTTP 401) as `logixd:
-      unauthorized: <agent URL> refused the token; check --token or
-      NAUTILUS_LOGIXD_TOKEN against %ProgramData%\logixd\logixd.token on the
+      unauthorized: <agent URL> refused the token; check --token-file (or
+      NAUTILUS_LOGIXD_TOKEN) against %ProgramData%\logixd\logixd.token on the
       agent's machine`, and no token at all as `... wants a token and none
       was sent`.
     source: "#when-something-isnt-working"
@@ -240,17 +240,21 @@ claims:
     tests:
       - go ./logix/logixd TestSDKBuild
     partial: true
-    note: Verified on hardware only (needs NAUTILUS_LOGIXD_URL); skipped in CI.
+    note: >-
+      Verified on hardware only (needs NAUTILUS_LOGIXD_URL); skipped in CI.
+      Not yet run: needs the Logix SDK machine.
 
   - id: LGX-021
     claim: >-
       `naut logix drift` compares the controller with the repo file and exits
       1 on a mismatch, so it works as a CI gate; it requests the same export
-      kind (detailed or basic) as the repo file.
+      kind (detailed or basic) as the repo file. With --logic, an alias
+      tag's target is compared too.
     source: "#online-edits"
     tests:
       - go ./cmd/naut TestLogixDriftAsksForTheRepoFilesExportKind
       - go ./cmd/naut TestLogixDriftExitsOneOnAMismatch
+      - go ./lang/l5x TestLogicDiffSeesAnAliasRetarget
     note: >-
       Against a fake agent standing in for the controller's upload: drift
       uploads from the given comm path, exits 0 with "no drift" when the
@@ -259,37 +263,45 @@ claims:
 
   - id: LGX-022
     claim: >-
-      `naut logix browse` lists the controllers FactoryTalk Linx has already
-      discovered, as comm paths with the controller name and catalog number,
-      without scanning the network.
+      `naut logix browse` lists the controllers FactoryTalk Linx has saved,
+      as comm paths with the controller name and catalog number, without
+      scanning the network: the only addresses it asks are the ones those
+      paths and the agent's allowlist name.
     source: "#what-you-can-then-do"
     tests:
       - go ./logix/logixd TestParseLinxConfigFindsTheController
       - go ./cmd/naut TestLogixBrowseListsWhatFTLinxDiscovered
+      - go ./logix/logixd TestBrowseDoesNotAskAnAddressOutsideTheAllowlist
       - go ./logix/logixd TestAgentCommPaths
     partial: true
     note: >-
       With a fake agent returning the committed FT Linx configuration, `naut
       logix browse` prints the comm path, the controller name and its catalog
-      number on one line and asks the agent for nothing but that
-      configuration. That the real agent hands back the FT Linx files it finds
+      number on one line, and asks the agent for its health, that
+      configuration and one ListIdentity to the saved address, nothing else.
+      The agent's own refusal of any other address is tested in
+      tools/logixd.Tests (IdentityTests, EndpointGuardTests; CI job
+      logixd-guard). That the real agent hands back the FT Linx files it finds
       is the C# agent's, verified on hardware only.
 
   - id: LGX-023
     claim: >-
-      `naut logix push --accept` or `--finalize` without `--comm-path` is
-      refused rather than landing as unaccepted pending edits.
+      `naut logix push --finalize` without `--comm-path` is refused rather
+      than landing as unaccepted pending edits.
     source: "#online-edits"
     tests:
       - go ./cmd/naut TestLogixPushRefusesOnlineOptionsWithoutACommPath
 
   - id: LGX-024
     claim: >-
-      `--accept` sends the change to the controller; `--finalize` also
-      assembles it if the controller is in Run.
+      `--finalize` sends the change to the controller and assembles it if
+      the controller is in Run. `--accept` (send without assembling) is
+      refused before the agent is asked anything: accepted edits lock the
+      program and the SDK cannot assemble or cancel them (#1645).
     source: "#online-edits"
     tests:
       - go ./cmd/naut TestLogixPushSendsTheChosenOnlineOption
+      - go ./cmd/naut TestLogixPushRefusesAcceptBeforeAskingTheAgent
       - go ./logix/logixd TestImportRungsSendsTheOnlineOptionVerbatim
       - go ./logix/logixd TestSDKOnlineRungImport
     partial: true
@@ -350,6 +362,12 @@ claims:
       to be refused 403 forbidden, naming the allowlist. Only the upload
       endpoint is exercised (the session comm-path endpoint applies the same
       check). Skipped in CI; not yet run (the SDK machine is unavailable).
+      Since #1639 the same check also covers the comm path stored in an
+      opened project (online, mode, download, online imports, online tag
+      access). The allowlist decision is unit-tested without the SDK in
+      tools/logixd.Tests (CI job logixd-guard); the endpoints' use of it is
+      checked by a source scan there, not by running them. The evidence
+      tooling does not link those tests yet.
 
   - id: LGX-030
     claim: >-
@@ -359,7 +377,9 @@ claims:
     tests:
       - go ./logix/logixd TestAgentRefusesToEscapeItsWorkDirectory
     partial: true
-    note: Verified on hardware only (needs NAUTILUS_LOGIXD_URL); skipped in CI.
+    note: >-
+      Verified on hardware only (needs NAUTILUS_LOGIXD_URL); skipped in CI.
+      Not yet run: needs the Logix SDK machine.
 
   - id: LGX-031
     claim: An agent that has a token answers an unauthenticated or wrongly authenticated caller with 401.
@@ -400,3 +420,42 @@ claims:
       - go ./logix/writer TestMnemonicsAreCorpusVocabulary
     partial: true
     note: Checked against a vocabulary of surveyed exports, not against the SDK importer (SDK acceptance is verified on hardware only).
+
+  - id: LGX-034
+    claim: >-
+      A write the agent has started (a mode change, a download, an online
+      import) runs to its end even when the caller goes away, and closing
+      its session waits for it.
+    source: "#security"
+    tests:
+      - go ./logix/logixd TestControllerWritesIgnoreTheCallerHangingUp
+      - go ./logix/logixd TestSessionCloseWaitsForTheWriteInFlight
+    partial: true
+    note: >-
+      The test pins the token each controller write in tools/logixd/Program.cs
+      gets (CancellationToken.None through ControllerWrite) and the session
+      close's wait (Sessions.cs); the C# agent has no test project of its own. The behaviour was checked once on an
+      emulated controller: naut killed 0.1 s into a download with
+      --program-mode, the old agent left the controller in Program with the
+      old program, the new one finished the download (see the PR that closed
+      #1409).
+
+  - id: LGX-035
+    claim: >-
+      `naut logix browse` marks a path FactoryTalk Linx saved as STALE when a
+      different device (vendor, product or serial) answers at its address
+      now, and lists the agent's allowlisted paths, chassis-less ones
+      included, as rows of their own.
+    source: "#what-you-can-then-do"
+    tests:
+      - go ./cmd/naut TestLogixBrowseMarksAStaleSavedPath
+      - go ./logix/logixd TestBrowseMarksASavedDeviceThatNoLongerAnswersStale
+      - go ./logix/logixd TestBrowseMarksTheSavedDeviceLiveWhenItAnswers
+      - go ./logix/logixd TestBrowseOnAnOldAgentListsPathsUnchecked
+    partial: true
+    note: >-
+      Against a fake agent and synthetic ListIdentity replies. The agent's
+      probe (one unicast ListIdentity, fixed port, timeout and reply cap) is
+      tested against a loopback listener in tools/logixd.Tests. Checked once
+      on an emulated controller: FT Linx's saved emulated chassis showed
+      STALE, the allowlisted chassis-less path live.
